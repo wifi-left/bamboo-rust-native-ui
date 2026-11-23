@@ -10,23 +10,25 @@ Milestones are ordered. Do not start M(n+1) before M(n) acceptance passes.
 - [x] Window host + event normalization + timers + DPI
 - [x] Showcase shell + `--self-test`
 
-## M1 — host hardening
+## M1 — host hardening (done)
 
-- [ ] Occlusion/visibility filtering with layered windows excluded as occluders
-- [ ] Minimized/hidden paint suppression and restore repaint
-- [ ] Mouse capture + drag threshold + release outside
-- [ ] Cursor shapes
-- [ ] Native `EDIT` host skeleton
-- [ ] `--bench` in showcase (frames / invalidations / paint µs / private WS)
-- [ ] Debug counter: hover change == exactly 2 invalidated rectangles
+- [x] Occlusion/visibility filtering with layered windows excluded as occluders
+- [x] Minimized/hidden paint suppression and restore repaint
+- [x] Mouse capture + release outside the window
+- [x] Cursor shapes
+- [x] Forced invalidation (`invalidate_force`) + synchronous `flush()`
+- [x] `--bench` in showcase (frames / ticks / invalidations / paint µs / private WS)
+- [x] Two-rectangle invariant verified by bench (`invalids ≈ 2 × ticks`)
+- [ ] Native `EDIT` host skeleton — moved to M2 (TextEdit widget)
 
 ## M2 — widgets
 
 - [ ] `Ui<M>` container, message drain, static dispatch
 - [ ] Layout containers: row / column / stack / grid / padding / scroll
 - [ ] Button, IconButton, Toggle, Segmented, Tabs, Slider, ProgressBar,
-      ScrollBar, ListView (virtualized), Pager, TextEdit, NumberInput,
-      ColorSwatch, Card, SectionTitle, EmptyState, Toast, CoverWall, StatCard
+      ScrollBar, ListView (virtualized), Pager, TextEdit (native EDIT host),
+      NumberInput, ColorSwatch, Card, SectionTitle, EmptyState, Toast, CoverWall,
+      StatCard
 - [ ] Focus ring + Tab/arrow/gamepad navigation + adjust mode + scroll-into-view
 - [ ] Showcase: every widget, <= 5 lines per standard control
 

@@ -6,3 +6,6 @@
 *.rlib
 *.rmeta
 *.log
+
+# local debug capture
+/err.txt

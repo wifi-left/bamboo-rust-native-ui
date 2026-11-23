@@ -88,8 +88,15 @@ fn main() -> windows::core::Result<()> {
 
 | Method | Meaning |
 |---|---|
-| `invalidate(rect)` | redraw one widget rectangle |
+| `invalidate(rect)` | redraw one widget rectangle (skipped while covered) |
 | `invalidate_all()` | redraw everything once (layout/page/theme change) |
+| `invalidate_force(rect)` | redraw even while covered (occluder just vanished) |
+| `invalidate_all_force()` | full forced repaint |
+| `flush()` | paint pending invalidation after the callback returns |
+| `raise()` | raise, re-scan exposure, repaint if newly exposed |
+| `set_cursor(Cursor)` | Arrow / Hand / IBeam / SizeWE / SizeNS |
+| `exposed()`, `visible_pieces()` | current exposure state |
+| `invalidations()` | cumulative rectangle invalidations (diagnostics) |
 | `size()`, `dpi()`, `scale()` | current client metrics |
 | `set_animation_timer(Option<Duration>)` | install/stop the heartbeat; `None` = idle |
 | `set_theme(settings, dark)` | swap theme, drop fonts, repaint once |

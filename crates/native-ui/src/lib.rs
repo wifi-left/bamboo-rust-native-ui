@@ -24,6 +24,9 @@ pub mod host;
 #[cfg(windows)]
 pub mod platform;
 
+#[cfg(windows)]
+pub mod diagnostics;
+
 pub use backend::{Canvas, FontFace, FontWeight, ImageData, ImageId, TextAlign, TextStyle};
 pub use color::Color;
 pub use event::{Event, KeyCode, KeyEvent, MouseButton};
@@ -34,4 +37,4 @@ pub use theme::{ACCENT_NAMES, ACCENT_PRESETS, ListDensity, Palette, ThemeSetting
 #[cfg(windows)]
 pub use host::{Host, PaintCtx};
 #[cfg(windows)]
-pub use platform::{WindowBuilder, WindowHandle};
+pub use platform::{Cursor, WindowBuilder, WindowHandle};

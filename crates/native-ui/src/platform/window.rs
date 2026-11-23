@@ -10,25 +10,29 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient, UpdateWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW,
-    KillTimer, LoadCursorW, MINMAXINFO, MSG, PostQuitMessage, RegisterClassW, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GW_HWNDPREV, GetClientRect, GetMessageW, GetWindow,
+    GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS,
+    IDC_SIZEWE, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, MINMAXINFO, MSG,
+    PostQuitMessage, RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
-    WNDCLASSW, WNDCLASS_STYLES, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSW, WNDCLASS_STYLES, WINDOW_EX_STYLE,
+    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -42,6 +46,19 @@ use crate::painter::Painter;
 /// local so this crate does not need that feature.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const ANIMATION_TIMER: usize = 1;
+const OCCLUSION_TIMER: usize = 2;
+const HTCLIENT_CODE: u32 = 1;
+
+/// Mouse cursor shapes a host may request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cursor {
+    #[default]
+    Arrow,
+    Hand,
+    IBeam,
+    SizeWE,
+    SizeNS,
+}
 
 fn class_name() -> PCWSTR {
     w!("BambooNativeUiWindow")
@@ -60,8 +77,17 @@ struct WindowState {
     size: Size,
     min_size: Size,
     dpi: f32,
+    /// Exposed client pieces; empty while fully covered or minimized.
+    visible: Vec<Rect>,
+    exposed: bool,
+    cursor: Cursor,
+    capturing: bool,
+    /// Number of rectangle invalidations (diagnostics / bench).
+    invalidations: u64,
     timer_ms: u32,
     tracking_leave: bool,
+    /// Set by `flush`; the host paints synchronously after its callback.
+    flush_requested: bool,
     quit_code: i32,
 }
 
@@ -71,24 +97,125 @@ impl WindowState {
     }
 
     fn invalidate(&mut self, rect: Rect) {
+        self.invalidate_impl(rect, false);
+    }
+
+    /// Invalidate even while covered. Used when a covering child window hides
+    /// (the pixels must be repainted) and by the benchmark harness.
+    fn invalidate_force(&mut self, rect: Rect) {
+        self.invalidate_impl(rect, true);
+    }
+
+    fn invalidate_impl(&mut self, rect: Rect, force: bool) {
+        if !force && !self.exposed {
+            return;
+        }
         let Some(rect) = rect.intersect(Rect::from_size(self.size)) else {
             return;
         };
-        self.dirty.push(rect);
-        let px = rect.to_px(self.scale());
-        let device = RECT {
-            left: px.left - 1,
-            top: px.top - 1,
-            right: px.right + 1,
-            bottom: px.bottom + 1,
+        let pieces = if force || self.visible.is_empty() {
+            vec![rect]
+        } else {
+            let mut pieces = Vec::new();
+            for visible in &self.visible {
+                if let Some(piece) = rect.intersect(*visible) {
+                    pieces.push(piece);
+                }
+            }
+            pieces
         };
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), Some(&device), false);
+        for piece in pieces {
+            if piece.is_empty() {
+                continue;
+            }
+            self.invalidations += 1;
+            self.dirty.push(piece);
+            let px = piece.to_px(self.scale());
+            let device = RECT {
+                left: px.left - 1,
+                top: px.top - 1,
+                right: px.right + 1,
+                bottom: px.bottom + 1,
+            };
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), Some(&device), false);
+            }
         }
     }
 
     fn invalidate_all(&mut self) {
         self.invalidate(Rect::from_size(self.size));
+    }
+
+    /// Re-scan z-order and repaint once when the window becomes exposed again.
+    fn refresh_visibility(&mut self) {
+        let was = self.exposed;
+        self.scan_visibility();
+        if self.exposed && !was {
+            self.dirty.clear();
+            self.invalidate_all();
+        }
+    }
+
+    /// Exposed = client pieces not covered by opaque windows above us.
+    ///
+    /// Layered and click-through windows are never treated as opaque: their
+    /// pixels may be partly transparent, so skipping what is below them would
+    /// leave stale content.
+    fn scan_visibility(&mut self) {
+        let full = Rect::from_size(self.size);
+        let visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        let iconic = unsafe { IsIconic(self.hwnd).as_bool() };
+        if !visible || iconic || full.is_empty() {
+            if std::env::var_os("BAMBOO_UI_DEBUG").is_some() {
+                eprintln!(
+                    "bamboo-ui: scan cleared (visible={visible} iconic={iconic} size={:?})",
+                    full.size()
+                );
+            }
+            self.visible.clear();
+            self.exposed = false;
+            return;
+        }
+        let mut pieces = vec![full];
+        let mut above = unsafe { GetWindow(self.hwnd, GW_HWNDPREV) }.ok();
+        let mut guard = 0;
+        while let Some(window) = above {
+            guard += 1;
+            if guard > 128 {
+                break;
+            }
+            if let Some(cover) = occluder_rect(self.hwnd, window, self.scale(), full) {
+                let mut next = Vec::new();
+                for piece in &pieces {
+                    next.extend(subtract(*piece, cover));
+                }
+                pieces = next;
+                if pieces.is_empty() {
+                    if std::env::var_os("BAMBOO_UI_DEBUG").is_some() {
+                        let mut class = [0u16; 128];
+                        let class_len = unsafe { GetClassNameW(window, &mut class) }.max(0) as usize;
+                        let mut title = [0u16; 256];
+                        let title_len = unsafe { GetWindowTextW(window, &mut title) }.max(0) as usize;
+                        eprintln!(
+                            "bamboo-ui: client covered by {window:?} rect={cover:?} class={} title={}",
+                            String::from_utf16_lossy(&class[..class_len]),
+                            String::from_utf16_lossy(&title[..title_len])
+                        );
+                    }
+                    break;
+                }
+                // Over-drawing is safe, under-drawing is not: if the exposure
+                // set fragments too much, repaint the whole client instead.
+                if pieces.len() > 64 {
+                    pieces = vec![full];
+                    break;
+                }
+            }
+            above = unsafe { GetWindow(window, GW_HWNDPREV) }.ok();
+        }
+        self.visible = pieces;
+        self.exposed = !self.visible.is_empty();
     }
 
     fn set_timer(&mut self, interval: Option<Duration>) {
@@ -190,10 +317,10 @@ impl WindowState {
     }
 
     fn dispatch_timer(&mut self) {
+        let hwnd = self.hwnd;
         let Some(mut host) = self.host.take() else {
             return;
         };
-        let hwnd = self.hwnd;
         {
             let mut window = WindowHandle {
                 state: &mut *self,
@@ -202,6 +329,11 @@ impl WindowState {
             host.timer(&mut window);
         }
         self.host = Some(host);
+        if std::mem::take(&mut self.flush_requested) {
+            unsafe {
+                let _ = UpdateWindow(hwnd);
+            }
+        }
     }
 
     fn dispatch_resize(&mut self) {
@@ -306,8 +438,14 @@ impl WindowBuilder {
             size: self.size,
             min_size: self.min_size,
             dpi: system_dpi.max(96) as f32,
+            visible: vec![Rect::from_size(self.size)],
+            exposed: true,
+            cursor: Cursor::Arrow,
+            capturing: false,
+            invalidations: 0,
             timer_ms: 0,
             tracking_leave: false,
+            flush_requested: false,
             quit_code: 0,
         });
         let ptr = Box::into_raw(state);
@@ -341,7 +479,11 @@ impl WindowBuilder {
             let _ = GetClientRect(hwnd, &mut client);
             (*ptr).dpi = dpi;
             (*ptr).size = client_size(client, dpi);
+            (*ptr).visible = vec![Rect::from_size((*ptr).size)];
+            (*ptr).exposed = true;
             let _ = ShowWindow(hwnd, SW_SHOW);
+            SetTimer(Some(hwnd), OCCLUSION_TIMER, 500, None);
+            (*ptr).scan_visibility();
         }
 
         // `started` runs after the window is visible so hosts can install the
@@ -402,6 +544,18 @@ impl WindowHandle<'_> {
         self.state.invalidate_all();
     }
 
+    /// Invalidate a rectangle even while the window is covered or minimized.
+    /// Use when something that covered this area just disappeared.
+    pub fn invalidate_force(&mut self, rect: Rect) {
+        self.state.invalidate_force(rect);
+    }
+
+    /// Invalidate the whole client even while covered.
+    pub fn invalidate_all_force(&mut self) {
+        let full = Rect::from_size(self.state.size);
+        self.state.invalidate_force(full);
+    }
+
     pub fn size(&self) -> Size {
         self.state.size
     }
@@ -417,6 +571,60 @@ impl WindowHandle<'_> {
     /// Install or stop the animation timer. `None` means no periodic paints.
     pub fn set_animation_timer(&mut self, interval: Option<Duration>) {
         self.state.set_timer(interval);
+    }
+
+    /// Request a cursor shape for the client area.
+    pub fn set_cursor(&mut self, cursor: Cursor) {
+        if self.state.cursor == cursor {
+            return;
+        }
+        self.state.cursor = cursor;
+        unsafe {
+            SetCursor(Some(cursor_handle(cursor)));
+        }
+    }
+
+    /// Cumulative rectangle invalidations (diagnostics and benchmarks).
+    pub fn invalidations(&self) -> u64 {
+        self.state.invalidations
+    }
+
+    /// Paint pending invalidations immediately (synchronous `WM_PAINT`).
+    /// Requested from a callback, it runs after the callback returns so the
+    /// host is not re-entered.
+    pub fn flush(&mut self) {
+        self.state.flush_requested = true;
+    }
+
+    /// Bring the window to the top of the non-topmost z-order without
+    /// activating it, then re-scan exposure. Useful right after startup when
+    /// the launching console may still be above the new window.
+    pub fn raise(&mut self) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        self.state.refresh_visibility();
+        if self.state.exposed {
+            self.state.invalidate_all();
+        }
+    }
+
+    /// Whether any client pixels are currently exposed.
+    pub fn exposed(&self) -> bool {
+        self.state.exposed
+    }
+
+    /// Number of exposed client pieces (1 = unobstructed, 0 = covered).
+    pub fn visible_pieces(&self) -> usize {
+        self.state.visible.len()
     }
 
     pub fn set_title(&mut self, title: &str) {
@@ -513,6 +721,7 @@ unsafe extern "system" fn window_proc(
             let dpi = normalize_dpi(unsafe { GetDpiForWindow(hwnd) });
             state.dpi = dpi;
             state.size = client_size(client, dpi);
+            state.refresh_visibility();
             state.invalidate_all();
             state.dispatch_resize();
             LRESULT(0)
@@ -548,12 +757,37 @@ unsafe extern "system" fn window_proc(
         }
         WM_SHOWWINDOW => {
             if wparam.0 != 0 {
+                state.refresh_visibility();
                 state.invalidate_all();
+            } else {
+                state.visible.clear();
+                state.exposed = false;
             }
             LRESULT(0)
         }
+        WM_WINDOWPOSCHANGED | WM_MOVE => {
+            state.refresh_visibility();
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 as u32 & 0xFFFF) == HTCLIENT_CODE {
+                unsafe {
+                    SetCursor(Some(cursor_handle(state.cursor)));
+                }
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_CAPTURECHANGED => {
+            state.capturing = false;
+            LRESULT(0)
+        }
         WM_TIMER => {
-            state.dispatch_timer();
+            if wparam.0 == OCCLUSION_TIMER {
+                state.refresh_visibility();
+            } else {
+                state.dispatch_timer();
+            }
             LRESULT(0)
         }
         WM_SETFOCUS => {
@@ -589,6 +823,12 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            if !state.capturing {
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                state.capturing = true;
+            }
             state.dispatch(Event::PointerDown {
                 pos: point_from_lparam(lparam, state.scale()),
                 button: button_from_message(message),
@@ -600,6 +840,12 @@ unsafe extern "system" fn window_proc(
                 pos: point_from_lparam(lparam, state.scale()),
                 button: button_from_message(message),
             });
+            if state.capturing {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                state.capturing = false;
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -715,4 +961,130 @@ fn key_down(vk: i32) -> bool {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
+}
+
+fn cursor_handle(cursor: Cursor) -> windows::Win32::UI::WindowsAndMessaging::HCURSOR {
+    let id = match cursor {
+        Cursor::Arrow => IDC_ARROW,
+        Cursor::Hand => IDC_HAND,
+        Cursor::IBeam => IDC_IBEAM,
+        Cursor::SizeWE => IDC_SIZEWE,
+        Cursor::SizeNS => IDC_SIZENS,
+    };
+    unsafe { LoadCursorW(None, id).unwrap_or_default() }
+}
+
+/// Client-space rectangle covered by `window`, if it is an opaque occluder.
+fn occluder_rect(target: HWND, window: HWND, scale: f32, client: Rect) -> Option<Rect> {
+    if window == target {
+        return None;
+    }
+    unsafe {
+        if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
+            return None;
+        }
+        let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+        if ex & (WS_EX_LAYERED.0 as u32) != 0 || ex & (WS_EX_TRANSPARENT.0 as u32) != 0 {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(window, &mut rect).is_err() {
+            return None;
+        }
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return None;
+        }
+        let mut top_left = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut bottom_right = POINT {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        let _ = ScreenToClient(target, &mut top_left);
+        let _ = ScreenToClient(target, &mut bottom_right);
+        let area = Rect::new(
+            top_left.x as f32 / scale,
+            top_left.y as f32 / scale,
+            bottom_right.x as f32 / scale,
+            bottom_right.y as f32 / scale,
+        );
+        area.intersect(client)
+    }
+}
+
+/// `area` minus `cover`, split into at most four rectangles.
+fn subtract(area: Rect, cover: Rect) -> Vec<Rect> {
+    let Some(inter) = area.intersect(cover) else {
+        return vec![area];
+    };
+    let mut out = Vec::with_capacity(4);
+    if inter.top > area.top {
+        out.push(Rect::new(area.left, area.top, area.right, inter.top));
+    }
+    if inter.bottom < area.bottom {
+        out.push(Rect::new(
+            area.left,
+            inter.bottom,
+            area.right,
+            area.bottom,
+        ));
+    }
+    if inter.left > area.left {
+        out.push(Rect::new(area.left, inter.top, inter.left, inter.bottom));
+    }
+    if inter.right < area.right {
+        out.push(Rect::new(
+            inter.right,
+            inter.top,
+            area.right,
+            inter.bottom,
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(l: f32, t: f32, r: f32, b: f32) -> Rect {
+        Rect::new(l, t, r, b)
+    }
+
+    #[test]
+    fn subtract_none_returns_the_original() {
+        let pieces = subtract(rect(0.0, 0.0, 10.0, 10.0), rect(20.0, 20.0, 30.0, 30.0));
+        assert_eq!(pieces, vec![rect(0.0, 0.0, 10.0, 10.0)]);
+    }
+
+    #[test]
+    fn subtract_top_half_leaves_the_bottom() {
+        let pieces = subtract(rect(0.0, 0.0, 10.0, 10.0), rect(0.0, 0.0, 10.0, 5.0));
+        assert_eq!(pieces, vec![rect(0.0, 5.0, 10.0, 10.0)]);
+    }
+
+    #[test]
+    fn subtract_full_cover_leaves_nothing() {
+        let pieces = subtract(rect(0.0, 0.0, 10.0, 10.0), rect(-5.0, -5.0, 20.0, 20.0));
+        assert!(pieces.is_empty());
+    }
+
+    #[test]
+    fn subtract_center_leaves_four_bands() {
+        let pieces = subtract(rect(0.0, 0.0, 10.0, 10.0), rect(3.0, 3.0, 7.0, 7.0));
+        assert_eq!(pieces.len(), 4);
+        let total: f32 = pieces.iter().map(|piece| piece.width() * piece.height()).sum();
+        // 100 - 16 = 84, no overlap and no gap.
+        assert!((total - 84.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn button_mask_maps_virtual_keys() {
+        assert_eq!(buttons_from_wparam(0x0001), 1);
+        assert_eq!(buttons_from_wparam(0x0002), 2);
+        assert_eq!(buttons_from_wparam(0x0010), 4);
+        assert_eq!(buttons_from_wparam(0x0001 | 0x0002 | 0x0010), 7);
+    }
 }

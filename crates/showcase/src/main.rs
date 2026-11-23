@@ -17,18 +17,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bamboo_native_ui::{
-    Canvas, Event, Host, KeyCode, PaintCtx, Palette, Painter, Rect, Size, TextAlign, ThemeSettings,
-    WindowBuilder, WindowHandle,
+    Canvas, Cursor, Event, Host, KeyCode, PaintCtx, Palette, Painter, Rect, Size, TextAlign,
+    ThemeSettings, WindowBuilder, WindowHandle,
 };
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let self_test = args.iter().any(|arg| arg == "--self-test");
+    let bench = bench_seconds(&args);
+    let self_test = bench.is_none() && args.iter().any(|arg| arg == "--self-test");
     let light = args.iter().any(|arg| arg == "--light");
 
     let painted = Arc::new(AtomicU64::new(0));
     let paint_micros = Arc::new(AtomicU64::new(0));
-    let host = Showcase::new(light, self_test, painted.clone(), paint_micros.clone());
+    let ticks = Arc::new(AtomicU64::new(0));
+    let invalids = Arc::new(AtomicU64::new(0));
+    let host = Showcase::new(
+        light,
+        self_test,
+        bench,
+        painted.clone(),
+        paint_micros.clone(),
+        ticks.clone(),
+        invalids.clone(),
+    );
     let theme = host.theme.clone();
     let dark = host.dark;
 
@@ -44,13 +55,22 @@ fn main() -> ExitCode {
             eprintln!("showcase: {error}");
             ExitCode::FAILURE
         }
-        Ok(code) if !self_test => ExitCode::from(code.clamp(0, 255) as u8),
+        Ok(code) if bench.is_none() && !self_test => ExitCode::from(code.clamp(0, 255) as u8),
         Ok(0) if painted.load(Ordering::Relaxed) > 0 => {
-            println!(
-                "self-test: painted={} last_paint={}us",
-                painted.load(Ordering::Relaxed),
-                paint_micros.load(Ordering::Relaxed)
-            );
+            let frames = painted.load(Ordering::Relaxed);
+            let avg = paint_micros.load(Ordering::Relaxed) / frames.max(1);
+            let private = bamboo_native_ui::diagnostics::private_bytes()
+                .map(|bytes| format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_else(|| "n/a".to_string());
+            if let Some(seconds) = bench {
+                println!(
+                    "bench {seconds}s: frames={frames} ticks={} invalids={} avg_paint={avg}us private={private}",
+                    ticks.load(Ordering::Relaxed),
+                    invalids.load(Ordering::Relaxed)
+                );
+            } else {
+                println!("self-test: painted={frames} avg_paint={avg}us private={private}");
+            }
             ExitCode::SUCCESS
         }
         Ok(code) => {
@@ -58,6 +78,17 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn bench_seconds(args: &[String]) -> Option<f32> {
+    if let Some(index) = args.iter().position(|arg| arg == "--bench") {
+        return args
+            .get(index + 1)
+            .and_then(|value| value.parse().ok())
+            .or(Some(3.0));
+    }
+    args.iter()
+        .find_map(|arg| arg.strip_prefix("--bench=").and_then(|value| value.parse().ok()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +148,7 @@ struct Showcase {
     theme: ThemeSettings,
     dark: bool,
     self_test: bool,
+    bench: Option<f32>,
     start: Instant,
     scene: Scene,
     hover: Option<Part>,
@@ -125,35 +157,46 @@ struct Showcase {
     toggle_on: bool,
     painted: Arc<AtomicU64>,
     paint_micros: Arc<AtomicU64>,
+    ticks: Arc<AtomicU64>,
+    invalids: Arc<AtomicU64>,
     last_dirty: usize,
     last_micros: u64,
     counter_text: String,
     status_text: String,
+    pulse: Rect,
 }
 
 impl Showcase {
     fn new(
         light: bool,
         self_test: bool,
+        bench: Option<f32>,
         painted: Arc<AtomicU64>,
         paint_micros: Arc<AtomicU64>,
+        ticks: Arc<AtomicU64>,
+        invalids: Arc<AtomicU64>,
     ) -> Self {
+        let scene = Scene::new(Size::new(980.0, 660.0));
         Self {
             theme: ThemeSettings::default(),
             dark: !light,
             self_test,
+            bench,
             start: Instant::now(),
-            scene: Scene::new(Size::new(980.0, 660.0)),
+            scene,
             hover: None,
             pressed: None,
             counter: 0,
             toggle_on: true,
             painted,
             paint_micros,
+            ticks,
+            invalids,
             last_dirty: 0,
             last_micros: 0,
             counter_text: "点击次数：0".to_string(),
             status_text: String::new(),
+            pulse: Rect::from_xywh(scene.primary.left, 300.0, 40.0, 40.0),
         }
     }
 
@@ -211,8 +254,19 @@ impl Showcase {
 
 impl Host for Showcase {
     fn started(&mut self, window: &mut WindowHandle<'_>) {
+        // The launcher (a console) may still cover the new window.
+        window.raise();
         if self.self_test {
             window.set_animation_timer(Some(Duration::from_millis(50)));
+        } else if self.bench.is_some() {
+            window.set_animation_timer(Some(Duration::from_millis(16)));
+        }
+        if self.bench.is_some() && std::env::var_os("BAMBOO_UI_DEBUG").is_some() {
+            eprintln!(
+                "started: exposed={} pieces={}",
+                window.exposed(),
+                window.visible_pieces()
+            );
         }
     }
 
@@ -222,8 +276,44 @@ impl Host for Showcase {
     }
 
     fn timer(&mut self, window: &mut WindowHandle<'_>) {
+        self.ticks.fetch_add(1, Ordering::Relaxed);
+        self.invalids.store(window.invalidations(), Ordering::Relaxed);
         if self.self_test && self.start.elapsed() >= Duration::from_millis(900) {
             window.quit(0);
+            return;
+        }
+        let Some(seconds) = self.bench else {
+            return;
+        };
+        if self.start.elapsed().as_secs_f32() >= seconds {
+            window.quit(0);
+            return;
+        }
+        // Animate a 40x40 pulse: only its old and new rectangles are
+        // invalidated, which is the two-rectangle invariant in action.
+        const PULSE: f32 = 40.0;
+        let old = self.pulse;
+        let floor = self.scene.primary.left;
+        let ceiling = (self.scene.status.right - PULSE).max(floor);
+        self.pulse.left += 6.0;
+        if self.pulse.left > ceiling {
+            self.pulse.left = floor;
+        }
+        self.pulse.right = self.pulse.left + PULSE;
+        self.pulse.bottom = self.pulse.top + PULSE;
+        window.invalidate_force(old);
+        window.invalidate_force(self.pulse);
+        window.flush();
+        if std::env::var_os("BAMBOO_UI_DEBUG").is_some() {
+            let tick = self.ticks.load(Ordering::Relaxed);
+            if tick % 20 == 0 {
+                eprintln!(
+                    "tick={tick} elapsed={:?} invalids={} pulse={:?}",
+                    self.start.elapsed(),
+                    window.invalidations(),
+                    self.pulse
+                );
+            }
         }
     }
 
@@ -332,9 +422,12 @@ impl Host for Showcase {
                 pal.text,
             );
         }
+        if self.bench.is_some() && hits(self.pulse) {
+            canvas.ellipse(self.pulse, pal.accent);
+        }
 
         let micros = started.elapsed().as_micros() as u64;
-        self.paint_micros.store(micros, Ordering::Relaxed);
+        self.paint_micros.fetch_add(micros, Ordering::Relaxed);
         if dirty_count != self.last_dirty || micros != self.last_micros {
             self.last_dirty = dirty_count;
             self.last_micros = micros;
@@ -367,9 +460,15 @@ impl Host for Showcase {
                         window.invalidate(self.rect(part));
                     }
                 }
+                window.set_cursor(if hit.is_some() {
+                    Cursor::Hand
+                } else {
+                    Cursor::Arrow
+                });
                 true
             }
             Event::PointerLeave => {
+                window.set_cursor(Cursor::Arrow);
                 if let Some(part) = self.hover.take() {
                     window.invalidate(self.rect(part));
                     true
