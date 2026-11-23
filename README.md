@@ -1,9 +1,16 @@
 # Bamboo Native UI
 
+> **AI 生成提示**
+>
+> 本仓库的代码、文档与测试主要由 AI 编码助手生成或在其协助下编写，可能包含
+> 错误、遗漏或未经验证的实现。请在使用前自行审查与测试；作者不对因使用本项目
+> 造成的任何损失负责。
+
 A small, declarative native Windows UI framework built for Bamboo Music Player.
 GDI + dirty-rectangle rendering, backend-abstracted, no egui/wgpu/WebView.
 
-> Status: **M0 complete** (skeleton, GDI backend, window host, showcase).
+> Status: **M0 + M1 complete** (skeleton, GDI backend, window host with
+> occlusion/capture/cursors, showcase with `--self-test` and `--bench`).
 > See `docs/HANDOFF.md` for what is done and what comes next.
 
 ## Why
