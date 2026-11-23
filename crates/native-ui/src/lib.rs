@@ -1,0 +1,37 @@
+//! Bamboo Native UI — a small, declarative native Windows UI framework.
+//!
+//! Design contract (see `docs/DECISIONS.md`):
+//!
+//! - The application computes widget rectangles; the framework only paints the
+//!   dirty rectangles and routes normalized events. State changes never trigger
+//!   a relayout or a full-window repaint.
+//! - Public types are platform-neutral. The GDI backend lives behind
+//!   `#[cfg(windows)]` and is the only place that touches Win32.
+//! - One persistent back buffer per window; only the dirty bounding box is
+//!   blitted. Idle means zero paints.
+//! - Paint-path allocations are forbidden: dirty rectangles are borrowed, text
+//!   is borrowed, caches live in the backend for the lifetime of the window.
+
+pub mod backend;
+pub mod color;
+pub mod event;
+pub mod geometry;
+pub mod painter;
+pub mod theme;
+
+#[cfg(windows)]
+pub mod host;
+#[cfg(windows)]
+pub mod platform;
+
+pub use backend::{Canvas, FontFace, FontWeight, ImageData, ImageId, TextAlign, TextStyle};
+pub use color::Color;
+pub use event::{Event, KeyCode, KeyEvent, MouseButton};
+pub use geometry::{Insets, Point, Rect, Size};
+pub use painter::Painter;
+pub use theme::{ACCENT_NAMES, ACCENT_PRESETS, ListDensity, Palette, ThemeSettings};
+
+#[cfg(windows)]
+pub use host::{Host, PaintCtx};
+#[cfg(windows)]
+pub use platform::{WindowBuilder, WindowHandle};

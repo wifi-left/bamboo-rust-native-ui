@@ -1,0 +1,16 @@
+[package]
+name = "bamboo-native-ui-showcase"
+description = "Showcase application exercising every Bamboo Native UI control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "showcase"
+path = "src/main.rs"
+
+[dependencies]
+bamboo-native-ui = { path = "../native-ui" }
+
+[build-dependencies]
+winres = "0.1.12"
