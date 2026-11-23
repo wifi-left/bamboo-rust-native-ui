@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
 //! Runtime theme: palette, accent presets, density and font settings.
 //!
 //! The palette fields deliberately mirror the player's historical

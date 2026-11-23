@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
 //! Platform-neutral colors.
 //!
 //! Colors are stored as 8-bit RGB. The Windows backend converts to `COLORREF`

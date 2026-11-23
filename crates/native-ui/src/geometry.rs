@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
 //! Geometry in logical pixels (DIPs).
 //!
 //! Rectangles are half-open: `contains` treats the right/bottom edge as

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
 //! GDI backend: persistent double buffer, brush/font/image caches.
 //!
 //! This is the only module that talks to Win32 drawing APIs. It is deliberately

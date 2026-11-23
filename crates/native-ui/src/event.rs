@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
 //! Normalized input events.
 //!
 //! The backend turns `WM_*` messages into these types; widgets never see

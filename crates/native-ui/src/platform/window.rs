@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
 //! Win32 window host: class registration, message loop, DPI, timers and the
 //! `WM_PAINT` double-buffer pipeline.
 //!

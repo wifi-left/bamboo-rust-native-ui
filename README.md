@@ -54,14 +54,8 @@ bamboo-native-ui = { path = "native-ui/crates/native-ui" }
 
 ### Wiring it as a GitHub submodule
 
-Once this repository is pushed, run in the parent repository (replace the URL):
-
-```powershell
-git submodule add https://github.com/<owner>/bamboo-native-ui native-ui
-git submodule update --init --recursive
-```
-
-Then parent clones need `git clone --recursive` (or
+The player repository already tracks this repository as a submodule at
+`native-ui/`. Fresh clones must use `git clone --recursive` (or
 `git submodule update --init --recursive`) so the `path` dependency resolves.
 Do **not** add `native-ui/` to the parent `.gitignore`: the parent must track the
 gitlink, otherwise a fresh clone cannot build.
@@ -69,3 +63,19 @@ gitlink, otherwise a fresh clone cannot build.
 ## Design
 
 See `docs/DECISIONS.md` and `docs/API.md`.
+
+## License
+
+Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE) and
+[`NOTICE`](NOTICE).
+
+In short: commercial and closed-source use is allowed, but you must keep the
+copyright notice and the `NOTICE` file with any distribution, and state
+significant changes if you modify the source. This is attribution by notice,
+not a requirement to display credit in the application UI. If you use the
+framework in a project, a README or documentation credit is appreciated but not
+required.
+
+This is a permissive license, so it does not conflict with the player's own
+(non-commercial) license: a combined distribution only has to keep this
+project's `LICENSE` and `NOTICE` alongside the player's terms.

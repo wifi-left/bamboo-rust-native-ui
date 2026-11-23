@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
 //! Rendering backend abstraction.
 //!
 //! Everything platform-specific sits behind these traits. The public API only

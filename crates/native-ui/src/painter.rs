@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
 //! Theme-aware paint helpers over a [`Canvas`].
 //!
 //! The painter owns the resolved palette and the text styles for the current

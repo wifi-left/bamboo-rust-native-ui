@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
 //! Bamboo Native UI showcase — M0 skeleton.
 //!
 //! The window is intentionally small: a themed shell, three interactive

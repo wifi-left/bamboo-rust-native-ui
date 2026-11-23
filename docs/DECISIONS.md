@@ -64,3 +64,15 @@ The framework is an independent git repository. The player links it as a git
 submodule plus a Cargo `path` dependency, so `git clone --recursive` yields a
 buildable tree and GitHub shows the sub-repository link. It must not be added to
 the parent `.gitignore`.
+
+## D10. License: Apache-2.0
+
+Permissive with attribution: commercial and closed-source use is allowed, but
+distributions must keep `LICENSE` and `NOTICE`, and significant modifications
+must be stated. This is deliberately not copyleft, so it does not conflict with
+the player's own non-commercial license: a combined distribution keeps this
+project's `LICENSE`/`NOTICE` alongside the player's terms.
+
+Earlier commits declared MIT in `Cargo.toml` metadata (no LICENSE file existed);
+those snapshots remain MIT-licensed. Both are permissive, so the change is
+compatible for downstream users.

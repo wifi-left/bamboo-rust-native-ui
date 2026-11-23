@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
 //! Window host contract.
 //!
 //! The application implements [`Host`] and never sees `WM_*` messages. The

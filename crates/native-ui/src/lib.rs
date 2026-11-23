@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
 //! Bamboo Native UI — a small, declarative native Windows UI framework.
 //!
 //! Design contract (see `docs/DECISIONS.md`):

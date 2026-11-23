@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
 //! Process metrics for benchmarks and the future debug form.
 
 /// Private commit in bytes (`PagefileUsage`), excluding shared DLLs.
