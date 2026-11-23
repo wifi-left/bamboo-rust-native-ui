@@ -146,7 +146,42 @@ pub trait Canvas {
 Images are keyed by `ImageId`; the first call converts RGBA to BGRA and caches
 the result (16 MB budget). Repeated identical ids never re-convert.
 
+## Widgets
+
+```rust
+use bamboo_native_ui::widgets::{Button, ListView, Slider, Toggle};
+use bamboo_native_ui::{Row, Ui, WidgetId};
+
+let mut ui: Ui<Msg> = Ui::new();
+ui.add(Button::new("play", "播放", Msg::TogglePlay).primary());
+ui.add(Toggle::new("mute", "静音", false, Msg::Mute));
+ui.add(Slider::new("volume", 0.6, 0.0..=1.0, Msg::Volume));
+ui.add(ListView::new("queue").row_height(40.0).on_activate(Msg::Play));
+ui.set_rows(WidgetId::new("queue"), rows);
+
+// Layout only when the window resizes or the page rebuilds:
+ui.set_rect(WidgetId::new("play"), Rect::from_xywh(16.0, 16.0, 120.0, 36.0));
+```
+
+| Widget | Notes |
+|---|---|
+| `Button` | label, optional MDL2 glyph, `.primary()`, `.disabled()` |
+| `Toggle` | emits `F(bool)` |
+| `Segmented` / `Tabs` | emits the selected index |
+| `Slider` | drag emits on release; keyboard adjust mode emits per step |
+| `ListView` | virtualized, wheel + scrollbar, hover/press rows, `set_rows` / `set_selected` |
+| `Pager` | emits `F(i32)` (`-1` / `+1`) |
+| `ProgressBar` | display only, `set_progress(0..=1)` |
+| `ColorSwatch`, `Card`, `StatCard`, `SectionTitle`, `EmptyState`, `Toast` | display only |
+
+Widgets are created once per page; state changes call `Ui::set_*` setters and
+never rebuild the tree. Focus navigation (Tab/arrows/Enter/Esc, slider adjust)
+is built in. Hover changes invalidate exactly the two affected rectangles.
+
+Layout helpers live in `bamboo_native_ui::layout`: `VStack`, `HStack`,
+`split_h`, `split_v`, `grid`, `padded`.
+
 ## Not yet available (see TODO.md)
 
-Widgets (`Ui<M>`), focus ring, accessibility sink, context menus, tooltips,
-dialogs, tray/hotkeys, layered surfaces, XML layout.
+`TextEdit`/`NumberInput` (native EDIT host), `CoverWall`, accessibility sink,
+context menus, tooltips, dialogs, tray/hotkeys, layered surfaces, XML layout.

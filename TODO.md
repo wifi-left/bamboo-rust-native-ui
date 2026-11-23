@@ -21,20 +21,27 @@ Milestones are ordered. Do not start M(n+1) before M(n) acceptance passes.
 - [x] Two-rectangle invariant verified by bench (`invalids ≈ 2 × ticks`)
 - [ ] Native `EDIT` host skeleton — moved to M2 (TextEdit widget)
 
-## M2 — widgets
+## M2 — widgets (done except the native-EDIT pair and cover wall)
 
-- [ ] `Ui<M>` container, message drain, static dispatch
-- [ ] Layout containers: row / column / stack / grid / padding / scroll
-- [ ] Button, IconButton, Toggle, Segmented, Tabs, Slider, ProgressBar,
-      ScrollBar, ListView (virtualized), Pager, TextEdit (native EDIT host),
-      NumberInput, ColorSwatch, Card, SectionTitle, EmptyState, Toast, CoverWall,
-      StatCard
-- [ ] Focus ring + Tab/arrow/gamepad navigation + adjust mode + scroll-into-view
-- [ ] Showcase: every widget, <= 5 lines per standard control
+- [x] `Ui<M>` container, message drain, `Invalidator` seam
+- [x] Layout helpers: `VStack`, `HStack`, `split_h/v`, `grid`, `padded`
+- [x] Button (glyph/primary/disabled), Toggle, Segmented, Tabs, Slider
+      (drag + keyboard adjust), ProgressBar, ListView (virtualized + wheel +
+      integrated scrollbar), Pager, ColorSwatch, Card, SectionTitle, StatCard,
+      EmptyState, Toast
+- [x] Focus ring + Tab/arrow navigation + adjust mode + Esc
+- [x] Showcase: 17 widgets, 600-row list; each standard control is 1 line
+- [x] Automated tests: hover invalidates exactly two rects, click emits one
+      message, Tab focuses and Enter activates, Esc leaves adjust mode
+- [ ] `TextEdit` / `NumberInput` native `EDIT` host — next task
+- [ ] `CoverWall` (image grid) — after the image API is exposed through `Ui`
+- [ ] Scroll container widget other than `ListView`
+- [ ] Gamepad module inside the framework (apps currently synthesize keys)
 
 ## M3 — accessibility
 
 - [ ] `A11ySink`, roles/values derived from widget type + props
+- [ ] List rows: publish only visible rows
 - [ ] UIA provider port (root/control providers, fragment navigation)
 - [ ] Patterns: Invoke, Toggle, RangeValue, Selection/SelectionItem
 - [ ] Focus events + stable runtime ids

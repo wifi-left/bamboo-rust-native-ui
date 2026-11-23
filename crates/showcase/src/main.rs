@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 wifi-left
 
-//! Bamboo Native UI showcase — M0 skeleton.
+//! Bamboo Native UI showcase — M2 widget library.
 //!
-//! The window is intentionally small: a themed shell, three interactive
-//! widgets, and a status line that reports how many dirty rectangles the last
-//! frame painted. Hovering a widget invalidates exactly two rectangles (the
-//! one left and the one entered), which is the core performance invariant of
-//! the framework.
+//! Demonstrates the declarative `Ui<M>` container: every standard control is
+//! added once, positioned on resize, and talks to the application through
+//! messages. Hovering repaints two rectangles; scrolling the list only paints
+//! visible rows; the focus ring is Tab/arrow driven.
 //!
 //! Run:
 //!   cargo run -p bamboo-native-ui-showcase
 //!   cargo run -p bamboo-native-ui-showcase -- --self-test
+//!   cargo run -p bamboo-native-ui-showcase -- --bench 3
 //!   cargo run -p bamboo-native-ui-showcase -- --light
 
 use std::process::ExitCode;
@@ -19,9 +19,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use bamboo_native_ui::layout::HStack;
+use bamboo_native_ui::widgets::{
+    Button, ColorSwatch, ListView, Pager, ProgressBar, SectionTitle, Segmented, Slider, StatCard,
+    Tabs, Toast, Toggle,
+};
 use bamboo_native_ui::{
-    Canvas, Cursor, Event, Host, KeyCode, PaintCtx, Palette, Painter, Rect, Size, TextAlign,
-    ThemeSettings, WindowBuilder, WindowHandle,
+    Canvas, Color, Cursor, Event, Host, PaintCtx, Rect, Row, Size, TextAlign, ThemeSettings, Ui,
+    WidgetId, WindowBuilder, WindowHandle,
 };
 
 fn main() -> ExitCode {
@@ -48,8 +53,8 @@ fn main() -> ExitCode {
 
     let result = WindowBuilder::new(host)
         .title("Bamboo Native UI — Showcase")
-        .size(980.0, 660.0)
-        .min_size(640.0, 420.0)
+        .size(1080.0, 720.0)
+        .min_size(820.0, 560.0)
         .theme(theme, dark)
         .run();
 
@@ -94,57 +99,26 @@ fn bench_seconds(args: &[String]) -> Option<f32> {
         .find_map(|arg| arg.strip_prefix("--bench=").and_then(|value| value.parse().ok()))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
+#[derive(Clone, Copy, Debug)]
+enum Msg {
     Primary,
-    Toggle,
-    ThemeSwitch,
+    Secondary,
+    Toggle(bool),
+    Segment(usize),
+    Tab(usize),
+    Volume(f32),
+    PlayRow(usize),
+    Page(i32),
+    Theme,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ButtonState {
-    Normal,
-    Hover,
-    Pressed,
-    Active,
-}
-
-#[derive(Clone, Copy)]
 struct Scene {
     sidebar: Rect,
-    span: Rect,
+    divider: Rect,
     brand: Rect,
-    nav: Rect,
     footer: Rect,
-    header: Rect,
-    subtitle: Rect,
-    primary: Rect,
-    toggle: Rect,
-    theme_switch: Rect,
-    counter: Rect,
-    status: Rect,
-}
-
-impl Scene {
-    fn new(size: Size) -> Self {
-        let sidebar_width = 220.0_f32.min(size.width * 0.4);
-        let left = sidebar_width + 32.0;
-        let width = (size.width - left - 32.0).max(0.0);
-        Self {
-            sidebar: Rect::from_xywh(0.0, 0.0, sidebar_width, size.height),
-            span: Rect::from_xywh(sidebar_width, 0.0, 1.0, size.height),
-            brand: Rect::from_xywh(18.0, 22.0, sidebar_width - 36.0, 28.0),
-            nav: Rect::from_xywh(18.0, 68.0, sidebar_width - 36.0, 132.0),
-            footer: Rect::from_xywh(18.0, size.height - 34.0, sidebar_width - 36.0, 18.0),
-            header: Rect::from_xywh(left, 34.0, width, 40.0),
-            subtitle: Rect::from_xywh(left, 78.0, width, 22.0),
-            primary: Rect::from_xywh(left, 132.0, 168.0, 40.0),
-            toggle: Rect::from_xywh(left + 180.0, 132.0, 168.0, 40.0),
-            theme_switch: Rect::from_xywh(left + 360.0, 132.0, 168.0, 40.0),
-            counter: Rect::from_xywh(left, 192.0, width, 22.0),
-            status: Rect::from_xywh(left, 220.0, width, 22.0),
-        }
-    }
+    toast: Rect,
+    list: Rect,
 }
 
 struct Showcase {
@@ -153,23 +127,29 @@ struct Showcase {
     self_test: bool,
     bench: Option<f32>,
     start: Instant,
+    ui: Ui<Msg>,
     scene: Scene,
-    hover: Option<Part>,
-    pressed: Option<Part>,
     counter: u64,
     toggle_on: bool,
+    volume: f32,
+    playing_row: Option<usize>,
+    page: usize,
+    pages: usize,
+    rows: Vec<Row>,
+    toast_until: Option<Instant>,
+    status: String,
+    last_status: (u64, u64, usize),
+    pulse: Rect,
     painted: Arc<AtomicU64>,
     paint_micros: Arc<AtomicU64>,
     ticks: Arc<AtomicU64>,
     invalids: Arc<AtomicU64>,
-    last_dirty: usize,
-    last_micros: u64,
-    counter_text: String,
-    status_text: String,
-    pulse: Rect,
 }
 
+const ROWS: usize = 600;
+
 impl Showcase {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         light: bool,
         self_test: bool,
@@ -179,102 +159,161 @@ impl Showcase {
         ticks: Arc<AtomicU64>,
         invalids: Arc<AtomicU64>,
     ) -> Self {
-        let scene = Scene::new(Size::new(980.0, 660.0));
+        let rows = make_rows(None);
+        let mut ui: Ui<Msg> = Ui::new();
+        ui.add(Button::new("primary", "主按钮", Msg::Primary).primary());
+        ui.add(Button::new("secondary", "次按钮", Msg::Secondary));
+        ui.add(Button::new("icon", "", Msg::Primary).glyph('\u{E768}'));
+        ui.add(Toggle::new("toggle", "开关", true, Msg::Toggle));
+        ui.add(Segmented::new(
+            "segmented",
+            &["全部", "最近", "收藏"],
+            0,
+            Msg::Segment,
+        ));
+        ui.add(Tabs::new("tabs", &["概览", "详情", "设置"], 0, Msg::Tab));
+        ui.add(Slider::new("volume", 0.6, 0.0..=1.0, Msg::Volume));
+        ui.add(ProgressBar::new("progress", 0.6).label("进度"));
+        ui.add(SectionTitle::new("list_title", "播放队列 · 600 行虚拟列表"));
+        ui.add(ListView::new("list").row_height(44.0).on_activate(Msg::PlayRow));
+        ui.add(Pager::new("pager", 0, 5, Msg::Page));
+        ui.add(SectionTitle::new("side_title", "组件状态"));
+        ui.add(ColorSwatch::new(
+            "swatch",
+            Color::rgb([127, 211, 168]),
+            "竹绿",
+        ));
+        ui.add(StatCard::new("stat1", "600", "示例行"));
+        ui.add(StatCard::new("stat2", "0", "点击次数"));
+        ui.add(Button::new("theme", "切换主题", Msg::Theme));
+        ui.add(Toast::new("toast"));
+        ui.set_rows(WidgetId::new("list"), rows.clone());
+
+        let scene = layout(&mut ui, Size::new(1080.0, 720.0));
+        let pulse = Rect::from_xywh(scene.list.left, scene.list.top, 40.0, 40.0);
+
         Self {
             theme: ThemeSettings::default(),
             dark: !light,
             self_test,
             bench,
             start: Instant::now(),
+            ui,
             scene,
-            hover: None,
-            pressed: None,
             counter: 0,
             toggle_on: true,
+            volume: 0.6,
+            playing_row: None,
+            page: 0,
+            pages: 5,
+            rows,
+            toast_until: None,
+            status: String::new(),
+            last_status: (0, 0, 0),
+            pulse,
             painted,
             paint_micros,
             ticks,
             invalids,
-            last_dirty: 0,
-            last_micros: 0,
-            counter_text: "点击次数：0".to_string(),
-            status_text: String::new(),
-            pulse: Rect::from_xywh(scene.primary.left, 300.0, 40.0, 40.0),
         }
     }
 
-    fn hit(&self, pos: bamboo_native_ui::Point) -> Option<Part> {
-        if self.scene.primary.contains_point(pos) {
-            Some(Part::Primary)
-        } else if self.scene.toggle.contains_point(pos) {
-            Some(Part::Toggle)
-        } else if self.scene.theme_switch.contains_point(pos) {
-            Some(Part::ThemeSwitch)
-        } else {
-            None
+    fn drain(&mut self, window: &mut WindowHandle<'_>) {
+        for message in self.ui.drain_messages() {
+            self.apply(message, window);
         }
     }
 
-    fn rect(&self, part: Part) -> Rect {
-        match part {
-            Part::Primary => self.scene.primary,
-            Part::Toggle => self.scene.toggle,
-            Part::ThemeSwitch => self.scene.theme_switch,
-        }
-    }
-
-    fn state(&self, part: Part) -> ButtonState {
-        if self.pressed == Some(part) {
-            ButtonState::Pressed
-        } else if self.hover == Some(part) {
-            ButtonState::Hover
-        } else {
-            match part {
-                Part::Toggle if self.toggle_on => ButtonState::Active,
-                _ => ButtonState::Normal,
-            }
-        }
-    }
-
-    fn activate(&mut self, part: Part, window: &mut WindowHandle<'_>) {
-        match part {
-            Part::Primary => {
+    fn apply(&mut self, message: Msg, window: &mut WindowHandle<'_>) {
+        match message {
+            Msg::Primary => {
                 self.counter += 1;
-                self.counter_text = format!("点击次数：{}", self.counter);
-                window.invalidate(self.scene.counter);
+                self.ui
+                    .set_label(WidgetId::new("primary"), format!("主按钮 {}", self.counter));
+                self.ui
+                    .set_label(WidgetId::new("stat2"), self.counter.to_string());
+                self.show_toast(format!("主按钮被点击 {} 次", self.counter), window);
             }
-            Part::Toggle => {
-                self.toggle_on = !self.toggle_on;
-                window.invalidate(self.scene.toggle);
+            Msg::Secondary => self.show_toast("次按钮被点击".to_string(), window),
+            Msg::Toggle(on) => {
+                self.toggle_on = on;
+                self.ui.set_toggle(WidgetId::new("toggle"), on);
+                self.show_toast(
+                    if on { "开关已打开" } else { "开关已关闭" }.to_string(),
+                    window,
+                );
             }
-            Part::ThemeSwitch => {
+            Msg::Segment(index) => {
+                self.ui.set_selected(WidgetId::new("segmented"), index);
+            }
+            Msg::Tab(index) => {
+                let labels = ["概览", "详情", "设置"];
+                self.ui.set_selected(WidgetId::new("tabs"), index);
+                self.show_toast(
+                    format!("切换到“{}”", labels.get(index).copied().unwrap_or("?")),
+                    window,
+                );
+            }
+            Msg::Volume(value) => {
+                self.volume = value;
+                self.ui.set_value(WidgetId::new("volume"), value);
+                self.ui.set_progress(WidgetId::new("progress"), value);
+            }
+            Msg::PlayRow(index) => {
+                if index >= self.rows.len() {
+                    return;
+                }
+                if let Some(old) = self.playing_row {
+                    self.rows[old].current = false;
+                }
+                self.rows[index].current = true;
+                self.playing_row = Some(index);
+                self.ui.set_rows(WidgetId::new("list"), self.rows.clone());
+                self.ui.set_selected(WidgetId::new("list"), index);
+                self.show_toast(format!("播放第 {} 首", index + 1), window);
+            }
+            Msg::Page(delta) => {
+                let next = (self.page as i32 + delta).clamp(0, self.pages as i32 - 1) as usize;
+                if next != self.page {
+                    self.page = next;
+                    self.ui.set_selected(WidgetId::new("pager"), next);
+                }
+            }
+            Msg::Theme => {
                 self.dark = !self.dark;
                 window.set_theme(self.theme.clone(), self.dark);
             }
         }
     }
+
+    fn show_toast(&mut self, text: String, window: &mut WindowHandle<'_>) {
+        self.ui.set_message(WidgetId::new("toast"), text, false);
+        self.toast_until = Some(Instant::now() + Duration::from_millis(2200));
+        window.invalidate(self.scene.toast);
+        window.set_animation_timer(Some(Duration::from_millis(120)));
+    }
 }
 
 impl Host for Showcase {
     fn started(&mut self, window: &mut WindowHandle<'_>) {
-        // The launcher (a console) may still cover the new window.
         window.raise();
+        self.ui.set_focus(WidgetId::new("primary"), window);
+        // The launcher window may still cover us; force one full frame so the
+        // self-test and benchmark actually exercise widget painting.
+        if self.self_test || self.bench.is_some() {
+            window.invalidate_all_force();
+        }
         if self.self_test {
             window.set_animation_timer(Some(Duration::from_millis(50)));
         } else if self.bench.is_some() {
             window.set_animation_timer(Some(Duration::from_millis(16)));
         }
-        if self.bench.is_some() && std::env::var_os("BAMBOO_UI_DEBUG").is_some() {
-            eprintln!(
-                "started: exposed={} pieces={}",
-                window.exposed(),
-                window.visible_pieces()
-            );
-        }
     }
 
     fn resize(&mut self, size: Size, _dpi: f32, window: &mut WindowHandle<'_>) {
-        self.scene = Scene::new(size);
+        let scene = layout(&mut self.ui, size);
+        self.pulse = Rect::from_xywh(scene.list.left, scene.list.top, 40.0, 40.0);
+        self.scene = scene;
         window.invalidate_all();
     }
 
@@ -285,165 +324,90 @@ impl Host for Showcase {
             window.quit(0);
             return;
         }
-        let Some(seconds) = self.bench else {
-            return;
-        };
-        if self.start.elapsed().as_secs_f32() >= seconds {
-            window.quit(0);
-            return;
-        }
-        // Animate a 40x40 pulse: only its old and new rectangles are
-        // invalidated, which is the two-rectangle invariant in action.
-        const PULSE: f32 = 40.0;
-        let old = self.pulse;
-        let floor = self.scene.primary.left;
-        let ceiling = (self.scene.status.right - PULSE).max(floor);
-        self.pulse.left += 6.0;
-        if self.pulse.left > ceiling {
-            self.pulse.left = floor;
-        }
-        self.pulse.right = self.pulse.left + PULSE;
-        self.pulse.bottom = self.pulse.top + PULSE;
-        window.invalidate_force(old);
-        window.invalidate_force(self.pulse);
-        window.flush();
-        if std::env::var_os("BAMBOO_UI_DEBUG").is_some() {
-            let tick = self.ticks.load(Ordering::Relaxed);
-            if tick % 20 == 0 {
-                eprintln!(
-                    "tick={tick} elapsed={:?} invalids={} pulse={:?}",
-                    self.start.elapsed(),
-                    window.invalidations(),
-                    self.pulse
-                );
+        if let Some(seconds) = self.bench {
+            if self.start.elapsed().as_secs_f32() >= seconds {
+                window.quit(0);
+                return;
             }
+            const PULSE: f32 = 40.0;
+            let old = self.pulse;
+            let floor = self.scene.list.left;
+            let ceiling = (self.scene.list.right - PULSE).max(floor);
+            self.pulse.left += 6.0;
+            if self.pulse.left > ceiling {
+                self.pulse.left = floor;
+            }
+            self.pulse.right = self.pulse.left + PULSE;
+            self.pulse.bottom = self.pulse.top + PULSE;
+            window.invalidate_force(old);
+            window.invalidate_force(self.pulse);
+            window.flush();
+            return;
+        }
+        if let Some(until) = self.toast_until
+            && Instant::now() >= until
+        {
+            self.toast_until = None;
+            self.ui.set_visible(WidgetId::new("toast"), false);
+            window.invalidate(self.scene.toast);
+            window.set_animation_timer(None);
         }
     }
 
     fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
         let started = Instant::now();
-        let dirty = ctx.dirty;
-        let full = Rect::from_size(ctx.size);
-        let hits = |rect: Rect| dirty.iter().any(|dirty| dirty.intersects(rect));
-        let painter = ctx.painter;
-        let canvas: &mut dyn Canvas = &mut *ctx.canvas;
-        let pal = *painter.palette();
-        let scene = self.scene;
-        let dirty_count = dirty.len();
-
-        if hits(full) {
-            canvas.fill_rect(full, pal.background);
-        }
-        if hits(scene.sidebar) {
-            canvas.fill_rect(scene.sidebar, pal.sidebar);
-            painter.fill(&mut *canvas, scene.span, pal.divider);
-            painter.text(
-                &mut *canvas,
-                scene.brand,
-                "Bamboo Native UI",
-                painter.brand(),
-                TextAlign::Left,
-                pal.accent_text,
-            );
-            painter.text(
-                &mut *canvas,
-                scene.nav,
-                "M0 · 骨架\n绘制：GDI 双缓冲\n事件：已归一\n无障碍：M3",
-                painter.small(),
-                TextAlign::Left,
-                pal.muted,
-            );
-            painter.text(
-                &mut *canvas,
-                scene.footer,
-                "v0.1.0 · framework",
-                painter.small(),
-                TextAlign::Left,
-                pal.text_disabled,
-            );
-        }
-        if hits(scene.header) {
-            painter.text(
-                &mut *canvas,
-                scene.header,
-                "Declarative native UI",
-                painter.title(),
-                TextAlign::Left,
-                pal.text,
-            );
-        }
-        if hits(scene.subtitle) {
-            painter.text(
-                &mut *canvas,
-                scene.subtitle,
-                "GDI · dirty rectangles · backend-abstracted · idle = 0 paints",
-                painter.small(),
-                TextAlign::Left,
-                pal.muted,
-            );
+        let dirty = ctx.dirty.len();
+        {
+            let full = Rect::from_size(ctx.size);
+            let hits = |rect: Rect| ctx.dirty.iter().any(|dirty| dirty.intersects(rect));
+            let painter = ctx.painter;
+            let canvas: &mut dyn Canvas = &mut *ctx.canvas;
+            let pal = *painter.palette();
+            let scene = &self.scene;
+            if hits(full) {
+                canvas.fill_rect(full, pal.background);
+            }
+            if hits(scene.sidebar) {
+                canvas.fill_rect(scene.sidebar, pal.sidebar);
+                painter.fill(&mut *canvas, scene.divider, pal.divider);
+                painter.text(
+                    &mut *canvas,
+                    scene.brand,
+                    "Bamboo Native UI",
+                    painter.brand(),
+                    TextAlign::Left,
+                    pal.accent_text,
+                );
+                painter.text(
+                    &mut *canvas,
+                    scene.footer,
+                    &self.status,
+                    painter.small(),
+                    TextAlign::Left,
+                    pal.muted,
+                );
+            }
         }
 
-        if hits(scene.primary) {
-            paint_button(
-                painter,
-                &mut *canvas,
-                &pal,
-                scene.primary,
-                "主按钮",
-                self.state(Part::Primary),
-            );
-        }
-        if hits(scene.toggle) {
-            let label = if self.toggle_on { "开关：开" } else { "开关：关" };
-            paint_button(
-                painter,
-                &mut *canvas,
-                &pal,
-                scene.toggle,
-                label,
-                self.state(Part::Toggle),
-            );
-        }
-        if hits(scene.theme_switch) {
-            let label = if self.dark { "切换：亮色" } else { "切换：暗色" };
-            paint_button(
-                painter,
-                &mut *canvas,
-                &pal,
-                scene.theme_switch,
-                label,
-                self.state(Part::ThemeSwitch),
-            );
-        }
-        if hits(scene.counter) {
-            painter.text(
-                &mut *canvas,
-                scene.counter,
-                &self.counter_text,
-                painter.body(),
-                TextAlign::Left,
-                pal.text,
-            );
-        }
-        if self.bench.is_some() && hits(self.pulse) {
-            canvas.ellipse(self.pulse, pal.accent);
+        self.ui.paint(ctx);
+
+        if self.bench.is_some() {
+            let pal = *ctx.painter.palette();
+            ctx.canvas.ellipse(self.pulse, pal.accent);
         }
 
         let micros = started.elapsed().as_micros() as u64;
         self.paint_micros.fetch_add(micros, Ordering::Relaxed);
-        if dirty_count != self.last_dirty || micros != self.last_micros {
-            self.last_dirty = dirty_count;
-            self.last_micros = micros;
-            self.status_text = format!("dirty rects: {dirty_count} · last paint: {micros} µs");
-        }
-        if hits(scene.status) {
-            painter.text(
-                &mut *canvas,
-                scene.status,
-                &self.status_text,
-                painter.small(),
-                TextAlign::Left,
-                pal.muted,
+        if dirty as u64 != self.last_status.0
+            || micros != self.last_status.1
+            || self.ui.len() != self.last_status.2
+        {
+            self.last_status = (dirty as u64, micros, self.ui.len());
+            self.status = format!(
+                "控件 {} · 脏区 {} · 绘制 {}µs",
+                self.ui.len(),
+                dirty,
+                micros
             );
         }
         self.painted.fetch_add(1, Ordering::Relaxed);
@@ -452,62 +416,42 @@ impl Host for Showcase {
     fn event(&mut self, event: &Event, window: &mut WindowHandle<'_>) -> bool {
         match *event {
             Event::PointerMove { pos, .. } => {
-                let hit = self.hit(pos);
-                if hit != self.hover {
-                    let old = self.hover;
-                    self.hover = hit;
-                    if let Some(part) = old {
-                        window.invalidate(self.rect(part));
-                    }
-                    if let Some(part) = hit {
-                        window.invalidate(self.rect(part));
-                    }
-                }
-                window.set_cursor(if hit.is_some() {
+                self.ui.pointer_move(pos, window);
+                window.set_cursor(if self.ui.hover_id().is_some() {
                     Cursor::Hand
                 } else {
                     Cursor::Arrow
                 });
+                self.drain(window);
                 true
             }
             Event::PointerLeave => {
+                self.ui.pointer_leave(window);
                 window.set_cursor(Cursor::Arrow);
-                if let Some(part) = self.hover.take() {
-                    window.invalidate(self.rect(part));
-                    true
-                } else {
-                    false
-                }
+                true
             }
             Event::PointerDown { pos, .. } => {
-                let hit = self.hit(pos);
-                if hit != self.pressed {
-                    let old = self.pressed;
-                    self.pressed = hit;
-                    if let Some(part) = old {
-                        window.invalidate(self.rect(part));
-                    }
-                    if let Some(part) = hit {
-                        window.invalidate(self.rect(part));
-                    }
-                }
-                hit.is_some()
+                self.ui.pointer_down(pos, window);
+                self.drain(window);
+                true
             }
             Event::PointerUp { pos, .. } => {
-                let pressed = self.pressed.take();
-                if let Some(part) = pressed {
-                    window.invalidate(self.rect(part));
-                    if self.hit(pos) == Some(part) {
-                        self.activate(part, window);
-                    }
+                self.ui.pointer_up(pos, window);
+                self.drain(window);
+                true
+            }
+            Event::Wheel { pos, delta_y, .. } => {
+                let handled = self.ui.wheel(pos, delta_y, window);
+                self.drain(window);
+                handled
+            }
+            Event::Key(key) => {
+                if self.ui.key(key, window) {
+                    self.drain(window);
                     true
                 } else {
                     false
                 }
-            }
-            Event::Key(key) if key.code == KeyCode::Escape => {
-                window.quit(0);
-                true
             }
             _ => false,
         }
@@ -518,20 +462,83 @@ impl Host for Showcase {
     }
 }
 
-fn paint_button(
-    painter: &Painter,
-    canvas: &mut dyn Canvas,
-    pal: &Palette,
-    rect: Rect,
-    label: &str,
-    state: ButtonState,
-) {
-    let (background, text) = match state {
-        ButtonState::Normal => (pal.button_bg, pal.muted),
-        ButtonState::Hover => (pal.button_hover, pal.text),
-        ButtonState::Pressed => (pal.button_pressed, pal.accent_text),
-        ButtonState::Active => (pal.button_active, pal.accent_text),
-    };
-    canvas.fill_rect(rect, background);
-    painter.text(canvas, rect, label, painter.small(), TextAlign::Center, text);
+fn make_rows(playing: Option<usize>) -> Vec<Row> {
+    (0..ROWS)
+        .map(|index| {
+            Row::new(format!("曲目 {:03}", index + 1))
+                .subtitle(format!("艺人 {} · 专辑 {}", index % 17, index % 9))
+                .trailing(format!("{}:{:02}", 3 + index % 2, (index * 7) % 60))
+                .current(playing == Some(index))
+        })
+        .collect()
+}
+
+fn layout(ui: &mut Ui<Msg>, size: Size) -> Scene {
+    let sidebar = Rect::from_xywh(0.0, 0.0, 220.0, size.height);
+    let left = 252.0;
+    let right = (size.width - 32.0).max(left + 200.0);
+    let top = 20.0;
+
+    let buttons_row = Rect::from_xywh(left, top + 36.0, right - left, 36.0);
+    let mut row = HStack::new(buttons_row, 8.0);
+    let primary = row.next(140.0);
+    let secondary = row.next(140.0);
+    let icon = row.next(44.0);
+    let toggle = row.next(190.0);
+
+    let segmented_row = Rect::from_xywh(left, top + 84.0, right - left, 32.0);
+    let mut row = HStack::new(segmented_row, 12.0);
+    let segmented = row.next(300.0);
+    let tabs = row.remaining();
+
+    let slider = Rect::from_xywh(left, top + 128.0, right - left, 32.0);
+    let progress = Rect::from_xywh(left, top + 168.0, right - left, 24.0);
+    let list_title = Rect::from_xywh(left, top + 200.0, right - left, 22.0);
+    let pager = Rect::from_xywh(left, size.height - 52.0, right - left, 32.0);
+    let list = Rect::from_xywh(
+        left,
+        top + 228.0,
+        right - left,
+        (pager.top - 12.0 - (top + 228.0)).max(60.0),
+    );
+
+    let side_title = Rect::from_xywh(18.0, 24.0, 184.0, 22.0);
+    let swatch = Rect::from_xywh(18.0, 54.0, 184.0, 32.0);
+    let stat1 = Rect::from_xywh(18.0, 98.0, 184.0, 72.0);
+    let stat2 = Rect::from_xywh(18.0, 180.0, 184.0, 72.0);
+    let theme = Rect::from_xywh(18.0, size.height - 56.0, 184.0, 36.0);
+    let footer = Rect::from_xywh(18.0, size.height - 96.0, 184.0, 32.0);
+    let toast = Rect::from_xywh(
+        (size.width - 380.0).max(16.0),
+        size.height - 64.0,
+        340.0,
+        44.0,
+    );
+
+    ui.set_rect(WidgetId::new("primary"), primary);
+    ui.set_rect(WidgetId::new("secondary"), secondary);
+    ui.set_rect(WidgetId::new("icon"), icon);
+    ui.set_rect(WidgetId::new("toggle"), toggle);
+    ui.set_rect(WidgetId::new("segmented"), segmented);
+    ui.set_rect(WidgetId::new("tabs"), tabs);
+    ui.set_rect(WidgetId::new("volume"), slider);
+    ui.set_rect(WidgetId::new("progress"), progress);
+    ui.set_rect(WidgetId::new("list_title"), list_title);
+    ui.set_rect(WidgetId::new("list"), list);
+    ui.set_rect(WidgetId::new("pager"), pager);
+    ui.set_rect(WidgetId::new("side_title"), side_title);
+    ui.set_rect(WidgetId::new("swatch"), swatch);
+    ui.set_rect(WidgetId::new("stat1"), stat1);
+    ui.set_rect(WidgetId::new("stat2"), stat2);
+    ui.set_rect(WidgetId::new("theme"), theme);
+    ui.set_rect(WidgetId::new("toast"), toast);
+
+    Scene {
+        sidebar,
+        divider: Rect::from_xywh(220.0, 0.0, 1.0, size.height),
+        brand: Rect::from_xywh(18.0, 22.0, 184.0, 28.0),
+        footer,
+        toast,
+        list,
+    }
 }

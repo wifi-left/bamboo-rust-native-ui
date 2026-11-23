@@ -76,3 +76,18 @@ project's `LICENSE`/`NOTICE` alongside the player's terms.
 Earlier commits declared MIT in `Cargo.toml` metadata (no LICENSE file existed);
 those snapshots remain MIT-licensed. Both are permissive, so the change is
 compatible for downstream users.
+
+## D11. Widget-level dynamic dispatch is allowed
+
+`Ui<M>` stores `Box<dyn Widget<M>>`. Dispatch happens once per visible widget
+(around 20 calls per frame), never per list row: `ListView` paints its rows from
+a plain `Vec<Row>` and later publishes only the visible ones to accessibility.
+This keeps the paint path allocation-free while preserving a simple, extensible
+widget contract.
+
+## D12. Invalidation goes through `Invalidator`
+
+`Ui` never touches Win32. Every state change calls
+`Invalidator::invalidate(rect)`; `WindowHandle` implements it in production and
+unit tests use a recording sink. This is what makes "hover invalidates exactly
+two rectangles" a testable invariant instead of a claim.

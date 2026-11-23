@@ -19,8 +19,12 @@ pub mod backend;
 pub mod color;
 pub mod event;
 pub mod geometry;
+pub mod layout;
 pub mod painter;
 pub mod theme;
+pub mod ui;
+pub mod widget;
+pub mod widgets;
 
 #[cfg(windows)]
 pub mod host;
@@ -36,6 +40,8 @@ pub use event::{Event, KeyCode, KeyEvent, MouseButton};
 pub use geometry::{Insets, Point, Rect, Size};
 pub use painter::Painter;
 pub use theme::{ACCENT_NAMES, ACCENT_PRESETS, ListDensity, Palette, ThemeSettings};
+pub use ui::{Invalidator, Ui};
+pub use widget::{Row, Widget, WidgetId, WidgetInput, WidgetPaint, WidgetState};
 
 #[cfg(windows)]
 pub use host::{Host, PaintCtx};
