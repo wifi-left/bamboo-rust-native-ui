@@ -2,69 +2,33 @@
 // Copyright 2026 wifi-left
 
 //! Platform backends.
+//!
+//! `windows/` and `linux/` implement the same public surface. The target is
+//! selected here; `lib.rs` re-exports `WindowBuilder`, `WindowHandle` and
+//! [`RunResult`].
 
 #[cfg(windows)]
-pub mod window;
+mod windows;
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 #[cfg(windows)]
-pub mod keyboard;
+pub use windows::{WHEEL_PAGE_LINES, WindowBuilder, WindowHandle, wheel_lines};
+
+#[cfg(target_os = "linux")]
+pub use linux::{WHEEL_PAGE_LINES, WindowBuilder, WindowHandle, wheel_lines};
 
 #[cfg(windows)]
-pub(crate) mod uia;
+pub use windows::keyboard;
 
+/// Result type of [`WindowBuilder::run`](crate::WindowBuilder::run). On
+/// Windows it is `windows::core::Result`; Linux uses `std::io::Result`.
 #[cfg(windows)]
-pub(crate) mod dialog;
+pub type RunResult<T> = windows_core::Result<T>;
 
-#[cfg(windows)]
-pub(crate) mod color_window;
+#[cfg(target_os = "linux")]
+pub type RunResult<T> = std::io::Result<T>;
 
-#[cfg(windows)]
-pub(crate) mod menu;
-
-#[cfg(windows)]
-pub(crate) mod dark_theme;
-
-#[cfg(windows)]
-pub(crate) mod drag_drop;
-
-#[cfg(windows)]
-pub(crate) mod notification;
-
-#[cfg(windows)]
-pub(crate) mod tooltip;
-
-#[cfg(windows)]
-pub use window::{WindowBuilder, WindowHandle};
-
-/// Lines a wheel notch scrolls, from the system setting
-/// (`SPI_GETWHEELSCROLLLINES`, 3 by default). The "scroll a page" choice is
-/// reported as [`WHEEL_PAGE_LINES`] and a failed query falls back to 3.
-#[cfg(windows)]
-pub fn wheel_lines() -> f32 {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
-    };
-    let mut lines: u32 = 3;
-    let result = unsafe {
-        SystemParametersInfoW(
-            SPI_GETWHEELSCROLLLINES,
-            0,
-            Some(&mut lines as *mut u32 as *mut std::ffi::c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    if result.is_err() || lines == 0 {
-        return 3.0;
-    }
-    // WHEEL_PAGESCROLL (MAXDWORD) asks for a page per notch; the scrollable
-    // widgets turn the marker into "the whole range".
-    if lines >= WHEEL_PAGE_LINES as u32 {
-        WHEEL_PAGE_LINES
-    } else {
-        lines as f32
-    }
-}
-
-/// Marker for "a notch scrolls a page" in [`wheel_lines`].
-#[cfg(windows)]
-pub const WHEEL_PAGE_LINES: f32 = 100.0;
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("bamboo-native-ui currently supports Windows and Linux/X11");

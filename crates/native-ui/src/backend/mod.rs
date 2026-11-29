@@ -17,9 +17,10 @@ use crate::color::Color;
 use crate::geometry::{Corners, Rect, Size};
 
 #[cfg(all(windows, feature = "gdi"))]
-pub mod d2d;
+pub mod windows;
+
 #[cfg(all(windows, feature = "gdi"))]
-pub mod gdi;
+pub use windows::{d2d, gdi};
 
 /// Which renderer paints the window's back buffer.
 ///
@@ -63,6 +64,61 @@ impl Renderer {
             Renderer::D2dHardware => "d2d-hardware",
         }
     }
+
+    /// The half of the frame this renderer produces pixels with.
+    #[cfg(windows)]
+    pub(crate) fn canvas_kind(self) -> CanvasKind {
+        match self {
+            Renderer::Gdi => CanvasKind::Gdi,
+            Renderer::D2dSoftware => CanvasKind::D2dSoftware,
+            Renderer::D2dHardware => CanvasKind::D2dHardware,
+        }
+    }
+
+    /// How the produced pixels reach the window. P1 only has the GDI blit;
+    /// P2 adds a `CustomBackend` presenter.
+    #[cfg(windows)]
+    pub(crate) fn present_kind(self) -> PresentKind {
+        match self {
+            Renderer::Gdi | Renderer::D2dSoftware | Renderer::D2dHardware => PresentKind::Gdi,
+        }
+    }
+}
+
+/// Which `Canvas` implementation paints the back buffer.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CanvasKind {
+    Gdi,
+    D2dSoftware,
+    D2dHardware,
+}
+
+/// How the back buffer reaches the window.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentKind {
+    Gdi,
+}
+
+/// The pixel layout of a readable back buffer. Presenters and custom backends
+/// read pixels in this format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// Premultiplied-agnostic 8-bit BGRA, little-endian (`0xAARRGGBB` in a
+    /// `u32`). GDI's DIB sections and the Win32 compositor use this order.
+    Bgra8,
+}
+
+/// A borrowed view of the back buffer for a presenter or `CustomBackend`.
+#[derive(Clone, Copy, Debug)]
+pub struct BufferInfo<'a> {
+    pub data: &'a [u8],
+    pub width: i32,
+    pub height: i32,
+    /// Bytes per row.
+    pub stride: i32,
+    pub format: PixelFormat,
 }
 
 /// Font weight, mapped to platform-specific numeric weights by the backend.

@@ -107,7 +107,7 @@ use windows::core::{PCWSTR, Result, w};
 use crate::a11y::{A11yAction, A11yActionKind, AnnouncementPriority};
 use crate::color::Rgba;
 use crate::backend::TextAlign;
-use crate::backend::Renderer;
+use crate::backend::{CanvasKind, PresentKind, Renderer};
 use crate::backend::d2d::{D2dCanvas, D2dResources};
 use crate::backend::gdi::{GdiCanvas, GdiDoubleBuffer, GdiResources};
 use crate::dialog::{Dialog, DialogId, DialogResult, MessageIcon};
@@ -119,13 +119,13 @@ use crate::hotkey::{Hotkey, HotkeyModifiers, is_modifier_vk};
 use crate::menu::{Menu, MenuBarModel, MenuDecision, MenuEvent, MenuSource};
 use crate::notification::{Notification, NotificationResult};
 use crate::painter::Painter;
-use crate::platform::dark_theme;
-use crate::platform::dialog as native_dialog;
-use crate::platform::drag_drop;
-use crate::platform::notification as native_notification;
-use crate::platform::menu as native_menu;
-use crate::platform::tooltip::{self, TooltipWindow};
-use crate::platform::uia::{
+use super::dark_theme;
+use super::dialog as native_dialog;
+use super::drag_drop;
+use super::notification as native_notification;
+use super::menu as native_menu;
+use super::tooltip::{self, TooltipWindow};
+use super::uia::{
     A11yRequest, A11yTree, UiaProvider, WM_APP_A11Y_ACTION, announce, raise_changes,
 };
 use crate::tray::{TrayAction, TrayEvent, TrayIcon, TrayImage};
@@ -932,18 +932,18 @@ impl WindowState {
             let painter = &self.painter;
             // The back buffer and the dirty blit are identical in every mode;
             // only the drawing half of the frame changes.
-            let mut canvas: Box<dyn crate::backend::Canvas> = match renderer {
-                Renderer::Gdi => {
+            let mut canvas: Box<dyn crate::backend::Canvas> = match renderer.canvas_kind() {
+                CanvasKind::Gdi => {
                     Box::new(GdiCanvas::new(back, &mut self.gdi, scale, self.dpi))
                 }
-                kind => match D2dCanvas::new(
+                CanvasKind::D2dSoftware | CanvasKind::D2dHardware => match D2dCanvas::new(
                     back,
                     &mut self.d2d,
                     scale,
                     self.dpi,
                     client_w,
                     client_h,
-                    kind,
+                    renderer,
                 ) {
                     Some(canvas) => Box::new(canvas),
                     None => {
@@ -952,6 +952,7 @@ impl WindowState {
                     }
                 },
             };
+            debug_assert_eq!(renderer.present_kind(), PresentKind::Gdi);
             let mut ctx = PaintCtx {
                 painter,
                 canvas: &mut *canvas,
@@ -1043,7 +1044,7 @@ impl WindowState {
         if !self.system_drag || !self.ole {
             return;
         }
-        let effect = crate::platform::drag_drop::begin_drag(self.hwnd, data);
+        let effect = super::drag_drop::begin_drag(self.hwnd, data);
         self.ole_drag = None;
         let _ = self.with_host(|host, window| host.drag_finished(effect, window));
     }
@@ -1316,13 +1317,13 @@ impl WindowState {
             // Never short-circuit a show request on the local flag: the shell
             // keyboard can be dismissed by its own close button while the
             // flag still says "ours", and re-showing it is idempotent.
-            let shown = crate::platform::keyboard::show(crate::platform::keyboard::Layout::Gamepad);
+            let shown = super::keyboard::show(super::keyboard::Layout::Gamepad);
             self.soft_keyboard = shown;
             shown
         } else {
             if self.soft_keyboard {
                 self.soft_keyboard = false;
-                crate::platform::keyboard::hide();
+                super::keyboard::hide();
             }
             true
         }
@@ -1330,7 +1331,7 @@ impl WindowState {
 
     fn dismiss_soft_keyboard(&mut self) {
         if std::mem::take(&mut self.soft_keyboard) {
-            crate::platform::keyboard::hide();
+            super::keyboard::hide();
         }
     }
 
@@ -3978,7 +3979,7 @@ impl WindowBuilder {
     }
 
     /// Create the window, run the message loop, and return the exit code.
-    pub fn run(self) -> Result<i32> {
+    pub fn run(self) -> crate::platform::RunResult<i32> {
         ensure_process_dpi_awareness();
         // Native popups (menus, some shell dialogs) follow the page's
         // dark/light decision; this must run before the first window exists so
@@ -5065,13 +5066,13 @@ impl UiHost for WindowHandle<'_> {
         // The touch layout: the shell picks the touch keyboard (the gamepad
         // one an application may have raised is the same window, so the flag
         // stays shared and one dismissal path covers both).
-        let shown = crate::platform::keyboard::show(crate::platform::keyboard::Layout::Touch);
+        let shown = super::keyboard::show(super::keyboard::Layout::Touch);
         self.state.soft_keyboard = shown;
         shown
     }
 
     fn soft_keyboard_open(&self) -> bool {
-        crate::platform::keyboard::is_open()
+        super::keyboard::is_open()
     }
 
     fn start_drag(&mut self, data: DragData) -> bool {

@@ -33,7 +33,6 @@ pub trait Invalidator {
     fn invalidate(&mut self, rect: Rect);
 }
 
-#[cfg(windows)]
 impl Invalidator for WindowHandle<'_> {
     fn invalidate(&mut self, rect: Rect) {
         WindowHandle::invalidate(self, rect);

@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWLP_USERDATA};
 
 use crate::drag::{DragData, DropEffect};
 use crate::geometry::Point;
-use crate::platform::window::WindowState;
+use super::window::WindowState;
 
 /// Initialize OLE for this thread. Repeated calls are reference counted and
 /// balanced by [`uninitialize`]; a thread already in a conflicting apartment

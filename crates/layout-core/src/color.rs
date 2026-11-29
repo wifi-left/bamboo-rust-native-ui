@@ -59,13 +59,13 @@ impl Color {
         self.mix(Color::new(0, 0, 0), t)
     }
 
-    /// `COLORREF` value (`0x00BBGGRR`) for the Windows backend.
-    #[cfg(windows)]
+    /// `COLORREF`-compatible value (`0x00BBGGRR`), used by the Windows
+    /// backend and the process-wide custom-color wells. The byte order is
+    /// portable; calling it on another platform does not imply Win32.
     pub fn to_colorref(self) -> u32 {
         ((self.b as u32) << 16) | ((self.g as u32) << 8) | self.r as u32
     }
 
-    #[cfg(windows)]
     pub const fn from_colorref(value: u32) -> Self {
         Self::new(value as u8, (value >> 8) as u8, (value >> 16) as u8)
     }

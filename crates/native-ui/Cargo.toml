@@ -20,6 +20,13 @@ theme-xml = ["bamboo-native-ui-layout-core/parse"]
 layout-compiled = []
 # M7: debug form + hot reload (opt-in).
 debug-form = ["layout-xml"]
+# M8 skeleton: user-provided GPU/Vulkan presenters. P2 wires the optional
+# `raw-window-handle` dependency; nothing is linked until then.
+custom-backend = []
+# M8 skeleton: Linux/X11 host + MIT-SHM presenter (P3).
+x11 = []
+# M8 skeleton: portable CPU canvas for Linux (P3).
+software = []
 
 [dependencies]
 tracing = "0.1.44"

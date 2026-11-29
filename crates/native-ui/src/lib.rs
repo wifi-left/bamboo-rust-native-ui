@@ -17,6 +17,12 @@
 
 pub mod a11y;
 pub mod backend;
+#[cfg(all(windows, not(feature = "gdi")))]
+compile_error!(
+    "Windows builds require the `gdi` feature (enabled by default). Disable it only for \
+     host-side/headless crates that do not build the window layer."
+);
+
 pub mod color;
 pub mod dialog;
 pub mod drag;
@@ -59,9 +65,7 @@ pub mod ui;
 pub mod widget;
 pub mod widgets;
 
-#[cfg(windows)]
 pub mod host;
-#[cfg(windows)]
 pub mod platform;
 
 #[cfg(windows)]
@@ -110,9 +114,7 @@ pub use widget::{
     WidgetId, WidgetInput, WidgetPaint, WidgetState,
 };
 
-#[cfg(windows)]
 pub use host::{CloseReason, Host, PaintCtx, WindowVisualState};
 #[cfg(windows)]
 pub use platform::keyboard as soft_keyboard;
-#[cfg(windows)]
-pub use platform::{WindowBuilder, WindowHandle};
+pub use platform::{RunResult, WindowBuilder, WindowHandle};

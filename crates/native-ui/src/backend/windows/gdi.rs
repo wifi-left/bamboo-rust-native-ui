@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
     DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
     DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    Ellipse, FillRect, GRADIENT_FILL_RECT_V, GRADIENT_RECT, GetStockObject, GradientFill,
+    Ellipse, FillRect, GdiFlush, GRADIENT_FILL_RECT_V, GRADIENT_RECT, GetStockObject, GradientFill,
     HALFTONE, HBRUSH, HBITMAP, HDC, HFONT, HGDIOBJ, IntersectClipRect, NULL_PEN, OUT_DEFAULT_PRECIS,
     RestoreDC, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetStretchBltMode,
     SetTextColor, StretchDIBits, TRANSPARENT, TRIVERTEX,
@@ -27,8 +27,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::core::PCWSTR;
 
 use crate::backend::{
-    composite_round_rect, composite_round_stroke, Canvas, FontFace, ImageData, ImageId, TextAlign,
-    TextStyle, TextOverflow,
+    BufferInfo, PixelFormat, composite_round_rect, composite_round_stroke, Canvas, FontFace,
+    ImageData, ImageId, TextAlign, TextStyle, TextOverflow,
 };
 use crate::color::Color;
 use crate::geometry::{Corners, PxRect, Rect, Size};
@@ -821,6 +821,16 @@ pub struct GdiDoubleBuffer {
     dc: Option<HDC>,
     bitmap: Option<HBITMAP>,
     old: Option<HGDIOBJ>,
+    /// Top-down 32-bpp DIB pixels (`0` when absent). Stored as a `usize` so the
+    /// buffer keeps its `Send`/`Sync` auto traits; the memory is owned by
+    /// `bitmap`.
+    bits: usize,
+    stride: i32,
+    /// Whether this buffer was created as a readable DIB section. The default
+    /// fast path is a device-dependent bitmap: GDI ClearType into a DIB is
+    /// much slower for text-heavy pages, so only a presenter that needs pixels
+    /// asks for this mode (P2).
+    readable: bool,
     size: (i32, i32),
 }
 
@@ -836,13 +846,34 @@ impl GdiDoubleBuffer {
             dc: None,
             bitmap: None,
             old: None,
+            bits: 0,
+            stride: 0,
+            readable: false,
             size: (0, 0),
         }
     }
 
-    /// Create or resize the back buffer to `width` x `height` physical pixels.
+    /// Create or resize the fast back buffer to `width` x `height` physical
+    /// pixels. A device-dependent bitmap is the default: GDI ClearType into a
+    /// DIB section is much slower on text-heavy pages, so readability is
+    /// opt-in via [`Self::ensure_readable`].
     pub fn ensure(&mut self, reference: HDC, width: i32, height: i32) {
-        if self.dc.is_some() && self.size == (width, height) {
+        self.ensure_mode(reference, width, height, false);
+    }
+
+    /// Create or resize a readable back buffer: a top-down 32-bpp DIB section
+    /// (BGRA). `dc()`/`blit()` behave exactly as before, and [`Self::buffer`]
+    /// exposes the pixels for a `CustomBackend` presenter.
+    pub fn ensure_readable(&mut self, reference: HDC, width: i32, height: i32) {
+        self.ensure_mode(reference, width, height, true);
+    }
+
+    fn ensure_mode(&mut self, reference: HDC, width: i32, height: i32, readable: bool) {
+        if width <= 0 || height <= 0 {
+            self.release();
+            return;
+        }
+        if self.dc.is_some() && self.size == (width, height) && self.readable == readable {
             return;
         }
         self.release();
@@ -851,8 +882,38 @@ impl GdiDoubleBuffer {
             if dc.is_invalid() {
                 return;
             }
-            let bitmap = CreateCompatibleBitmap(reference, width, height);
-            if bitmap.is_invalid() {
+            if !readable {
+                let bitmap = CreateCompatibleBitmap(reference, width, height);
+                if bitmap.is_invalid() {
+                    let _ = DeleteDC(dc);
+                    return;
+                }
+                let old = SelectObject(dc, HGDIOBJ(bitmap.0));
+                self.dc = Some(dc);
+                self.bitmap = Some(bitmap);
+                self.old = Some(old);
+                self.bits = 0;
+                self.stride = 0;
+                self.readable = false;
+                self.size = (width, height);
+                return;
+            }
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB.0;
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let Ok(bitmap) =
+                CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                let _ = DeleteDC(dc);
+                return;
+            };
+            if bits.is_null() {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
                 let _ = DeleteDC(dc);
                 return;
             }
@@ -860,12 +921,36 @@ impl GdiDoubleBuffer {
             self.dc = Some(dc);
             self.bitmap = Some(bitmap);
             self.old = Some(old);
+            self.bits = bits as usize;
+            self.stride = width * 4;
+            self.readable = true;
             self.size = (width, height);
         }
     }
 
     pub fn dc(&self) -> Option<HDC> {
         self.dc
+    }
+
+    /// The readable pixels of the back buffer. Only a buffer created with
+    /// [`Self::ensure_readable`] has them; the fast compatible-bitmap mode
+    /// returns `None`. Flushes GDI's batch first, so the slice holds the final
+    /// frame even when the drawing calls were still queued.
+    pub fn buffer(&self) -> Option<BufferInfo<'_>> {
+        if !self.readable || self.bits == 0 || self.size.0 <= 0 || self.size.1 <= 0 {
+            return None;
+        }
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let len = self.stride as usize * self.size.1 as usize;
+        Some(BufferInfo {
+            data: unsafe { std::slice::from_raw_parts(self.bits as *const u8, len) },
+            width: self.size.0,
+            height: self.size.1,
+            stride: self.stride,
+            format: PixelFormat::Bgra8,
+        })
     }
 
     pub fn release(&mut self) {
@@ -879,6 +964,9 @@ impl GdiDoubleBuffer {
             if let Some(bitmap) = self.bitmap.take() {
                 let _ = DeleteObject(HGDIOBJ(bitmap.0));
             }
+            self.bits = 0;
+            self.stride = 0;
+            self.readable = false;
             self.size = (0, 0);
         }
     }
@@ -2263,5 +2351,45 @@ mod frame_bench {
             let _ = DeleteDC(dc);
             let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen);
         }
+    }
+}
+
+#[cfg(test)]
+mod dib_buffer_tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, FillRect, GetDC, ReleaseDC};
+
+    #[test]
+    fn the_back_buffer_is_a_readable_top_down_bgra_dib() {
+        let screen = unsafe { GetDC(None) };
+        assert!(!screen.is_invalid(), "screen DC");
+        let mut buffer = GdiDoubleBuffer::new();
+        buffer.ensure_readable(screen, 4, 3);
+        let dc = buffer.dc().expect("back buffer DC");
+        // COLORREF 0x00332211 -> R=0x11, G=0x22, B=0x33.
+        let brush = unsafe { CreateSolidBrush(COLORREF(0x0033_2211)) };
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 3,
+        };
+        unsafe {
+            FillRect(dc, &rect, brush);
+        }
+        let info = buffer.buffer().expect("readable pixels");
+        assert_eq!((info.width, info.height, info.stride), (4, 3, 16));
+        assert_eq!(info.format, PixelFormat::Bgra8);
+        assert_eq!(info.data.len(), 3 * 16);
+        assert_eq!(&info.data[0..4], &[0x33, 0x22, 0x11, 0x00]);
+        let mut fast = GdiDoubleBuffer::new();
+        fast.ensure(screen, 4, 3);
+        assert!(fast.buffer().is_none(), "the fast path is not readable");
+        fast.release();
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+            let _ = ReleaseDC(None, screen);
+        }
+        buffer.release();
     }
 }

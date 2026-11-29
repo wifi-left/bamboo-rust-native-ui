@@ -12,6 +12,23 @@ HANDOFF.md
 TODO.md
 /docs/archive/
 
+# local machine/account data (never commit)
+/.env
+/.env.*
+!/.env.example
+*.local
+*.secret
+/secrets/
+/credentials/
+/wsl-local*
+/.wslconfig
+/id_rsa*
+/*.pem
+/*.key
+
+# local build/cache state
+/.cache/
+
 # local debug captures
 /err.txt
 *.dmp

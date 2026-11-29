@@ -22,7 +22,7 @@ use crate::dialog::ColorWindow;
 use crate::event::{Cursor, Event, KeyCode};
 use crate::geometry::{Point, Rect, Size};
 use crate::host::{Host, PaintCtx};
-use crate::platform::window::{WindowBuilder, WindowHandle};
+use super::window::{WindowBuilder, WindowHandle};
 use crate::theme::ThemeSettings;
 use crate::ui::Ui;
 use crate::widget::{Widget, WidgetId, WidgetInput, WidgetPaint, WidgetState};
