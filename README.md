@@ -1,8 +1,9 @@
 # Bamboo Native UI
 
-A small, declarative native Windows UI framework, built for Bamboo Music
-Player. GDI + dirty-rectangle rendering, a backend-abstracted painter, and no
-egui, wgpu or WebView.
+A small, declarative native UI framework for Windows and Linux/X11, built for
+Bamboo Music Player. GDI + dirty-rectangle rendering on Windows, a portable
+software canvas on Linux, a backend-abstracted painter, and no egui, wgpu or
+WebView.
 
 > **AI-assisted project.** The code, tests and documentation are largely
 > generated or co-written by AI coding assistants and may contain mistakes.
@@ -19,8 +20,9 @@ framework keeps the opposite contract:
 - Idle means zero paints. No periodic repaint without an explicit timer.
 - Paint-path allocations are forbidden; brushes, fonts and converted images are
   cached for the lifetime of the window.
-- Public types are platform-neutral; the Win32/GDI/Direct2D host is the only
-  platform layer.
+- Public types are platform-neutral. Windows paints with GDI/Direct2D; the
+  Linux/X11 host uses a portable BGRA software canvas and cosmic-text. Native
+  menus, dialogs, tray, UI Automation and IME remain Windows-only.
 
 ## Features
 
@@ -35,6 +37,9 @@ framework keeps the opposite contract:
   Rust (`layout-compiled` / `layout_xml!`).
 - `.buitheme` theme documents that declare a whole palette (`theme-xml`).
 - GDI default, Direct2D software/hardware backends.
+- Linux/X11 core: window host, BGRA software canvas + cosmic-text, MIT-SHM
+  presentation (PutImage fallback), clipboard and painted text editors. The
+  native menus/dialogs/tray/UIA/IME remain Windows-only.
 - Application-provided GPU/Vulkan presenters through `custom-backend` (the
   standalone wgpu example lives in `examples/custom-backend-wgpu`; the main
   crate never depends on wgpu).

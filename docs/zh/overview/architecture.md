@@ -53,7 +53,12 @@
   └────────────────────────────────────┘
 ```
 
-宿主边界仅限 Windows：`crate::host`、`crate::platform` 和 `windows` crate 依赖都在 `#[cfg(windows)]` 之后编译。`Painter`/`Canvas` 之上的所有内容都能在任何平台上编译，这正是控件测试可以在没有窗口的情况下运行的原因。
+宿主边界按目标拆分：`platform/windows`（Win32/GDI/Direct2D）与
+`platform/linux`（`x11rb`、软件画板与 cosmic-text）实现同一套
+`Host`/`WindowHandle` 接口。`windows` 与 X11 crate 都是按目标引入的依赖；
+`Painter`/`Canvas` 之上的内容保持可移植，这正是控件测试可以在没有窗口的
+情况下运行的原因。原生菜单、对话框、托盘、UI Automation 与 IME 仍仅限
+Windows。
 
 ## 消息流程
 

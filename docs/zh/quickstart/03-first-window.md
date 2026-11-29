@@ -36,7 +36,7 @@
 
 ### 1. 理解各个部件
 
-- **`WindowBuilder`** 创建原生窗口、运行消息循环并拥有后台缓冲。`WindowBuilder::new(host)` 按值接收你的 `Host`；调用链以 `run()` 结束，它会阻塞直到窗口关闭。这里必须使用 Windows：窗口宿主只在 Windows 上编译。
+- **`WindowBuilder`** 创建原生窗口、运行消息循环并拥有后台缓冲。`WindowBuilder::new(host)` 按值接收你的 `Host`；调用链以 `run()` 结束，它会阻塞直到窗口关闭。Windows 宿主用 GDI/Direct2D 绘制；Linux/X11 使用软件画板。原生菜单、对话框、托盘、UI Automation 与 IME 仍仅限 Windows。
 - **`Host`** 是窗口的应用侧。它是一个 trait，在 Rust 中就是一个接口：一组带签名的方法。你写 `impl Host for App` 并填充回调。只有 `paint` 是必需的；其余（`resize`、`event`、`started`……）都有空默认实现。`resize` 在窗口首次显示时和每次尺寸改变时运行，`event` 在每个输入或窗口事件上运行。
 - **`Ui<M>`** 是拥有控件的容器。`M` 是你的消息类型，这里用 `enum` 定义 —— 一组固定的值。控件的输入处理器返回 `Option<M>`：`Some(message)` 报告一件事，`None` 表示什么也不报告。容器把消息排队，直到你的代码取走它们。
 - **事件不是消息。** 事件是用户或 Windows 做了什么（在某个位置的 `PointerDown`）。消息是控件判断这意味什么（`Msg::Greet`）。`Host::event` 接收事件，把它们转发给 `Ui`，然后取走控件产生的消息。

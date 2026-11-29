@@ -18,7 +18,7 @@ use bamboo_native_ui::{
     Invalidator, Rect, ScrollBars, ScrollChild, ScrollView, Size, Ui, UiHost, WidgetId,
 };
 
-use crate::{Msg, DYN_SLOT_IDS, NEST_PANEL, NEST_ROWS, SCROLL_PANEL, SCROLL_ROWS};
+use crate::native::{DYN_SLOT_IDS, Msg, NEST_PANEL, NEST_ROWS, SCROLL_PANEL, SCROLL_ROWS};
 
 /// The catalog pages: one tab each, one scrollable page each.
 #[cfg(feature = "m7")]

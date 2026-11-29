@@ -267,7 +267,10 @@ impl<M> TextEdit<M> {
             padding: None,
             line_spacing: None,
             vertical_center: None,
-            painted: false,
+            // Native EDIT controls are Windows-only; the painted session is
+            // the default elsewhere so an existing application types without
+            // calling `.painted()`.
+            painted: !cfg!(windows),
             chrome: true,
             editing: false,
             previous: None,
@@ -4091,6 +4094,7 @@ mod tests {
         assert_eq!(field.scroll_y.get(), scrolled, "a blink keeps the scroll offset");
     }
 
+    #[cfg(windows)]
     #[test]
     fn multiline_request_carries_wrap_and_scrollbars() {
         let field = TextEdit::new("note", "x", |text| text)
@@ -4155,6 +4159,7 @@ mod tests {
         assert!(!canvas.texts.iter().any(|line| line == long));
     }
 
+    #[cfg(windows)]
     #[test]
     fn text_edit_request_carries_text_and_cue() {
         let field = TextEdit::new("name", "Bamboo", |text| text).cue("名称");
@@ -4165,6 +4170,7 @@ mod tests {
         assert!(!request.password);
     }
 
+    #[cfg(windows)]
     #[test]
     fn commit_normalizes_crlf_from_the_native_control() {
         let mut field: TextEdit<String> = TextEdit::new("note", "a\nb", |text| text).multiline();
@@ -4182,6 +4188,7 @@ mod tests {
         assert!(!field.edit_request().unwrap().text.contains('\r'));
     }
 
+    #[cfg(windows)]
     #[test]
     fn text_edit_commit_stores_and_emits() {
         let mut field = TextEdit::new("name", "old", |text| text);
@@ -4191,6 +4198,7 @@ mod tests {
         assert_eq!(field.commit_text("new".to_string()), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn password_fields_mask_the_painted_text() {
         let mut field = TextEdit::new("secret", "", |text| text).password();
@@ -4387,6 +4395,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn text_field_alignment_reaches_the_native_request() {
         let field = TextEdit::new("name", "abc", |text| text).align(TextAlign::Center);
@@ -4954,6 +4963,7 @@ mod tests {
         field.input(WidgetInput::ReleaseAt(Point::new(track.center().x, track.bottom - 2.0)));
     }
 
+    #[cfg(windows)]
     #[test]
     fn closed_multiline_reserves_the_bar_from_the_native_editor() {
         let mut field = overflow_field(false);

@@ -6411,6 +6411,7 @@ mod tests {
         (ui, field, button)
     }
 
+    #[cfg(windows)]
     #[test]
     fn clicking_a_text_edit_opens_a_native_editor() {
         let (mut ui, field, _) = text_and_button();
@@ -6424,6 +6425,7 @@ mod tests {
         assert!(ui.drain_messages().is_empty());
     }
 
+    #[cfg(windows)]
     #[test]
     fn enter_on_a_focused_text_edit_opens_a_native_editor() {
         let (mut ui, field, _) = text_and_button();
@@ -6445,6 +6447,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_pad_enter_raises_the_soft_keyboard_and_b_dismisses_it() {
         let (mut ui, _, _) = text_and_button();
@@ -6477,6 +6480,7 @@ mod tests {
         assert_eq!(sink.soft, vec![true, true]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn hardware_keyboard_text_entry_never_touches_the_soft_keyboard() {
         let (mut ui, _, _) = text_and_button();
@@ -6521,6 +6525,7 @@ mod tests {
         assert_eq!(sink.soft, vec![true, false]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_machine_without_the_keyboard_falls_back_to_normal_key_routing() {
         let (mut ui, _, _) = text_and_button();
@@ -6538,6 +6543,7 @@ mod tests {
         assert_eq!(sink.soft, vec![true]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn leaving_an_editing_widget_commits_the_session() {
         let (mut ui, _, button) = text_and_button();
@@ -6551,6 +6557,7 @@ mod tests {
         assert!(sink.rects.contains(&button));
     }
 
+    #[cfg(windows)]
     #[test]
     fn commit_edit_stores_text_and_returns_the_message() {
         let (mut ui, field, _) = text_and_button();
@@ -7505,6 +7512,7 @@ mod tests {
         assert_eq!(ui.focus_id(), Some(WidgetId::new("c")));
     }
 
+    #[cfg(windows)]
     #[test]
     fn hiding_the_focus_owner_reports_relocation_and_commits_first() {
         struct HookSink {
@@ -8345,6 +8353,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn right_click_opens_a_text_field_but_does_not_focus_buttons() {
         let field = WidgetId::new("field");
@@ -8434,6 +8443,7 @@ mod tests {
         assert_eq!(ui.select_child(WidgetId::new("nope"), 0, &mut sink), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn per_widget_font_reaches_the_native_editor_request() {
         let mut ui: Ui<u32> = Ui::new();
@@ -8987,6 +8997,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn remove_commits_an_open_painted_edit_and_leaves_other_sessions_alone() {
         let mut ui: Ui<String> = Ui::new();

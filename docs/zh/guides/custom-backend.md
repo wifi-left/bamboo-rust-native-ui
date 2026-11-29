@@ -173,7 +173,7 @@ image，再 `vkQueuePresentKHR`。本里程碑没有内置 Vulkan 呈现器；�
 | 平台 | `custom-backend` |
 |---|---|
 | Windows | 完整：HWND + Win32 display handle；GDI/D2D 绘制，GPU 呈现。 |
-| Linux/X11 | 可编译；X11 host 在 P3 落地前，`HasWindowHandle` 返回 `Unavailable`。 |
+| Linux/X11 | `HasWindowHandle` 返回 Xlib 窗口 id（P3 宿主）；`HasDisplayHandle` 仍为 `Unavailable`，Vulkan/Xlib 呈现器留到 P5。没有 GDI/D2D。 |
 
 ## 另见
 

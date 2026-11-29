@@ -22,6 +22,14 @@ pub mod windows;
 #[cfg(all(windows, feature = "gdi"))]
 pub use windows::{d2d, gdi};
 
+/// Portable coverage math for the Linux software canvas.
+#[cfg(target_os = "linux")]
+pub(crate) mod common;
+
+/// Linux software canvas and X11 presenter.
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+
 /// P2: the public seam for application-provided GPU/Vulkan presenters.
 #[cfg(feature = "custom-backend")]
 pub mod custom;
@@ -44,6 +52,8 @@ pub enum Renderer {
     Gdi,
     D2dSoftware,
     D2dHardware,
+    /// The portable software canvas (Linux/X11 in P3).
+    Software,
 }
 
 impl Renderer {
@@ -69,6 +79,7 @@ impl Renderer {
             Renderer::Gdi => "gdi",
             Renderer::D2dSoftware => "d2d-software",
             Renderer::D2dHardware => "d2d-hardware",
+            Renderer::Software => "software",
         }
     }
 
@@ -79,6 +90,7 @@ impl Renderer {
             Renderer::Gdi => CanvasKind::Gdi,
             Renderer::D2dSoftware => CanvasKind::D2dSoftware,
             Renderer::D2dHardware => CanvasKind::D2dHardware,
+            Renderer::Software => CanvasKind::Gdi,
         }
     }
 
@@ -87,7 +99,10 @@ impl Renderer {
     #[cfg(windows)]
     pub(crate) fn present_kind(self) -> PresentKind {
         match self {
-            Renderer::Gdi | Renderer::D2dSoftware | Renderer::D2dHardware => PresentKind::Gdi,
+            Renderer::Gdi
+            | Renderer::D2dSoftware
+            | Renderer::D2dHardware
+            | Renderer::Software => PresentKind::Gdi,
         }
     }
 }

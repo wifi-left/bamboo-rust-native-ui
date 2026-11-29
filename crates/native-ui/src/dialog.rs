@@ -489,11 +489,21 @@ mod colors {
 
 #[cfg(not(windows))]
 mod colors {
+    use std::sync::Mutex;
+
+    /// A platform without a shell color picker still keeps the wells in the
+    /// process, so the public accessors round trip.
+    static WELLS: Mutex<[u32; 16]> = Mutex::new([0x00FF_FFFF; 16]);
+
     pub fn load() -> [u32; 16] {
-        [0x00FF_FFFF; 16]
+        WELLS.lock().map(|wells| *wells).unwrap_or([0x00FF_FFFF; 16])
     }
 
-    pub fn store(_wells: [u32; 16]) {}
+    pub fn store(wells: [u32; 16]) {
+        if let Ok(mut stored) = WELLS.lock() {
+            *stored = wells;
+        }
+    }
 }
 
 impl FontDialog {

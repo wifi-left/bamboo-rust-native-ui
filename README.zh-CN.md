@@ -1,8 +1,8 @@
 # Bamboo Native UI
 
-一个小巧的、声明式的原生 Windows UI 框架，为 Bamboo Music
-Player 构建。使用 GDI + 脏矩形渲染、一个抽象了后端的绘制器，且不依赖
-egui、wgpu 或 WebView。
+一个小巧的、声明式的原生 UI 框架，面向 Windows 与 Linux/X11，为 Bamboo
+Music Player 构建。Windows 使用 GDI + 脏矩形渲染，Linux 使用便携软件画板；
+绘制器后端可抽象，且不依赖 egui、wgpu 或 WebView。
 
 > **AI 辅助项目。** 代码、测试和文档大部分由 AI 编码助手
 > 生成或共同编写，可能包含错误。
@@ -19,8 +19,9 @@ egui、wgpu 或 WebView。
 - 空闲即零绘制。没有显式计时器就不会周期性重绘。
 - 禁止绘制路径上的分配；画刷、字体和转换后的图像在
   窗口的整个生命周期内缓存。
-- 公共类型是平台中立的；Win32/GDI/Direct2D 宿主是唯一的
-  平台层。
+- 公共类型是平台中立的。Windows 用 GDI/Direct2D 绘制；Linux/X11 宿主使用
+  便携的 BGRA 软件画板与 cosmic-text。原生菜单、对话框、托盘、UI
+  Automation 与 IME 仍仅限 Windows。
 
 ## 特性
 
@@ -35,6 +36,9 @@ egui、wgpu 或 WebView。
   Rust（`layout-compiled` / `layout_xml!`）。
 - `.buitheme` 主题文档，用于声明整个调色板（`theme-xml`）。
 - GDI 默认，Direct2D 软件/硬件后端。
+- Linux/X11 核心：窗口宿主、BGRA 软件画板 + cosmic-text、MIT-SHM 呈现
+  （PutImage 回退）、剪贴板与框架绘制的文本编辑器。原生菜单/对话框/托盘/
+  UIA/IME 仍仅限 Windows。
 - 通过 `custom-backend` 提供应用侧 GPU/Vulkan 呈现器（独立 wgpu 示例位于
   `examples/custom-backend-wgpu`；主 crate 永不依赖 wgpu）。
 

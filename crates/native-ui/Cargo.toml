@@ -29,11 +29,11 @@ x11 = []
 software = []
 
 [dependencies]
-tracing = "0.1.44"
 # M7 layout value types + model (shared by the dynamic and compiled modes).
 bamboo-native-ui-layout-core = { path = "../layout-core" }
 
 [target.'cfg(windows)'.dependencies]
+tracing = "0.1.44"
 # Direct dependency required by `#[implement]` (it emits `::windows_core` paths).
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
@@ -78,3 +78,9 @@ windows-numerics = "0.3.1"
 # so default builds stay dependency-free; only Windows/Linux targets need it.
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 raw-window-handle = { version = "0.6", optional = true }
+
+# P3: Linux/X11 host, MIT-SHM presenter and portable Canvas + text.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.14", features = ["shm"] }
+cosmic-text = "0.19"
+libc = "0.2"

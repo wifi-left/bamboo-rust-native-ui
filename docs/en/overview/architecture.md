@@ -50,15 +50,18 @@ used from a build script or a tool.
   └───────┬──────────────────▲─────────┘
           │                  │
   ┌───────▼──────────────────┴─────────┐
-  │ GDI / Direct2D backend             │  #[cfg(windows)]  backend/gdi.rs,
-  │ cached brushes, fonts, masks       │  backend/d2d.rs
+  │ GDI / Direct2D (Windows)           │  backend/windows/gdi.rs,
+  │ SoftwareCanvas (Linux/X11)         │  backend/windows/d2d.rs,
+  │ cached brushes, fonts, masks       │  backend/linux/software.rs
   └────────────────────────────────────┘
 ```
 
-The host boundary is Windows-only: `crate::host`, `crate::platform` and the
-`windows` crate dependency are compiled behind `#[cfg(windows)]`. Everything
-above `Painter`/`Canvas` compiles on any platform, which is what lets the
-widget tests run without a window.
+The host boundary is split by target: `platform/windows` (Win32/GDI/Direct2D)
+and `platform/linux` (`x11rb`, the software canvas and cosmic-text) implement
+the same `Host`/`WindowHandle` surface. The `windows` and X11 crates are
+target-specific dependencies; everything above `Painter`/`Canvas` stays
+portable, which is what lets the widget tests run without a window. Native
+menus, dialogs, tray, UI Automation and IME are still Windows-only.
 
 ## Message flow
 

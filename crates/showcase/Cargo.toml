@@ -42,5 +42,5 @@ windows = { version = "0.62.2", features = [
 # Required by `#[implement]` for the property-event handler.
 windows-core = "0.62.2"
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winres = "0.1.12"

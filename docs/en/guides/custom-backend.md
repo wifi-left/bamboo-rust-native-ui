@@ -183,7 +183,7 @@ the local design decisions (D151).
 | Platform | `custom-backend` |
 |---|---|
 | Windows | full: HWND + Win32 display handle; GDI/D2D painting, GPU present. |
-| Linux/X11 | compiles; `HasWindowHandle` reports `Unavailable` until the X11 host lands in P3. |
+| Linux/X11 | `HasWindowHandle` returns the Xlib window id (P3 host); `HasDisplayHandle` is still `Unavailable`, so a Vulkan/Xlib presenter waits for P5. GDI/D2D do not exist there. |
 
 ## See also
 
