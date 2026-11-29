@@ -83,6 +83,7 @@ context file is `en/ai/reference.md`; the widget lookup table is
 - [Debugging](en/guides/debugging.md)
 - [Testing](en/guides/testing.md)
 - [Feature flags](en/guides/feature-flags.md)
+- [Custom GPU backends (wgpu)](en/guides/custom-backend.md)
 - [Accessibility](en/guides/accessibility.md)
 - [FAQ](en/guides/faq.md)
 

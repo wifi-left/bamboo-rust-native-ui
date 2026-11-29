@@ -83,6 +83,7 @@
 - [调试](zh/guides/debugging.md)
 - [测试](zh/guides/testing.md)
 - [特性开关](zh/guides/feature-flags.md)
+- [自定义 GPU 后端（wgpu）](zh/guides/custom-backend.md)
 - [辅助功能](zh/guides/accessibility.md)
 - [常见问题](zh/guides/faq.md)
 

@@ -17,6 +17,7 @@ API 契约位于 [API](../api/theme-and-palette.md)。
 | [调试](debugging.md) | 布局被拒绝、控件不绘制、UIA 看起来不对，或你想要调试快照。 | 一个带有文件/行/代码的诊断失败，或一个能正常工作的 `--a11y-dump`。 |
 | [测试](testing.md) | 你正在添加控件、修改解析器，或围绕工作区测试矩阵搭建 CI。 | 一个通过的特性矩阵，以及一个无需窗口的单元测试。 |
 | [特性开关](feature-flags.md) | 你正在默认构建、`layout-xml`、`layout-compiled`、`theme-xml` 和 `debug-form` 之间做选择。 | 每种模式对应的一行依赖和一条构建命令。 |
+| [自定义 GPU 后端](custom-backend.md) | 你想用 wgpu 或 Vulkan 呈现框架的像素，或用自建 GPU 画板绘制。 | 一个用 `WindowBuilder::custom_backend` 安装的 `CustomBackend`，完成 GPU 上传/呈现或自定义 `Canvas`。 |
 | [辅助功能](accessibility.md) | 你正在编写 `A11yInfo`/`Narration`、接入 UIA，或用 `--a11y-dump` 检查树。 | 带有角色和名称的控件、一个能响应 UIA 的宿主，以及一棵经过验证的树。 |
 | [常见问题](faq.md) | 你想要关于 egui、DPI、字体、中文文本、图像、热重载或授权的简短答案。 | 结论，以及指向详细页面的链接。 |
 
@@ -68,6 +69,7 @@ API 契约位于 [API](../api/theme-and-palette.md)。
 | 检查屏幕阅读器看到的内容 | [辅助功能](accessibility.md) 和 `--a11y-dump` |
 | 添加一个无需窗口的控件测试 | [测试](testing.md) |
 | 为开发版与发布版选择特性 | [特性开关](feature-flags.md) |
+| 用 wgpu 或 Vulkan 呈现 | [自定义 GPU 后端](custom-backend.md) |
 
 ## 本文使用的约定
 
@@ -92,6 +94,7 @@ API 契约位于 [API](../api/theme-and-palette.md)。
 | `theme-xml` | 否 | 运行时 `.buitheme` 解析和 `ThemeDocumentExt`。 |
 | `layout-compiled` | 否 | 用于生成 Rust 的 `Ui::apply_compiled`；不带解析器。 |
 | `debug-form` | 否 | `Ui::debug_snapshot` 和绘制统计；隐含 `layout-xml`。 |
+| `custom-backend` | 否 | `CustomBackend`、`SurfaceInfo`、`FrameInfo` 与 `raw-window-handle` 0.6，用于应用侧 GPU/Vulkan 呈现器。 |
 
 权衡与构建命令见[特性开关](feature-flags.md)。
 

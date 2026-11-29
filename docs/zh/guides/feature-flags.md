@@ -15,6 +15,7 @@
 | `theme-xml` | 否 | `.buitheme` 读取器（`ThemeDocument::parse`）、`ThemeDocumentExt::palette` 和 `set_palette_token`。 | 带 `parse` 的 `layout-core` |
 | `layout-compiled` | 否 | 对生成 Rust 的运行时支持：`layout_xml::compiled::CompiledLayout`、`Ui::apply_compiled`。无 XML 解析器。 | 无 |
 | `debug-form` | 否 | `Ui::debug_snapshot`、`DebugSnapshot`、`PaintStats` 和诊断环形缓冲区。 | 无直接依赖；**隐含 `layout-xml`** |
+| `custom-backend` | 否 | `CustomBackend`、`SurfaceInfo`、`FrameInfo` 与 `WindowBuilder::custom_backend`，用于应用侧 GPU/Vulkan 呈现器。 | `raw-window-handle` 0.6（可选） |
 
 控件声明的皮肤类型（`SkinAttrDecl`、`SkinValue`、`SkinElement`）
 以及 `Widget` 皮肤方法是**无条件**编译的。第三方
@@ -96,11 +97,13 @@ cargo build -p bamboo-native-ui --features layout-xml
 cargo build -p bamboo-native-ui --features theme-xml
 cargo build -p bamboo-native-ui --features layout-compiled
 cargo build -p bamboo-native-ui --features debug-form
+cargo build -p bamboo-native-ui --features custom-backend
 cargo build -p bamboo-native-ui --features layout-xml,layout-compiled
 cargo test  -p bamboo-native-ui --features layout-xml
 cargo test  -p bamboo-native-ui --features theme-xml
 cargo test  -p bamboo-native-ui --features layout-compiled
 cargo test  -p bamboo-native-ui --features debug-form
+cargo test  -p bamboo-native-ui --features custom-backend
 cargo test  -p bamboo-native-ui-layout-core --features parse
 cargo test  -p bamboo-native-ui-layout-codegen
 cargo test  -p bamboo-native-ui-layout-macros
@@ -125,6 +128,7 @@ cargo run -p bamboo-native-ui-showcase --no-default-features -- --self-test
 | 在开发构建中诊断有效状态 | `debug-form` | 快照和绘制统计；不要让它进入发布版。 |
 | 构建控件库或工具 | 默认 | 无 XML 代码；可移植类型保持平台中立。 |
 | 在一个二进制中支持两种 XML 模式 | `layout-xml,layout-compiled` | 它们共享应用器。 |
+| 用 wgpu 或 Vulkan 呈现 | `custom-backend` | 框架继续用 GDI/D2D 绘制；GPU surface 由你的 crate 负责。 |
 
 ## 常见错误
 

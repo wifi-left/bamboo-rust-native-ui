@@ -1,0 +1,14 @@
+[package]
+name = "custom-backend-wgpu"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone example: not a member of the parent workspace, so wgpu and its
+# dependency tree never enter `bamboo-native-ui`.
+[workspace]
+
+[dependencies]
+bamboo-native-ui = { path = "../../crates/native-ui", features = ["custom-backend"] }
+pollster = "0.4"
+wgpu = "30"

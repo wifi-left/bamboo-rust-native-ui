@@ -39,6 +39,7 @@ bamboo-native-ui-layout-macros = { path = "native-ui/crates/layout-macros" }
 | `theme-xml` | 否 | `.buitheme` → `Palette`；启用 `layout-core/parse` |
 | `layout-compiled` | 否 | 代码生成输出的运行时；不链接 XML 解析器 |
 | `debug-form` | 否 | 调试快照 + 热重载；隐含 `layout-xml` |
+| `custom-backend` | 否 | `CustomBackend`/`SurfaceInfo`/`FrameInfo` + `raw-window-handle` 0.6，用于应用侧 GPU/Vulkan 呈现器 |
 
 `layout-core` 单独带有一个 `parse` feature（quick-xml），默认关闭。
 

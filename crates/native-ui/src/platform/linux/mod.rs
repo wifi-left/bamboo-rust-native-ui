@@ -43,6 +43,8 @@ pub struct WindowBuilder {
     menu_bar: Option<MenuBarModel>,
     window_hotkeys: Vec<(crate::hotkey::Hotkey, u32)>,
     renderer: Option<Renderer>,
+    #[cfg(feature = "custom-backend")]
+    custom: Option<Box<dyn crate::backend::custom::CustomBackend>>,
     owner: Option<isize>,
     app_id: Option<String>,
     host: Box<dyn Host>,
@@ -59,6 +61,8 @@ impl WindowBuilder {
             menu_bar: None,
             window_hotkeys: Vec::new(),
             renderer: None,
+            #[cfg(feature = "custom-backend")]
+            custom: None,
             owner: None,
             app_id: None,
             host: Box::new(host),
@@ -82,6 +86,16 @@ impl WindowBuilder {
 
     pub fn renderer(mut self, renderer: Renderer) -> Self {
         self.renderer = Some(renderer);
+        self
+    }
+
+    /// Kept for API parity with Windows; P3 wires it to the X11 surface.
+    #[cfg(feature = "custom-backend")]
+    pub fn custom_backend(
+        mut self,
+        backend: Box<dyn crate::backend::custom::CustomBackend>,
+    ) -> Self {
+        self.custom = Some(backend);
         self
     }
 
@@ -140,6 +154,8 @@ impl WindowBuilder {
             self.menu_bar.is_some(),
         );
         let _ = (&self.theme, self.dark, &self.host);
+        #[cfg(feature = "custom-backend")]
+        let _ = &self.custom;
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, message))
     }
 }
@@ -270,3 +286,23 @@ impl WindowHandle<'_> {
 }
 
 impl UiHost for WindowHandle<'_> {}
+
+#[cfg(feature = "custom-backend")]
+impl raw_window_handle::HasWindowHandle for WindowHandle<'_> {
+    fn window_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError>
+    {
+        Err(raw_window_handle::HandleError::Unavailable)
+    }
+}
+
+#[cfg(feature = "custom-backend")]
+impl raw_window_handle::HasDisplayHandle for WindowHandle<'_> {
+    fn display_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError>
+    {
+        Err(raw_window_handle::HandleError::Unavailable)
+    }
+}

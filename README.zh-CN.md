@@ -35,6 +35,8 @@ egui、wgpu 或 WebView。
   Rust（`layout-compiled` / `layout_xml!`）。
 - `.buitheme` 主题文档，用于声明整个调色板（`theme-xml`）。
 - GDI 默认，Direct2D 软件/硬件后端。
+- 通过 `custom-backend` 提供应用侧 GPU/Vulkan 呈现器（独立 wgpu 示例位于
+  `examples/custom-backend-wgpu`；主 crate 永不依赖 wgpu）。
 
 ## 快速上手
 
@@ -56,7 +58,7 @@ git clone https://github.com/wifi-left/bamboo-rust-native-ui.git native-ui
 [dependencies]
 bamboo-native-ui = { path = "native-ui/crates/native-ui" }
 # 可选特性：
-# features = ["layout-xml", "layout-compiled", "theme-xml", "debug-form"]
+# features = ["layout-xml", "layout-compiled", "theme-xml", "debug-form", "custom-backend"]
 ```
 
 也可以让 Cargo 直接拉取整个工作区（用 `rev = "<commit>"` 固定版本以保证可复现）：

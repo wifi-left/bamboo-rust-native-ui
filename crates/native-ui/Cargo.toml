@@ -22,7 +22,7 @@ layout-compiled = []
 debug-form = ["layout-xml"]
 # M8 skeleton: user-provided GPU/Vulkan presenters. P2 wires the optional
 # `raw-window-handle` dependency; nothing is linked until then.
-custom-backend = []
+custom-backend = ["dep:raw-window-handle"]
 # M8 skeleton: Linux/X11 host + MIT-SHM presenter (P3).
 x11 = []
 # M8 skeleton: portable CPU canvas for Linux (P3).
@@ -73,3 +73,8 @@ windows = { version = "0.62.2", features = [
 ] }
 # D2D geometry/mask types name `windows_numerics` vectors directly.
 windows-numerics = "0.3.1"
+
+# P2: the `CustomBackend` seam exposes native window/display handles. Optional
+# so default builds stay dependency-free; only Windows/Linux targets need it.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+raw-window-handle = { version = "0.6", optional = true }

@@ -28,6 +28,8 @@ TODO.md
 
 # local build/cache state
 /.cache/
+/examples/custom-backend-wgpu/target/
+/examples/custom-backend-wgpu/Cargo.lock
 
 # local debug captures
 /err.txt

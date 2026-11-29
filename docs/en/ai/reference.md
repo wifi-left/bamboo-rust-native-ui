@@ -47,6 +47,7 @@ for user32/Win32 calls; the framework re-exports the platform surface.
 | `theme-xml` | no | `.buitheme` → `Palette`; enables `layout-core/parse` |
 | `layout-compiled` | no | Runtime for codegen output; no XML parser linked |
 | `debug-form` | no | Debug snapshots + hot reload; implies `layout-xml` |
+| `custom-backend` | no | `CustomBackend`/`SurfaceInfo`/`FrameInfo` + `raw-window-handle` 0.6 for app-provided GPU/Vulkan presenters |
 
 `layout-core` alone has a `parse` feature (quick-xml), off by default.
 

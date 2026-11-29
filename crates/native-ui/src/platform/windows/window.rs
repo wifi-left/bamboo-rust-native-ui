@@ -454,6 +454,11 @@ pub(crate) struct WindowState {
     /// the same in every mode).
     renderer: Renderer,
     buffer: GdiDoubleBuffer,
+    /// P2: an application-provided GPU/Vulkan presenter. When present, the
+    /// buffer is readable and painting either uses its canvas or the built-in
+    /// one, then `present` replaces the GDI blit.
+    #[cfg(feature = "custom-backend")]
+    custom: Option<Box<dyn crate::backend::custom::CustomBackend>>,
     dirty: Vec<Rect>,
     hwnd: HWND,
     instance: HINSTANCE,
@@ -789,6 +794,50 @@ impl WindowState {
         self.timer_ms = millis;
     }
 
+    /// The built-in canvas for this renderer (GDI or Direct2D, with the GDI
+    /// fallback). Split out so the custom-backend branch can reuse it without
+    /// duplicating the match.
+    fn builtin_canvas<'a>(
+        back: HDC,
+        gdi: &'a mut GdiResources,
+        d2d: &'a mut D2dResources,
+        scale: f32,
+        dpi: f32,
+        client_w: i32,
+        client_h: i32,
+        renderer: Renderer,
+        d2d_failed: &mut bool,
+    ) -> Box<dyn crate::backend::Canvas + 'a> {
+        debug_assert_eq!(renderer.present_kind(), PresentKind::Gdi);
+        match renderer.canvas_kind() {
+            CanvasKind::Gdi => Box::new(GdiCanvas::new(back, gdi, scale, dpi)),
+            CanvasKind::D2dSoftware | CanvasKind::D2dHardware => match D2dCanvas::new(
+                back, d2d, scale, dpi, client_w, client_h, renderer,
+            ) {
+                Some(canvas) => Box::new(canvas),
+                None => {
+                    *d2d_failed = true;
+                    Box::new(GdiCanvas::new(back, gdi, scale, dpi))
+                }
+            },
+        }
+    }
+
+    #[cfg(feature = "custom-backend")]
+    fn custom_surface(
+        &self,
+        size_px: (u32, u32),
+    ) -> Option<crate::backend::custom::SurfaceInfo> {
+        let (window, display) = super::raw_handles(self.hwnd, self.instance)?;
+        Some(crate::backend::custom::SurfaceInfo {
+            window,
+            display,
+            size_dip: self.size,
+            size_px,
+            dpi: self.dpi,
+        })
+    }
+
     fn paint(&mut self, hdc: windows::Win32::Graphics::Gdi::HDC, rc: RECT) {
         let scale = self.scale();
         let full = Rect::from_size(self.size);
@@ -918,41 +967,75 @@ impl WindowState {
             return;
         }
 
-        self.buffer
-            .ensure(hdc, client.width().max(1), client.height().max(1));
+        let renderer = self.renderer;
+        let client_w = client.width().max(1);
+        let client_h = client.height().max(1);
+
+        #[cfg(feature = "custom-backend")]
+        let surface = if self.custom.is_some() {
+            self.custom_surface((client_w as u32, client_h as u32))
+        } else {
+            None
+        };
+        #[cfg(feature = "custom-backend")]
+        let has_custom = surface.is_some();
+        #[cfg(not(feature = "custom-backend"))]
+        let has_custom = false;
+
+        if has_custom {
+            self.buffer.ensure_readable(hdc, client_w, client_h);
+        } else {
+            self.buffer.ensure(hdc, client_w, client_h);
+        }
         let Some(back) = self.buffer.dc() else {
             return;
         };
 
-        let renderer = self.renderer;
-        let client_w = client.width().max(1);
-        let client_h = client.height().max(1);
+        #[cfg(feature = "custom-backend")]
+        let custom_canvas = surface.as_ref().and_then(|surface| {
+            self.custom
+                .as_mut()
+                .and_then(|backend| backend.create_canvas(surface))
+        });
+
         let mut d2d_failed = false;
         let caret = {
             let painter = &self.painter;
             // The back buffer and the dirty blit are identical in every mode;
             // only the drawing half of the frame changes.
-            let mut canvas: Box<dyn crate::backend::Canvas> = match renderer.canvas_kind() {
-                CanvasKind::Gdi => {
-                    Box::new(GdiCanvas::new(back, &mut self.gdi, scale, self.dpi))
-                }
-                CanvasKind::D2dSoftware | CanvasKind::D2dHardware => match D2dCanvas::new(
-                    back,
-                    &mut self.d2d,
-                    scale,
-                    self.dpi,
-                    client_w,
-                    client_h,
-                    renderer,
-                ) {
-                    Some(canvas) => Box::new(canvas),
-                    None => {
-                        d2d_failed = true;
-                        Box::new(GdiCanvas::new(back, &mut self.gdi, scale, self.dpi))
+            let mut canvas: Box<dyn crate::backend::Canvas> = {
+                #[cfg(feature = "custom-backend")]
+                {
+                    match custom_canvas {
+                        Some(custom) => custom,
+                        None => Self::builtin_canvas(
+                            back,
+                            &mut self.gdi,
+                            &mut self.d2d,
+                            scale,
+                            self.dpi,
+                            client_w,
+                            client_h,
+                            renderer,
+                            &mut d2d_failed,
+                        ),
                     }
-                },
+                }
+                #[cfg(not(feature = "custom-backend"))]
+                {
+                    Self::builtin_canvas(
+                        back,
+                        &mut self.gdi,
+                        &mut self.d2d,
+                        scale,
+                        self.dpi,
+                        client_w,
+                        client_h,
+                        renderer,
+                        &mut d2d_failed,
+                    )
+                }
             };
-            debug_assert_eq!(renderer.present_kind(), PresentKind::Gdi);
             let mut ctx = PaintCtx {
                 painter,
                 canvas: &mut *canvas,
@@ -982,8 +1065,44 @@ impl WindowState {
             self.renderer = Renderer::Gdi;
         }
         self.update_caret_after_paint(caret);
-        for piece in &boxes {
-            self.buffer.blit(hdc, *piece);
+
+        #[cfg(feature = "custom-backend")]
+        let mut custom_presented = false;
+        #[cfg(not(feature = "custom-backend"))]
+        let custom_presented = false;
+        #[cfg(feature = "custom-backend")]
+        let mut custom_failed = false;
+        #[cfg(feature = "custom-backend")]
+        if let Some(surface) = surface {
+            if let Some(pixels) = self.buffer.buffer() {
+                if let Some(backend) = self.custom.as_mut() {
+                    let frame = crate::backend::custom::FrameInfo {
+                        surface,
+                        pixels,
+                        dirty: &boxes,
+                    };
+                    if backend.present(&frame) {
+                        custom_presented = true;
+                    } else {
+                        custom_failed = true;
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "custom-backend")]
+        if custom_failed {
+            if std::env::var_os("BAMBOO_UI_DEBUG").is_some() {
+                eprintln!(
+                    "bamboo-ui: custom backend present failed, falling back to the built-in presenter"
+                );
+            }
+            self.custom = None;
+            self.invalidate_all();
+        }
+        if !custom_presented {
+            for piece in &boxes {
+                self.buffer.blit(hdc, *piece);
+            }
         }
     }
 
@@ -3830,6 +3949,9 @@ pub struct WindowBuilder {
     menu_bar: Option<MenuBarModel>,
     window_hotkeys: Vec<(Hotkey, u32)>,
     renderer: Option<Renderer>,
+    /// P2: an application-provided GPU/Vulkan presenter.
+    #[cfg(feature = "custom-backend")]
+    custom: Option<Box<dyn crate::backend::custom::CustomBackend>>,
     /// Owner handle: a raw `HWND` from another window (`WindowHandle::hwnd`).
     /// An owned window is created as a caption-only dialog window centered on
     /// its owner, so a library dialog window (the color picker) behaves like a
@@ -3877,6 +3999,8 @@ impl WindowBuilder {
             menu_bar: None,
             window_hotkeys: Vec::new(),
             renderer: None,
+            #[cfg(feature = "custom-backend")]
+            custom: None,
             owner: None,
             app_id: None,
             host: Box::new(host),
@@ -3927,6 +4051,18 @@ impl WindowBuilder {
     /// `BAMBOO_UI_DEBUG` and falls back to GDI.
     pub fn renderer(mut self, renderer: Renderer) -> Self {
         self.renderer = Some(renderer);
+        self
+    }
+
+    /// Install an application-provided GPU/Vulkan presenter (feature
+    /// `custom-backend`). See [`crate::CustomBackend`]; the backend receives the
+    /// native window handle and the readable BGRA frame on every paint.
+    #[cfg(feature = "custom-backend")]
+    pub fn custom_backend(
+        mut self,
+        backend: Box<dyn crate::backend::custom::CustomBackend>,
+    ) -> Self {
+        self.custom = Some(backend);
         self
     }
 
@@ -4017,6 +4153,8 @@ impl WindowBuilder {
             d2d: D2dResources::new(),
             renderer: self.renderer.or_else(Renderer::from_env).unwrap_or_default(),
             buffer: GdiDoubleBuffer::new(),
+            #[cfg(feature = "custom-backend")]
+            custom: self.custom,
             dirty: Vec::new(),
             hwnd: HWND::default(),
             instance,
@@ -4268,6 +4406,29 @@ impl WindowBuilder {
 pub struct WindowHandle<'a> {
     state: &'a mut WindowState,
     hwnd: HWND,
+}
+
+#[cfg(feature = "custom-backend")]
+impl raw_window_handle::HasWindowHandle for WindowHandle<'_> {
+    fn window_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError>
+    {
+        let (window, _) =
+            super::raw_handles(self.hwnd, self.state.instance)
+                .ok_or(raw_window_handle::HandleError::Unavailable)?;
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(window) })
+    }
+}
+
+#[cfg(feature = "custom-backend")]
+impl raw_window_handle::HasDisplayHandle for WindowHandle<'_> {
+    fn display_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError>
+    {
+        Ok(raw_window_handle::DisplayHandle::windows())
+    }
 }
 
 impl WindowHandle<'_> {

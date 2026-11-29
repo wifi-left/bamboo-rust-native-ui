@@ -22,6 +22,13 @@ pub mod windows;
 #[cfg(all(windows, feature = "gdi"))]
 pub use windows::{d2d, gdi};
 
+/// P2: the public seam for application-provided GPU/Vulkan presenters.
+#[cfg(feature = "custom-backend")]
+pub mod custom;
+
+#[cfg(feature = "custom-backend")]
+pub use custom::{CustomBackend, FrameInfo, SurfaceInfo};
+
 /// Which renderer paints the window's back buffer.
 ///
 /// The window keeps one persistent back buffer and blits the dirty bounding

@@ -78,6 +78,8 @@ pub use a11y::{
 pub use backend::{
     Canvas, FontFace, FontWeight, ImageData, ImageId, Renderer, TextAlign, TextStyle, TextOverflow,
 };
+#[cfg(feature = "custom-backend")]
+pub use backend::custom::{CustomBackend, FrameInfo, SurfaceInfo};
 pub use color::{Color, Rgba};
 pub use dialog::{
     ColorDialog, ColorWindow, Dialog, DialogId, DialogResult, FileDialog, FileDialogMode, FileFilter,

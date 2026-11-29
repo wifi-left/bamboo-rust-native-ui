@@ -177,6 +177,7 @@ nav:
       - 调试: guides/debugging.md
       - 测试: guides/testing.md
       - 特性开关: guides/feature-flags.md
+      - 自定义 GPU 后端（wgpu）: guides/custom-backend.md
       - 辅助功能: guides/accessibility.md
       - 常见问题: guides/faq.md
   - 参考:

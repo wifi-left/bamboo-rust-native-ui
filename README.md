@@ -35,6 +35,9 @@ framework keeps the opposite contract:
   Rust (`layout-compiled` / `layout_xml!`).
 - `.buitheme` theme documents that declare a whole palette (`theme-xml`).
 - GDI default, Direct2D software/hardware backends.
+- Application-provided GPU/Vulkan presenters through `custom-backend` (the
+  standalone wgpu example lives in `examples/custom-backend-wgpu`; the main
+  crate never depends on wgpu).
 
 ## Quick start
 
@@ -56,7 +59,7 @@ git clone https://github.com/wifi-left/bamboo-rust-native-ui.git native-ui
 [dependencies]
 bamboo-native-ui = { path = "native-ui/crates/native-ui" }
 # optional features:
-# features = ["layout-xml", "layout-compiled", "theme-xml", "debug-form"]
+# features = ["layout-xml", "layout-compiled", "theme-xml", "debug-form", "custom-backend"]
 ```
 
 Or let Cargo fetch the workspace directly (pin `rev = "<commit>"` for

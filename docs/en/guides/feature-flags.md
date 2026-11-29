@@ -15,6 +15,7 @@ default.
 | `theme-xml` | no | The `.buitheme` reader (`ThemeDocument::parse`), `ThemeDocumentExt::palette` and `set_palette_token`. | `layout-core` with `parse` |
 | `layout-compiled` | no | Runtime support for generated Rust: `layout_xml::compiled::CompiledLayout`, `Ui::apply_compiled`. No XML parser. | none |
 | `debug-form` | no | `Ui::debug_snapshot`, `DebugSnapshot`, `PaintStats` and the diagnostics ring. | none directly; **implies `layout-xml`** |
+| `custom-backend` | no | `CustomBackend`, `SurfaceInfo`, `FrameInfo` and `WindowBuilder::custom_backend` for application-provided GPU/Vulkan presenters. | `raw-window-handle` 0.6 (optional) |
 
 The widget-declared skin types (`SkinAttrDecl`, `SkinValue`, `SkinElement`)
 and the `Widget` skin methods are compiled **unconditionally**. A third-party
@@ -97,11 +98,13 @@ cargo build -p bamboo-native-ui --features layout-xml
 cargo build -p bamboo-native-ui --features theme-xml
 cargo build -p bamboo-native-ui --features layout-compiled
 cargo build -p bamboo-native-ui --features debug-form
+cargo build -p bamboo-native-ui --features custom-backend
 cargo build -p bamboo-native-ui --features layout-xml,layout-compiled
 cargo test  -p bamboo-native-ui --features layout-xml
 cargo test  -p bamboo-native-ui --features theme-xml
 cargo test  -p bamboo-native-ui --features layout-compiled
 cargo test  -p bamboo-native-ui --features debug-form
+cargo test  -p bamboo-native-ui --features custom-backend
 cargo test  -p bamboo-native-ui-layout-core --features parse
 cargo test  -p bamboo-native-ui-layout-codegen
 cargo test  -p bamboo-native-ui-layout-macros
@@ -126,6 +129,7 @@ cargo run -p bamboo-native-ui-showcase --no-default-features -- --self-test
 | Diagnose effective state in a dev build | `debug-form` | Snapshots and paint stats; keep it out of release. |
 | Build a widget library or tool | default | No XML code; the portable types stay platform-neutral. |
 | Support both XML modes in one binary | `layout-xml,layout-compiled` | They share the applier. |
+| Present with wgpu or Vulkan | `custom-backend` | The framework keeps GDI/D2D painting; your crate owns the GPU surface. |
 
 ## Common mistakes
 
