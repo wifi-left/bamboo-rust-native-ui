@@ -10,11 +10,12 @@
 //! built-in presets and OK/Cancel. It follows the page theme and never calls
 //! the shell's color chooser. The dialog body runs on the worker thread that
 //! `WindowState::show_dialog` spawns, so no window state is shared.
+//!
+//! Shared by Windows and Linux: the only platform input is the owner's raw
+//! window id (`HWND` on Windows, an X11 `Window` on Linux).
 
 use std::cell::RefCell;
 use std::rc::Rc;
-
-use windows::Win32::Foundation::HWND;
 
 use crate::backend::TextAlign;
 use crate::color::{Color, Rgba};
@@ -22,7 +23,7 @@ use crate::dialog::ColorWindow;
 use crate::event::{Cursor, Event, KeyCode};
 use crate::geometry::{Point, Rect, Size};
 use crate::host::{Host, PaintCtx};
-use super::window::{WindowBuilder, WindowHandle};
+use crate::platform::{WindowBuilder, WindowHandle};
 use crate::theme::ThemeSettings;
 use crate::ui::Ui;
 use crate::widget::{Widget, WidgetId, WidgetInput, WidgetPaint, WidgetState};
@@ -46,8 +47,12 @@ const PRESET_COLS: usize = 16;
 const PRESET_CELL: f32 = 26.0;
 
 /// Show the window and block this (dialog worker) thread until it closes.
+///
+/// `owner` is the owner window's raw id (an `HWND` on Windows, an X11
+/// `Window` on Linux) when the dialog is modal.
 pub(crate) fn show(
-    owner: Option<HWND>,
+    owner: Option<isize>,
+    modal: bool,
     dialog: &ColorWindow,
     theme: &ThemeSettings,
     dark: bool,
@@ -60,8 +65,14 @@ pub(crate) fn show(
         .min_size(540.0, 400.0)
         .theme(theme.clone(), dark);
     if let Some(owner) = owner {
-        builder = builder.owner(owner.0 as isize);
+        builder = builder.owner(owner);
     }
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.modal(modal);
+    }
+    #[cfg(windows)]
+    let _ = modal;
     if let Err(error) = builder.run() {
         if std::env::var_os("BAMBOO_UI_DEBUG").is_some() {
             eprintln!("bamboo-ui: color window failed: {error}");

@@ -177,8 +177,17 @@ mod tests {
         f(calls);
     }
 
+    /// The two tests below share the process-wide session bus: without this
+    /// lock the lazy-connection test can post a `Notify` into the mock's
+    /// window and break the call count.
+    fn bus_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn notify_reaches_the_session_bus_and_replaces_by_tag() {
+        let _serial = bus_lock();
         with_server(|calls| {
             let mut notifications = Notifications::default();
             let first = notifications.show(
@@ -212,6 +221,7 @@ mod tests {
 
     #[test]
     fn a_missing_bus_reports_failure_without_panicking() {
+        let _serial = bus_lock();
         // Whatever the environment, `show` must return None or Some; a bus is
         // never required. This mostly proves the client is lazy.
         let mut notifications = Notifications::default();

@@ -29,7 +29,7 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 | 窗口菜单栏 | 是 | 否（保存模型） | Linux 没有非客户区菜单栏；应用使用 `MenuBar` widget，其下拉走弹出菜单路径。 |
 | 上下文/弹出菜单 | 是 | 是（自绘） | `open_menu`/`menu_click`/`dismiss_menu` 以及 `MenuBar`/`MenuButton`/`SplitButton` 的下拉打开 override-redirect X11 弹窗，用主题绘制（`MenuEvent` 生命周期与 `Host::menu_command` 重放不变）。 |
 | 工具提示 | 是 | 否 | `tooltip_visible()` 返回 `false`（弹出表面已具备，后续接入）。 |
-| 系统对话框与取色窗口 | 是 | 否 | `show_dialog` 返回 `DialogId(0)`，不触发回调。 |
+| 系统对话框与取色窗口 | 是 | 是（主题化窗口，文件走 XDG portal） | `show_dialog`/`show_color_window` 在工作线程上运行，结果经 `Host::dialog_finished` 回到 UI 线程。文件/文件夹走 `org.freedesktop.portal.FileChooser`（多选、目录模式、过滤器、`x11:<xid>` 父窗口）；没有 portal 时按取消处理。消息/字体/取色是框架自绘的 owned 窗口；模态对话框设置 `WM_TRANSIENT_FOR` + `_NET_WM_STATE_MODAL`，宿主在关闭前丢弃 owner 的输入。 |
 | 托盘图标（通知区） | 是 | 是（StatusNotifier） | 图标、工具提示、单击/中键/右键动作，以及通过 DBusMenu 提供的 `TrayIcon` 菜单（条目、分隔线、勾选、子菜单）；选择以 `TrayEvent::Command` 到达。 |
 | 通知/气泡 | 是 | 是（freedesktop） | `notify`/`show_tray_balloon` 发送 `org.freedesktop.Notifications` 消息；需要会话总线与通知守护进程。 |
 | 全局热键 | 是（`RegisterHotKey`） | 是（`XGrabKey`） | 无对应 keycode 或已被其他客户端占用时 `register_hotkey` 返回 `false`。 |
@@ -46,14 +46,13 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 ## Linux 上的 Windows-only API
 
 两个目标的 `WindowHandle` 公开接口完全一致。在 Linux 上，Windows-only 调用是
-安全的空桩而不是编译错误：接入了菜单或对话框的应用仍能构建并运行
+安全的空桩而不是编译错误：用到这些调用的应用仍能构建并运行
 （只是不产生效果）。返回值被设计为可预测、无副作用：
 
 | 方法 | Linux 返回值 |
 |---|---|
 | `tooltip_visible`、`menu_bar_installed`、`edit_active` | `false` |
 | `register_notification_shortcut`、`edit_open_menu` | `false` |
-| `show_dialog`、`show_color_window` | `DialogId(0)`；不会触发 `Host::dialog_finished` |
 | `set_menu_bar`、`edit_menu_bar` | 保存模型，`menu_bar()` 可读回；不绘制顶层菜单栏 |
 | `end_edit`、`a11y_announce*`、`flush`、`resync_overlay` | 无操作 |
 
@@ -72,9 +71,13 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 （`notify`/`show_tray_balloon*`，同一 `group:tag` 会替换上一条通知）；
 AT-SPI（`a11y_refresh`/`a11y_focus` 发布树并发出焦点/状态/属性事件，
 `a11y_announce*` 发送播报，`Host::a11y_action` 收到
-invoke/toggle/select/focus/set-value）；弹出菜单；`read_gamepad`；以及
-`invalidations()`（两端都统计脏区）。`BAMBOO_UI_MENU_TIMEOUT_MS` 让下一个
-弹窗在指定毫秒后自行关闭，Linux 冒烟测试用它无人值守地走完菜单生命周期。通知与托盘图标需要 D-Bus 会话（托盘
+invoke/toggle/select/focus/set-value）；弹出菜单；对话框
+（`show_dialog`/`show_color_window` 在 worker 线程上运行：文件/文件夹选择器走
+XDG Desktop Portal，消息/字体/取色是主题化 owned 窗口，模态对话框在返回结果
+前丢弃 owner 的输入）；`read_gamepad`；以及 `invalidations()`（两端都统计脏区）。
+`BAMBOO_UI_MENU_TIMEOUT_MS` 让下一个弹窗在指定毫秒后自行关闭，
+`BAMBOO_UI_DIALOG_TIMEOUT_MS` 让下一个消息框自行作答，Linux 冒烟测试用它们
+无人值守地走完菜单与对话框生命周期。通知与托盘图标需要 D-Bus 会话（托盘
 还需要 status-notifier watcher）；AT-SPI 需要来自 `AT_SPI_BUS_ADDRESS` 或
 `org.a11y.Bus` 的无障碍总线。缺少时对应调用分别报告 `Failed`/`false`
 或无操作。`register_notification_shortcut` 仍是 Windows 的
@@ -150,10 +153,12 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
   下拉共用。菜单内容是与“表面”无关的模块，后续 Wayland 宿主用 `xdg_popup`
   复用它；tooltip 计划复用同一弹出表面。顶层 `set_menu_bar` 模型保持
   Windows only（Linux 应用使用 `MenuBar` widget）。
-- **对话框**：文件/文件夹走 XDG Desktop Portal
-  （`org.freedesktop.portal.FileChooser`，含多选、目录模式和过滤器）；
-  消息/字体/颜色对话框是框架自己的主题化窗口（颜色窗口在 Windows 端已经
-  存在）。没有 portal 的系统上对话框返回“取消”。
+- **对话框** — 已完成：文件/文件夹走 XDG Desktop Portal
+  （`org.freedesktop.portal.FileChooser`，含多选、目录模式、过滤器、
+  `x11:<xid>` 父窗口，且在调用前先订阅请求）；消息/字体/取色是框架自己的
+  主题化窗口（`ColorWindow` 与 Windows 共用，字体列表来自系统字体库）。
+  没有 portal 的系统上选择器按“取消”返回。Windows 取色器的 16 个外壳
+  自定义色格在 Linux 上没有对应物。
 - **IME**：X11 上直接做 IBus D-Bus 客户端（与 GTK、Qt 的 IBus 模块是同一
   协议；只覆盖 IBus 引擎，即 Ubuntu 默认）。Wayland 宿主使用
   `zwp_text_input_v3`，由合成器转发给 IBus。

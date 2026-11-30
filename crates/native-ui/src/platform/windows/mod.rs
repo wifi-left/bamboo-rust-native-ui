@@ -11,8 +11,6 @@ pub(crate) mod uia;
 
 pub(crate) mod dialog;
 
-pub(crate) mod color_window;
-
 pub(crate) mod menu;
 
 pub(crate) mod dark_theme;

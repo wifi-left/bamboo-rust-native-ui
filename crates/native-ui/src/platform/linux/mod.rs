@@ -50,11 +50,13 @@ use crate::WidgetId;
 use super::RunResult;
 
 mod a11y_bus;
+mod dialog;
 mod menu;
 mod notifications;
 mod status_notifier;
 
 use a11y_bus::A11yBus;
+use dialog::DialogQueue;
 use menu::MenuRequest;
 use notifications::{Notifications, Urgency};
 use status_notifier::StatusNotifier;
@@ -464,6 +466,22 @@ impl Drop for ShmBuffer {
 // Window state
 // ---------------------------------------------------------------------------
 
+/// User input (and the WM close request) that a modal dialog blocks on its
+/// owner. Structure/expose/focus events still flow so the owner repaints.
+fn is_owner_input(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::ButtonPress(_)
+            | Event::ButtonRelease(_)
+            | Event::MotionNotify(_)
+            | Event::EnterNotify(_)
+            | Event::LeaveNotify(_)
+            | Event::KeyPress(_)
+            | Event::KeyRelease(_)
+            | Event::ClientMessage(_)
+    )
+}
+
 struct WindowState {
     conn: RustConnection,
     win: Window,
@@ -543,14 +561,18 @@ struct WindowState {
     menu_dismiss: bool,
     /// The widget and path of the last menu (source tracking for `menu_click`).
     menu_target: Option<(Option<WidgetId>, MenuSource)>,
+    /// Results posted by dialog worker threads, delivered on the UI thread.
+    dialogs: DialogQueue,
+    /// Modal dialogs currently up; the owner's input is dropped meanwhile.
+    modal_dialogs: u32,
+    /// Next [`DialogId`]; starts at 1 so ids are never 0.
+    next_dialog_id: u32,
 }
 
 impl WindowState {
     fn scale(&self) -> f32 {
         self.dpi / 96.0
-    }
-
-    fn full(&self) -> Rect {
+    }    fn full(&self) -> Rect {
         Rect::from_size(self.size)
     }
 
@@ -635,6 +657,28 @@ impl WindowState {
         for event in self.tray.drain() {
             let _ = self.with_host(|host, window| host.tray_event(event, window));
         }
+    }
+
+    /// Deliver dialog results queued by worker threads. The pipe was already
+    /// drained by [`WindowState::dispatch_tray_events`].
+    fn dispatch_dialog_results(&mut self) {
+        for done in self.dialogs.drain() {
+            self.finish_dialog(done);
+        }
+    }
+
+    fn finish_dialog(&mut self, done: dialog::DialogDone) {
+        if done.modal {
+            // The owner takes input again. The dialog window still owns the
+            // keyboard until it is gone; the WM gives it back on unmap.
+            self.modal_dialogs = self.modal_dialogs.saturating_sub(1);
+        }
+        // The dialog window overlapped client pixels; X11 does not report
+        // the exposure itself reliably across connections.
+        self.invalidate_all();
+        let _ = self.with_host(|host, window| {
+            host.dialog_finished(done.id, done.result, window)
+        });
     }
 
     /// Rebuild the AT-SPI tree from a fresh `Host::a11y_nodes` snapshot. Runs
@@ -1653,6 +1697,13 @@ impl WindowState {
     }
 
     fn handle(&mut self, event: Event) {
+        // A modal dialog owns the application: the owner keeps painting and
+        // its timers run, but user input (and the close request) waits until
+        // the dialog reports back. Not every WM enforces `_NET_WM_STATE_MODAL`,
+        // so the host enforces it itself.
+        if self.modal_dialogs > 0 && is_owner_input(&event) {
+            return;
+        }
         match event {
             Event::Expose(expose) => {
                 if expose.count == 0 {
@@ -2230,17 +2281,67 @@ impl WindowHandle<'_> {
         self.dismiss_menu();
     }
 
-    /// Windows only: no dialog is shown; `DialogId(0)` is returned and no
-    /// [`crate::Host::dialog_finished`] follows (GTK/XDG portal is P5).
-    pub fn show_color_window(&mut self, _initial: Rgba, _allow_alpha: bool) -> DialogId {
-        DialogId(0)
+    /// Open the library's own themed color window (D118). The result arrives
+    /// as [`crate::dialog::DialogResult::ColorWindow`] in
+    /// [`crate::Host::dialog_finished`].
+    pub fn show_color_window(&mut self, initial: Rgba, allow_alpha: bool) -> DialogId {
+        self.show_dialog(crate::dialog::ColorWindow::new(initial).allow_alpha(allow_alpha))
     }
 
-    /// Windows only: no dialog is shown; see
-    /// [`WindowHandle::show_color_window`].
+    /// Show a native dialog on its own worker thread. The result arrives
+    /// through [`crate::Host::dialog_finished`], correlated by the returned
+    /// [`DialogId`]; a modal dialog drops this window's input until then.
+    ///
+    /// File and folder pickers use the XDG Desktop Portal; without a portal
+    /// (or without its service) the request reports a cancellation. Messages,
+    /// fonts and colors are themed windows owned by this one.
     pub fn show_dialog(&mut self, dialog: impl Into<Dialog>) -> DialogId {
-        let _ = dialog.into();
-        DialogId(0)
+        let dialog = dialog.into();
+        let id = DialogId(self.state.next_dialog_id.max(1));
+        self.state.next_dialog_id = self.state.next_dialog_id.wrapping_add(1).max(1);
+        // A popup menu would stay above the dialog; close it first.
+        if self.state.menu_open {
+            self.state.menu_dismiss = true;
+        }
+        let modal = dialog.modal();
+        let canceled = dialog.canceled_result();
+        let theme = self.state.theme.clone();
+        let dark = self.state.dark;
+        let parent = self.state.win;
+        if modal {
+            self.state.modal_dialogs = self.state.modal_dialogs.saturating_add(1);
+        }
+        let Some(queue) = self.state.dialogs.worker() else {
+            if modal {
+                self.state.modal_dialogs = self.state.modal_dialogs.saturating_sub(1);
+            }
+            self.state.dialogs.post(dialog::DialogDone {
+                id,
+                modal,
+                result: canceled,
+            });
+            return id;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("bamboo-ui-dialog".to_string())
+            .spawn(move || {
+                let result =
+                    dialog::show(&dialog, modal.then_some(parent), modal, &theme, dark);
+                queue.post(dialog::DialogDone { id, modal, result });
+            });
+        if spawned.is_err() {
+            // No worker: report a dismissal so the application is not left
+            // waiting for a callback that will never come.
+            if modal {
+                self.state.modal_dialogs = self.state.modal_dialogs.saturating_sub(1);
+            }
+            self.state.dialogs.post(dialog::DialogDone {
+                id,
+                modal,
+                result: canceled,
+            });
+        }
+        id
     }
 
     /// Install, update or remove the primary tray icon (id 0) as a
@@ -2685,6 +2786,10 @@ pub struct WindowBuilder {
     #[cfg(feature = "custom-backend")]
     custom: Option<Box<dyn crate::backend::custom::CustomBackend>>,
     owner: Option<isize>,
+    /// Mark the window modal to its owner (`_NET_WM_STATE_MODAL`). The host
+    /// also drops the owner's input while a modal dialog is up, because not
+    /// every window manager enforces the state.
+    modal: bool,
     app_id: Option<String>,
     host: Box<dyn Host>,
 }
@@ -2703,6 +2808,7 @@ impl WindowBuilder {
             #[cfg(feature = "custom-backend")]
             custom: None,
             owner: None,
+            modal: false,
             app_id: None,
             host: Box::new(host),
         }
@@ -2715,6 +2821,14 @@ impl WindowBuilder {
 
     pub fn owner(mut self, owner: isize) -> Self {
         self.owner = Some(owner);
+        self
+    }
+
+    /// Mark the window modal to its owner (`_NET_WM_STATE_MODAL`). Only a
+    /// dialog host uses this; the state is also enforced by the owner's own
+    /// input filtering.
+    pub fn modal(mut self, modal: bool) -> Self {
+        self.modal = modal;
         self
     }
 
@@ -2870,6 +2984,9 @@ impl WindowBuilder {
         let (wake_read, wake_write) = UnixStream::pair().map_err(io_other)?;
         let _ = wake_read.set_nonblocking(true);
         let _ = wake_write.set_nonblocking(true);
+        // Dialog results share the tray's wake pipe; the workers get a
+        // duplicate of its write end.
+        let dialog_wake = wake_write.try_clone().map_err(io_other)?;
         let (a11y_wake_read, a11y_wake_write) = UnixStream::pair().map_err(io_other)?;
         let _ = a11y_wake_read.set_nonblocking(true);
         let _ = a11y_wake_write.set_nonblocking(true);
@@ -2946,9 +3063,39 @@ impl WindowBuilder {
             menu_open: false,
             menu_dismiss: false,
             menu_target: None,
+            dialogs: DialogQueue::new(dialog_wake),
+            modal_dialogs: 0,
+            next_dialog_id: 1,
         };
         let mut state = state;
-        let _ = self.owner;
+        // An owned window (a dialog) stays above its owner; a modal one also
+        // asks the WM to treat the owner as blocked. The host's own input
+        // filtering is the enforcement that does not depend on the WM.
+        if let Some(owner) = self.owner {
+            if owner > 0 {
+                let owner = owner as Window;
+                let _ = state.conn.change_property32(
+                    PropMode::REPLACE,
+                    state.win,
+                    AtomEnum::WM_TRANSIENT_FOR,
+                    AtomEnum::WINDOW,
+                    &[owner],
+                );
+                if self.modal {
+                    if let Ok(net_state) = intern(&state.conn, b"_NET_WM_STATE") {
+                        if let Ok(modal) = intern(&state.conn, b"_NET_WM_STATE_MODAL") {
+                            let _ = state.conn.change_property32(
+                                PropMode::REPLACE,
+                                state.win,
+                                net_state,
+                                AtomEnum::ATOM,
+                                &[modal],
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let _ = self.min_size;
         #[cfg(feature = "custom-backend")]
         let _ = &self.custom;
@@ -2971,6 +3118,7 @@ impl WindowBuilder {
             state.run_pending_menu_click();
             state.run_pending_menu();
             state.dispatch_tray_events();
+            state.dispatch_dialog_results();
             state.refresh_a11y();
             state.dispatch_a11y_actions();
             if !state.running {

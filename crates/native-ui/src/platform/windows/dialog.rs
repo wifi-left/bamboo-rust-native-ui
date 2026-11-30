@@ -90,7 +90,13 @@ pub(crate) fn show(
         Dialog::Font(dialog) => DialogResult::Font(show_font(owner, dialog)),
         Dialog::Color(dialog) => DialogResult::Color(show_color(owner, dialog)),
         Dialog::ColorWindow(dialog) => {
-            DialogResult::ColorWindow(super::color_window::show(owner, dialog, theme, dark))
+            DialogResult::ColorWindow(crate::color_window::show(
+                owner.map(|hwnd| hwnd.0 as isize),
+                modal,
+                dialog,
+                theme,
+                dark,
+            ))
         }
     };
     drop(guard);

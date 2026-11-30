@@ -5,13 +5,17 @@
 //!
 //! The full catalog needs native dialogs, tray and UIA, which are Windows-only
 //! in this milestone. This page exercises the shared container, widgets,
-//! software canvas, cosmic-text, the X11 host and the self-painted popup menus.
-//! `--self-test` paints a few frames, opens and closes a menu, and exits
-//! (suitable for `xvfb-run`).
+//! software canvas, cosmic-text, the X11 host, the self-painted popup menus and
+//! the themed dialogs. `--self-test` paints a few frames, opens and closes a
+//! menu, opens a message dialog and exits after its result arrives (suitable
+//! for `xvfb-run`).
 
 use std::process::ExitCode;
 use std::time::Duration;
 
+use bamboo_native_ui::dialog::{
+    DialogId, DialogResult, FileDialog, MessageButtons, MessageDialog, MessageIcon,
+};
 use bamboo_native_ui::widgets::{Button, Label, TextEdit};
 use bamboo_native_ui::{
     Event, Host, Menu, MenuDecision, MenuEvent, PaintCtx, Point, Rect, Size, ThemeSettings, Ui,
@@ -23,6 +27,7 @@ enum Msg {
     Greet,
     Text(String),
     Menu,
+    Dialog,
 }
 
 struct App {
@@ -35,6 +40,11 @@ struct App {
     menu_opened: bool,
     menu_closed: bool,
     menu_command: Option<u32>,
+    /// Self-test observation of the dialog lifecycle.
+    dialog_id: Option<DialogId>,
+    dialog_finished: bool,
+    file_id: Option<DialogId>,
+    file_finished: bool,
 }
 
 fn demo_menu() -> Menu {
@@ -65,6 +75,7 @@ impl App {
         ui.add(Button::new("greet", "Say hello", Msg::Greet));
         ui.add(TextEdit::new("input", "type here", Msg::Text).painted());
         ui.add(Button::new("menu", "Open menu", Msg::Menu));
+        ui.add(Button::new("dialog", "Open dialog", Msg::Dialog));
         ui.set_context_menu(WidgetId::new("input"), Some(context_menu()));
         Self {
             ui,
@@ -74,6 +85,10 @@ impl App {
             menu_opened: false,
             menu_closed: false,
             menu_command: None,
+            dialog_id: None,
+            dialog_finished: false,
+            file_id: None,
+            file_finished: false,
         }
     }
 
@@ -89,7 +104,7 @@ impl App {
             Msg::Text(text) => {
                 self.ui.set_label(WidgetId::new("status"), format!("Text: {text}"));
             }
-            Msg::Menu => {
+            Msg::Menu | Msg::Dialog => {
                 // Handled where the window is available.
             }
         }
@@ -102,6 +117,23 @@ impl App {
             Point::new(32.0, 256.0),
             Some(Rect::from_xywh(32.0, 216.0, 160.0, 40.0)),
         );
+    }
+
+    fn show_dialog(&mut self, window: &mut WindowHandle<'_>) {
+        let text = "The message, font and color windows are the framework's own, and files go \
+                    through the XDG portal; no GTK is involved.";
+        let dialog = MessageDialog::new(text)
+            .title("Linux 对话框")
+            .instruction("无 GTK 的原生对话框")
+            .icon(MessageIcon::Info)
+            .buttons(MessageButtons::OkCancel);
+        self.dialog_id = Some(window.show_dialog(dialog));
+    }
+
+    /// The portal picker without a portal reports a cancellation; a real
+    /// desktop shows the system dialog instead.
+    fn show_file_dialog(&mut self, window: &mut WindowHandle<'_>) {
+        self.file_id = Some(window.show_dialog(FileDialog::open().title("选择文件").parallel()));
     }
 }
 
@@ -135,6 +167,10 @@ impl Host for App {
             WidgetId::new("menu"),
             Rect::from_xywh(32.0, 216.0, 160.0, 40.0),
         );
+        self.ui.set_rect(
+            WidgetId::new("dialog"),
+            Rect::from_xywh(208.0, 216.0, 160.0, 40.0),
+        );
         window.invalidate_all();
     }
 
@@ -156,10 +192,10 @@ impl Host for App {
             _ => false,
         };
         for message in self.ui.drain_messages() {
-            if message == Msg::Menu {
-                self.show_menu(window);
-            } else {
-                self.apply(message);
+            match message {
+                Msg::Menu => self.show_menu(window),
+                Msg::Dialog => self.show_dialog(window),
+                other => self.apply(other),
             }
         }
         self.ui.flush_damage(window);
@@ -194,6 +230,31 @@ impl Host for App {
         window.invalidate_all();
     }
 
+    fn dialog_finished(
+        &mut self,
+        id: DialogId,
+        result: DialogResult,
+        window: &mut WindowHandle<'_>,
+    ) {
+        let text = if self.dialog_id == Some(id) {
+            self.dialog_finished = true;
+            match result {
+                DialogResult::Message(Some(answer)) => format!("Dialog closed: {answer:?}"),
+                _ => "Dialog dismissed".to_string(),
+            }
+        } else if self.file_id == Some(id) {
+            self.file_finished = true;
+            match result {
+                DialogResult::File(Some(path)) => format!("Picked {path}"),
+                _ => "File dialog canceled".to_string(),
+            }
+        } else {
+            return;
+        };
+        self.ui.set_label(WidgetId::new("status"), text);
+        window.invalidate_all();
+    }
+
     fn destroying(&mut self, _window: &mut WindowHandle<'_>) {
         // A stray `DestroyNotify` (a popup menu window) must never end the
         // loop: the smoke run only completes when the timer reached its frame
@@ -202,6 +263,14 @@ impl Host for App {
             assert!(
                 self.menu_closed,
                 "self-test: the event loop stopped before the menu lifecycle completed"
+            );
+            assert!(
+                self.dialog_finished,
+                "self-test: the event loop stopped before the dialog result arrived"
+            );
+            assert!(
+                self.file_finished,
+                "self-test: the event loop stopped before the file dialog result arrived"
             );
         }
     }
@@ -220,9 +289,17 @@ impl Host for App {
             return;
         };
         // The self-test opens the demo menu once; `BAMBOO_UI_MENU_TIMEOUT_MS`
-        // makes it close itself so the smoke run stays unattended.
+        // makes it close itself so the smoke run stays unattended. The message
+        // dialog follows (its own window and thread) and
+        // `BAMBOO_UI_DIALOG_TIMEOUT_MS` answers it.
         if self.frames == 2 {
             self.show_menu(window);
+        }
+        if self.frames == limit - 1 {
+            self.show_file_dialog(window);
+        }
+        if self.frames == limit {
+            self.show_dialog(window);
         }
         if self.frames >= limit {
             assert!(
@@ -233,8 +310,19 @@ impl Host for App {
                 self.menu_closed,
                 "self-test: the popup menu never reached Closed"
             );
+            if !self.dialog_finished || !self.file_finished {
+                // The dialog runs on its own thread and reports through the
+                // queue; keep ticking until it does, with a hard cap so a
+                // stuck dialog fails the run instead of hanging it.
+                assert!(
+                    self.frames < limit + 300,
+                    "self-test: the dialog result never arrived"
+                );
+                window.invalidate_all();
+                return;
+            }
             eprintln!(
-                "linux self-test: painted {} frames (menu lifecycle ok)",
+                "linux self-test: painted {} frames (menu + dialog lifecycle ok)",
                 self.frames
             );
             window.request_close();
@@ -253,6 +341,11 @@ pub(crate) fn run() -> ExitCode {
         if std::env::var_os("BAMBOO_UI_MENU_TIMEOUT_MS").is_none() {
             unsafe {
                 std::env::set_var("BAMBOO_UI_MENU_TIMEOUT_MS", "120");
+            }
+        }
+        if std::env::var_os("BAMBOO_UI_DIALOG_TIMEOUT_MS").is_none() {
+            unsafe {
+                std::env::set_var("BAMBOO_UI_DIALOG_TIMEOUT_MS", "120");
             }
         }
     }

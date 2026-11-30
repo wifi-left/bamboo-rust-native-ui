@@ -24,6 +24,9 @@ compile_error!(
 );
 
 pub mod color;
+/// The library's own themed color window (D118), shared by the platform
+/// dialog hosts.
+mod color_window;
 pub mod dialog;
 pub mod drag;
 pub mod event;
