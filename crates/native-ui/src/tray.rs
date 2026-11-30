@@ -8,8 +8,7 @@
 //! [`crate::WindowHandle::set_tray_icon_at`] any further id. On Windows the
 //! host owns the `NOTIFYICONDATAW` registrations, the menu popups and the
 //! taskbar-restart re-add. On Linux each icon is a StatusNotifierItem served
-//! over D-Bus; its `menu` is not exposed through DBusMenu yet, so a right
-//! click arrives as [`TrayAction::RightClick`] for the application to handle.
+//! over D-Bus, with its `menu` served through `com.canonical.dbusmenu`.
 //! Clicks and menu selections arrive as [`TrayEvent`] carrying the icon id, on
 //! the UI thread.
 //!
@@ -87,7 +86,7 @@ pub enum TrayAction {
     /// click).
     DoubleClick,
     /// Right button up. On Windows the icon's menu is still shown afterwards;
-    /// on Linux no menu is served, so the application shows its own.
+    /// on Linux the shell shows the served DBusMenu and may not call this.
     RightClick,
     /// Middle button up.
     MiddleClick,

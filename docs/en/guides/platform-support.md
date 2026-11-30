@@ -8,8 +8,8 @@ Windows is the complete target. Linux (Ubuntu 24.04, X11) is a working host
 for the container, the widgets, the painter and the software canvas; the
 platform-integrated surfaces that need a desktop shell — native menus, dialogs,
 UI Automation, IME — are Windows only and stubbed on Linux so a
-cross-platform application compiles without `#[cfg]`. Tray icons and desktop
-notifications work on both (a tray menu is not served on Linux yet).
+cross-platform application compiles without `#[cfg]`. Tray icons (with their
+menus) and desktop notifications work on both.
 
 ## At a glance
 
@@ -32,7 +32,7 @@ notifications work on both (a tray menu is not served on Linux yet).
 | Context/popup menus | yes | no | `open_menu`, `menu_click`, `dismiss_menu` are stubs. |
 | Tooltips | yes | no | `tooltip_visible()` returns `false`. |
 | System dialogs + color window | yes | no | `show_dialog` returns `DialogId(0)`; no callback. |
-| Tray icon (notification area) | yes | yes (StatusNotifier) | Icons, tooltip and click/middle/right actions. The `TrayIcon` menu is not served through DBusMenu yet — handle `RightClick` yourself. |
+| Tray icon (notification area) | yes | yes (StatusNotifier) | Icons, tooltip, click/middle/right actions, and the `TrayIcon` menu as DBusMenu (items, separators, checkmarks, submenus); selections arrive as `TrayEvent::Command`. |
 | Notifications / balloons | yes | yes (freedesktop) | `notify`/`show_tray_balloon` post an `org.freedesktop.Notifications` message; needs a session bus and a notification daemon. |
 | Global hotkeys | yes (`RegisterHotKey`) | yes (`XGrabKey`) | `register_hotkey` returns `false` when the chord has no keycode or another client owns it. |
 | Window shortcuts | yes | yes | Same chord matching and `menu_bar_command` routing. |
@@ -67,7 +67,8 @@ directions (`start_drag` as source, `drag_enter`/`drag_over`/`drag_drop`/
 `drag_leave` and `files_dropped` as target); tray icons
 (`set_tray_icon*`/`tray_icon_visible` as StatusNotifierItems, with
 `Activate`/`SecondaryActivate`/`ContextMenu` mapped to `TrayAction::Click`/
-`MiddleClick`/`RightClick`); desktop notifications
+`MiddleClick`/`RightClick`, and the icon menu served as a DBusMenu whose
+selections arrive as `TrayEvent::Command`); desktop notifications
 (`notify`/`show_tray_balloon*`, a `group:tag` replaces the previous
 notification); `read_gamepad`; and `invalidations()`, which counts damage on
 both targets. Notifications and tray icons need a D-Bus session (and a
@@ -145,8 +146,7 @@ not a promise of parity with Win32:
 
 - IME via the **IBus/GTK IM module**.
 - Native menus and dialogs via **GTK / XDG portal**.
-- A DBusMenu for `TrayIcon::menu` (right clicks already reach the app),
-  AT-SPI, and a Wayland host.
+- AT-SPI and a Wayland host.
 - Richer drag payloads (XDND `DragData` carries text or files).
 - A built-in Vulkan presenter is re-evaluated only if an application asks; the
   current GPU story is the [`CustomBackend`](custom-backend.md) seam.

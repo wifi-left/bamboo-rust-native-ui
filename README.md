@@ -43,8 +43,8 @@ framework keeps the opposite contract:
 - Linux/X11 core: window host, BGRA software canvas + cosmic-text, MIT-SHM
   presentation (PutImage fallback), clipboard and painted text editors, global
   (`XGrabKey`) and window hotkeys, XDND drag and drop, D-Bus notifications and
-  tray icons (no tray menu yet), evdev gamepads. The native menus/dialogs/UIA/
-  IME remain Windows-only.
+  tray icons with menus, evdev gamepads. The native menus/dialogs/UIA/IME
+  remain Windows-only.
 - Application-provided GPU/Vulkan presenters through `custom-backend` (the
   standalone wgpu example lives in `examples/custom-backend-wgpu`; the main
   crate never depends on wgpu).

@@ -11,10 +11,11 @@
 //! arrive on the zbus thread and are queued for the UI thread, which is woken
 //! through a self-pipe (the X11 loop polls it next to its socket).
 //!
-//! The menu is not exposed through `com.canonical.dbusmenu` yet: a right click
-//! reports [`crate::tray::TrayAction::RightClick`] so the application can show
-//! its own menu. The protocol also has no double click or keyboard select, so
-//! those actions never arrive on Linux.
+//! The icon's [`TrayIcon::menu`] is served as a `com.canonical.dbusmenu`
+//! object next to the item, so the shell draws the menu itself; a chosen item
+//! arrives as [`crate::tray::TrayEvent::Command`]. Clicks call
+//! `Activate`/`SecondaryActivate`/`ContextMenu`; the protocol has no double
+//! click or keyboard select, so those actions never arrive on Linux.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -23,14 +24,15 @@ use std::sync::{Arc, Mutex};
 
 use zbus::blocking::Connection;
 use zbus::interface;
+use zbus::zvariant::Value;
 
+use crate::menu::{Menu, MenuEntry};
 use crate::tray::{TrayAction, TrayEvent, TrayIcon, TrayImage};
 
 const INTERFACE: &str = "org.kde.StatusNotifierItem";
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
-/// The spec's "no menu" object path.
-const NO_MENU: &str = "/NO_DBUSMENU";
+const MENU_INTERFACE: &str = "com.canonical.dbusmenu";
 /// Fallback theme icon when the application did not provide a file.
 const DEFAULT_ICON: &str = "audio-x-generic";
 
@@ -72,6 +74,7 @@ struct IconData {
 struct Item {
     icon: u32,
     id_text: String,
+    menu_path: String,
     data: Arc<Mutex<IconData>>,
     shared: Arc<Shared>,
 }
@@ -145,7 +148,7 @@ impl Item {
 
     #[zbus(property, name = "Menu")]
     fn menu(&self) -> String {
-        NO_MENU.to_string()
+        self.menu_path.clone()
     }
 
     #[zbus(property, name = "ItemIsMenu")]
@@ -180,6 +183,245 @@ impl Item {
 struct ItemRef {
     path: String,
     data: Arc<Mutex<IconData>>,
+    menu_path: String,
+    menu: Arc<Mutex<TrayMenu>>,
+}
+
+/// The icon's current menu and its DBusMenu revision.
+struct TrayMenu {
+    menu: Menu,
+    revision: u32,
+}
+
+/// A flattened menu: the nested layout plus lookup tables for every
+/// id-addressed DBusMenu method.
+struct LayoutSnapshot {
+    revision: u32,
+    children: Vec<Value<'static>>,
+    props: HashMap<i32, HashMap<String, Value<'static>>>,
+    commands: HashMap<i32, u32>,
+    submenus: HashMap<i32, Menu>,
+}
+
+fn snapshot(model: &TrayMenu) -> LayoutSnapshot {
+    let mut props = HashMap::new();
+    let mut commands = HashMap::new();
+    let mut submenus = HashMap::new();
+    let mut next = 1i32;
+    let children = collect(
+        &model.menu,
+        &mut next,
+        &mut props,
+        &mut commands,
+        &mut submenus,
+    );
+    LayoutSnapshot {
+        revision: model.revision,
+        children,
+        props,
+        commands,
+        submenus,
+    }
+}
+
+fn collect(
+    menu: &Menu,
+    next: &mut i32,
+    props: &mut HashMap<i32, HashMap<String, Value<'static>>>,
+    commands: &mut HashMap<i32, u32>,
+    submenus: &mut HashMap<i32, Menu>,
+) -> Vec<Value<'static>> {
+    let mut children = Vec::new();
+    for entry in menu.entries() {
+        let id = *next;
+        *next += 1;
+        let nested = match entry {
+            MenuEntry::Separator => Vec::new(),
+            MenuEntry::Item(item) => {
+                commands.insert(id, item.command());
+                Vec::new()
+            }
+            MenuEntry::Submenu(submenu) => {
+                submenus.insert(id, submenu.menu().clone());
+                collect(submenu.menu(), next, props, commands, submenus)
+            }
+        };
+        // The layout and the id-addressed methods each own a map; `Value` is
+        // not cloneable, so the properties are built twice (cheap).
+        props.insert(id, entry_props(entry));
+        children.push(Value::new((id, entry_props(entry), nested)));
+    }
+    children
+}
+
+fn entry_props(entry: &MenuEntry) -> HashMap<String, Value<'static>> {
+    let mut properties = HashMap::new();
+    match entry {
+        MenuEntry::Separator => {
+            properties.insert("type".to_string(), Value::from("separator"));
+        }
+        MenuEntry::Item(item) => {
+            properties.insert("label".to_string(), Value::from(item.label().to_string()));
+            properties.insert("enabled".to_string(), Value::from(!item.is_disabled()));
+            properties.insert("visible".to_string(), Value::from(true));
+            properties.insert("type".to_string(), Value::from("standard"));
+            if item.is_checked() {
+                properties.insert("toggle-type".to_string(), Value::from("checkmark"));
+                properties.insert("toggle-state".to_string(), Value::from(1i32));
+            }
+            if let Some(shortcut) = item.shortcut_text() {
+                properties.insert(
+                    "shortcut".to_string(),
+                    Value::new(vec![vec![shortcut.to_string()]]),
+                );
+            }
+        }
+        MenuEntry::Submenu(submenu) => {
+            properties.insert("label".to_string(), Value::from(submenu.label().to_string()));
+            properties.insert("enabled".to_string(), Value::from(!submenu.is_disabled()));
+            properties.insert("children-display".to_string(), Value::from("submenu"));
+        }
+    }
+    properties
+}
+
+/// The `com.canonical.dbusmenu` object serving one icon's [`Menu`].
+struct MenuService {
+    icon: u32,
+    shared: Arc<Shared>,
+    model: Arc<Mutex<TrayMenu>>,
+}
+
+#[interface(name = "com.canonical.dbusmenu")]
+impl MenuService {
+    #[zbus(property)]
+    fn version(&self) -> u32 {
+        3
+    }
+
+    #[zbus(property, name = "TextDirection")]
+    fn text_direction(&self) -> String {
+        "ltr".to_string()
+    }
+
+    #[zbus(property)]
+    fn status(&self) -> String {
+        "normal".to_string()
+    }
+
+    #[zbus(property, name = "IconThemePath")]
+    fn icon_theme_path(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[zbus(name = "GetLayout")]
+    fn get_layout(
+        &self,
+        parent_id: i32,
+        _recursion_depth: i32,
+        _property_names: Vec<String>,
+    ) -> (
+        u32,
+        (i32, HashMap<String, Value<'static>>, Vec<Value<'static>>),
+    ) {
+        let snapshot = match self.model.lock() {
+            Ok(model) => snapshot(&model),
+            Err(_) => return (0, (0, HashMap::new(), Vec::new())),
+        };
+        let revision = snapshot.revision;
+        if parent_id == 0 {
+            return (revision, (0, HashMap::new(), snapshot.children));
+        }
+        let children = snapshot
+            .submenus
+            .get(&parent_id)
+            .map(|menu| {
+                let mut props = HashMap::new();
+                let mut commands = HashMap::new();
+                let mut submenus = HashMap::new();
+                let mut next = 1i32;
+                collect(
+                    menu,
+                    &mut next,
+                    &mut props,
+                    &mut commands,
+                    &mut submenus,
+                )
+            })
+            .unwrap_or_default();
+        (revision, (parent_id, HashMap::new(), children))
+    }
+
+    #[zbus(name = "GetGroupProperties")]
+    fn get_group_properties(
+        &self,
+        ids: Vec<i32>,
+        _property_names: Vec<String>,
+    ) -> Vec<(i32, HashMap<String, Value<'static>>)> {
+        let Ok(model) = self.model.lock() else {
+            return Vec::new();
+        };
+        let mut snapshot = snapshot(&model);
+        let ids = if ids.is_empty() {
+            snapshot.props.keys().copied().collect::<Vec<_>>()
+        } else {
+            ids
+        };
+        ids.into_iter()
+            .filter_map(|id| snapshot.props.remove(&id).map(|props| (id, props)))
+            .collect()
+    }
+
+    #[zbus(name = "GetProperty")]
+    fn get_property(&self, id: i32, name: String) -> Value<'static> {
+        let Ok(model) = self.model.lock() else {
+            return Value::from("");
+        };
+        snapshot(&model)
+            .props
+            .remove(&id)
+            .and_then(|mut props| props.remove(&name))
+            .unwrap_or_else(|| Value::from(""))
+    }
+
+    #[zbus(name = "Event")]
+    fn event(&self, id: i32, event_id: String, _data: Value<'_>, _timestamp: u32) {
+        if event_id != "clicked" {
+            return;
+        }
+        let Ok(model) = self.model.lock() else {
+            return;
+        };
+        if let Some(command) = snapshot(&model).commands.get(&id).copied() {
+            self.shared.push(TrayEvent::Command {
+                icon: self.icon,
+                command,
+            });
+        }
+    }
+
+    #[zbus(name = "EventGroup")]
+    fn event_group(&self, events: Vec<(i32, String, Value<'_>, u32)>) -> Vec<i32> {
+        let mut errors = Vec::new();
+        for (id, event_id, data, timestamp) in events {
+            if event_id == "clicked" {
+                self.event(id, event_id, data, timestamp);
+            } else {
+                errors.push(id);
+            }
+        }
+        errors
+    }
+
+    #[zbus(name = "AboutToShow")]
+    fn about_to_show(&self, _id: i32) -> bool {
+        true
+    }
+
+    #[zbus(name = "AboutToShowGroup")]
+    fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
+        (ids, Vec::new())
+    }
 }
 
 /// The window's tray icons (one served object per id).
@@ -229,16 +471,39 @@ impl StatusNotifier {
             if let Ok(mut current) = item.data.lock() {
                 *current = data;
             }
+            let mut layout_changed = None;
+            if let Ok(mut model) = item.menu.lock() {
+                if model.menu != *tray.menu_model() {
+                    model.menu = tray.menu_model().clone();
+                    model.revision = model.revision.wrapping_add(1).max(1);
+                    layout_changed = Some(model.revision);
+                }
+            }
             for signal in ["NewIcon", "NewTitle", "NewToolTip", "NewStatus"] {
                 let _ = connection.emit_signal(None::<&str>, item.path.as_str(), INTERFACE, signal, &());
+            }
+            if let Some(revision) = layout_changed {
+                let _ = connection.emit_signal(
+                    None::<&str>,
+                    item.menu_path.as_str(),
+                    MENU_INTERFACE,
+                    "LayoutUpdated",
+                    &(revision, 0i32),
+                );
             }
             return self.watcher;
         }
         let path = path_for(id);
+        let menu_path = format!("{path}/Menu");
         let data = Arc::new(Mutex::new(data));
+        let menu = Arc::new(Mutex::new(TrayMenu {
+            menu: tray.menu_model().clone(),
+            revision: 1,
+        }));
         let item = Item {
             icon: id,
             id_text: id_text(app_id, id),
+            menu_path: menu_path.clone(),
             data: data.clone(),
             shared: self.shared.clone(),
         };
@@ -249,7 +514,30 @@ impl StatusNotifier {
         {
             return false;
         }
-        self.items.insert(id, ItemRef { path: path.clone(), data });
+        let service = MenuService {
+            icon: id,
+            shared: self.shared.clone(),
+            model: menu.clone(),
+        };
+        if connection
+            .object_server()
+            .at(menu_path.as_str(), service)
+            .is_err()
+        {
+            let _ = connection
+                .object_server()
+                .remove::<Item, _>(path.as_str());
+            return false;
+        }
+        self.items.insert(
+            id,
+            ItemRef {
+                path: path.clone(),
+                data,
+                menu_path,
+                menu,
+            },
+        );
         let registered = connection
             .call_method(
                 Some(WATCHER),
@@ -272,6 +560,9 @@ impl StatusNotifier {
             let _ = connection
                 .object_server()
                 .remove::<Item, _>(item.path.as_str());
+            let _ = connection
+                .object_server()
+                .remove::<MenuService, _>(item.menu_path.as_str());
         }
         if self.items.is_empty() {
             self.watcher = false;
@@ -282,6 +573,14 @@ impl StatusNotifier {
     /// Whether the primary icon (id 0) is visible to a watcher.
     pub(crate) fn visible(&self) -> bool {
         self.watcher && self.items.contains_key(&0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connection_name(&self) -> Option<String> {
+        self.connection
+            .as_ref()
+            .and_then(|connection| connection.unique_name())
+            .map(|name| name.to_string())
     }
 }
 
@@ -335,6 +634,8 @@ fn icon_data(tray: &TrayIcon, window_id: u32) -> IconData {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
 
     fn shared() -> (Arc<Shared>, UnixStream) {
@@ -355,6 +656,7 @@ mod tests {
         let item = Item {
             icon,
             id_text: id_text("App", icon),
+            menu_path: format!("{}/Menu", path_for(icon)),
             data: Arc::new(Mutex::new(IconData {
                 title: "Bamboo".into(),
                 tooltip: "正在播放".into(),
@@ -410,7 +712,7 @@ mod tests {
         assert!(pixmaps.is_empty());
         assert_eq!(title, "Bamboo");
         assert_eq!(text, "正在播放");
-        assert_eq!(item.menu(), NO_MENU);
+        assert_eq!(item.menu(), format!("{}/Menu", path_for(0)));
         assert_eq!(item.status(), "Active");
         assert!(!item.item_is_menu());
     }
@@ -436,6 +738,73 @@ mod tests {
         assert!(default.icon_theme_path.is_empty());
     }
 
+    fn sample_menu() -> Menu {
+        Menu::new()
+            .item(10, "显示")
+            .separator()
+            .checked_item(20, "静音", true)
+            .submenu("更多", Menu::new().item(30, "关于"))
+    }
+
+    #[test]
+    fn the_layout_numbers_items_and_keeps_their_state() {
+        let model = TrayMenu {
+            menu: sample_menu(),
+            revision: 4,
+        };
+        let snapshot = snapshot(&model);
+        assert_eq!(snapshot.revision, 4);
+        assert_eq!(snapshot.children.len(), 4);
+        assert_eq!(snapshot.commands.get(&1), Some(&10));
+        assert_eq!(snapshot.commands.get(&3), Some(&20));
+        assert_eq!(snapshot.commands.get(&5), Some(&30));
+        let checked = &snapshot.props[&3];
+        assert_eq!(
+            checked.get("toggle-state"),
+            Some(&Value::from(1i32))
+        );
+        assert_eq!(
+            checked.get("toggle-type"),
+            Some(&Value::from("checkmark"))
+        );
+        let more = &snapshot.props[&4];
+        assert_eq!(
+            more.get("children-display"),
+            Some(&Value::from("submenu"))
+        );
+        assert!(snapshot.submenus.contains_key(&4));
+        let separator = &snapshot.props[&2];
+        assert_eq!(separator.get("type"), Some(&Value::from("separator")));
+    }
+
+    #[test]
+    fn a_clicked_menu_item_becomes_a_command_event() {
+        let (shared, mut read) = shared();
+        let service = MenuService {
+            icon: 7,
+            shared: shared.clone(),
+            model: Arc::new(Mutex::new(TrayMenu {
+                menu: sample_menu(),
+                revision: 1,
+            })),
+        };
+        service.event(5, "clicked".to_string(), Value::from(""), 0);
+        let mut buffer = [0u8; 4];
+        assert!(read.read(&mut buffer).unwrap() > 0);
+        assert_eq!(
+            shared.drain(),
+            vec![TrayEvent::Command {
+                icon: 7,
+                command: 30
+            }]
+        );
+        // A submenu or an unknown id has no command.
+        service.event(4, "clicked".to_string(), Value::from(""), 0);
+        assert!(shared.drain().is_empty());
+        assert!(service.about_to_show(0));
+        assert_eq!(service.about_to_show_group(vec![1, 2]), (vec![1, 2], vec![]));
+    }
+
     #[test]
     fn a_missing_watcher_reports_not_visible() {
         let notifier = StatusNotifier::new(shared().1);
@@ -448,6 +817,8 @@ mod tests {
     #[test]
     fn installing_an_icon_registers_with_the_watcher() {
         use std::sync::Mutex as StdMutex;
+
+        use zbus::zvariant::OwnedValue;
 
         #[derive(Clone, Default)]
         struct MockWatcher {
@@ -478,10 +849,51 @@ mod tests {
         read.set_nonblocking(true).expect("nonblocking");
         wake.set_nonblocking(true).expect("nonblocking");
         let mut notifier = StatusNotifier::new(wake);
-        let tray = TrayIcon::new("Bamboo");
+        let tray = TrayIcon::new("Bamboo").menu(sample_menu());
         assert!(notifier.set(0, &tray, 7, "App"));
         assert!(notifier.visible());
         assert_eq!(items.lock().unwrap().as_slice(), ["/StatusNotifierItem"]);
+
+        // The menu is served next to the item; a real client can fetch the
+        // layout and click an entry.
+        let name = notifier.connection_name().expect("unique name");
+        let client = zbus::blocking::Connection::session().expect("client");
+        let reply = client
+            .call_method(
+                Some(name.as_str()),
+                "/StatusNotifierItem/Menu",
+                Some(MENU_INTERFACE),
+                "GetLayout",
+                &(0i32, -1i32, Vec::<String>::new()),
+            )
+            .expect("GetLayout");
+        assert_eq!(
+            reply.body().signature().map(|signature| signature.to_string()),
+            Some("u(ia{sv}av)".to_string())
+        );
+        let (revision, (root, _props, children)): (
+            u32,
+            (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>),
+        ) = reply.body().deserialize().expect("layout body");
+        assert!(revision >= 1);
+        assert_eq!(root, 0);
+        assert_eq!(children.len(), 4);
+        client
+            .call_method(
+                Some(name.as_str()),
+                "/StatusNotifierItem/Menu",
+                Some(MENU_INTERFACE),
+                "Event",
+                &(1i32, "clicked", Value::from(""), 0u32),
+            )
+            .expect("menu event");
+        assert_eq!(
+            notifier.drain(),
+            vec![TrayEvent::Command {
+                icon: 0,
+                command: 10
+            }]
+        );
         assert!(notifier.remove(0));
         assert!(!notifier.visible());
     }

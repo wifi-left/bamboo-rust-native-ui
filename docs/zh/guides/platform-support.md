@@ -6,8 +6,7 @@
 Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容器、控件、
 绘制器与软件画布都可用；需要桌面外壳的平台集成能力——原生菜单、对话框、
 UI Automation、输入法——仅限 Windows，并在 Linux 上提供空桩，使跨平台应用
-无需到处写 `#[cfg]`。托盘图标与桌面通知在两个平台都可用（Linux 暂未提供
-托盘菜单）。
+无需到处写 `#[cfg]`。托盘图标（含菜单）与桌面通知在两个平台都可用。
 
 ## 一览
 
@@ -30,7 +29,7 @@ UI Automation、输入法——仅限 Windows，并在 Linux 上提供空桩，�
 | 上下文/弹出菜单 | 是 | 否 | `open_menu`、`menu_click`、`dismiss_menu` 为空桩。 |
 | 工具提示 | 是 | 否 | `tooltip_visible()` 返回 `false`。 |
 | 系统对话框与取色窗口 | 是 | 否 | `show_dialog` 返回 `DialogId(0)`，不触发回调。 |
-| 托盘图标（通知区） | 是 | 是（StatusNotifier） | 图标、工具提示与单击/中键/右键动作。`TrayIcon` 的菜单暂未通过 DBusMenu 提供——请自行处理 `RightClick`。 |
+| 托盘图标（通知区） | 是 | 是（StatusNotifier） | 图标、工具提示、单击/中键/右键动作，以及通过 DBusMenu 提供的 `TrayIcon` 菜单（条目、分隔线、勾选、子菜单）；选择以 `TrayEvent::Command` 到达。 |
 | 通知/气泡 | 是 | 是（freedesktop） | `notify`/`show_tray_balloon` 发送 `org.freedesktop.Notifications` 消息；需要会话总线与通知守护进程。 |
 | 全局热键 | 是（`RegisterHotKey`） | 是（`XGrabKey`） | 无对应 keycode 或已被其他客户端占用时 `register_hotkey` 返回 `false`。 |
 | 窗口快捷键 | 是 | 是 | 相同的按键匹配与 `menu_bar_command` 路由。 |
@@ -63,7 +62,8 @@ UI Automation、输入法——仅限 Windows，并在 Linux 上提供空桩，�
 （`start_drag` 作为源；`drag_enter`/`drag_over`/`drag_drop`/`drag_leave` 与
 `files_dropped` 作为目标）；托盘图标（`set_tray_icon*`/`tray_icon_visible`
 以 StatusNotifierItem 实现，`Activate`/`SecondaryActivate`/`ContextMenu`
-映射为 `TrayAction::Click`/`MiddleClick`/`RightClick`）；桌面通知
+映射为 `TrayAction::Click`/`MiddleClick`/`RightClick`，图标菜单以 DBusMenu
+提供、选择以 `TrayEvent::Command` 到达）；桌面通知
 （`notify`/`show_tray_balloon*`，同一 `group:tag` 会替换上一条通知）；
 `read_gamepad`；以及 `invalidations()`（两端都统计脏区）。通知与托盘图标
 需要 D-Bus 会话（托盘还需要 status-notifier watcher）；没有时 `notify`
@@ -135,8 +135,7 @@ Win32 逐条对齐的承诺：
 
 - 通过 **IBus/GTK IM module** 支持输入法。
 - 通过 **GTK / XDG portal** 支持原生菜单与对话框。
-- 为 `TrayIcon::menu` 提供 DBusMenu（右键目前会到达应用）、AT-SPI 与
-  Wayland 宿主。
+- AT-SPI 与 Wayland 宿主。
 - 更丰富的拖放负载（XDND 的 `DragData` 只有文本或文件）。
 - 内置 Vulkan 呈现只在应用明确提出时重新评估；当前的 GPU 方案是
   [`CustomBackend`](custom-backend.md) 接口。
