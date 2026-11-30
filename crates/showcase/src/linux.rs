@@ -6,16 +6,19 @@
 //! The full catalog needs native dialogs, tray and UIA, which are Windows-only
 //! in this milestone. This page exercises the shared container, widgets,
 //! software canvas, cosmic-text, the X11 host, the self-painted popup menus and
-//! the themed dialogs. `--self-test` paints a few frames, opens and closes a
-//! menu, opens a message dialog and exits after its result arrives (suitable
-//! for `xvfb-run`).
+//! the themed dialogs and the tooltip popup. `--self-test` paints a few
+//! frames, opens and closes a menu, opens a message dialog, hovers a widget
+//! for its tooltip and exits after every result arrives (suitable for
+//! `xvfb-run`).
 
 use std::process::ExitCode;
 use std::time::Duration;
 
+use bamboo_native_ui::event::{MouseButton, PointerModifiers};
 use bamboo_native_ui::dialog::{
     DialogId, DialogResult, FileDialog, MessageButtons, MessageDialog, MessageIcon,
 };
+use bamboo_native_ui::props::WidgetProps;
 use bamboo_native_ui::widgets::{Button, Label, TextEdit};
 use bamboo_native_ui::{
     Event, Host, Menu, MenuDecision, MenuEvent, PaintCtx, Point, Rect, Size, ThemeSettings, Ui,
@@ -39,12 +42,18 @@ struct App {
     /// Self-test observations of the popup lifecycle.
     menu_opened: bool,
     menu_closed: bool,
+    menu_opens: u32,
     menu_command: Option<u32>,
     /// Self-test observation of the dialog lifecycle.
     dialog_id: Option<DialogId>,
     dialog_finished: bool,
     file_id: Option<DialogId>,
     file_finished: bool,
+    /// Edit-menu smoke: a synthetic secondary click on the field.
+    edit_menu_sent: bool,
+    /// Tooltip smoke: the synthetic hover starts after the edit menu closes.
+    tooltip_hover_frame: Option<u32>,
+    tooltip_seen_at: Option<u32>,
 }
 
 fn demo_menu() -> Menu {
@@ -72,11 +81,16 @@ impl App {
         let mut ui = Ui::new();
         ui.add(Label::new("title", "Bamboo Native UI — Linux/X11"));
         ui.add(Label::new("status", "Software canvas + cosmic-text"));
-        ui.add(Button::new("greet", "Say hello", Msg::Greet));
+        ui.add_with(
+            Button::new("greet", "Say hello", Msg::Greet),
+            WidgetProps::new().tooltip("Greets you; also has a context menu"),
+        );
+        // The field keeps its built-in Undo/Cut/Copy/Paste/Select All menu
+        // (the application did not install one), which is the edit box menu.
         ui.add(TextEdit::new("input", "type here", Msg::Text).painted());
         ui.add(Button::new("menu", "Open menu", Msg::Menu));
         ui.add(Button::new("dialog", "Open dialog", Msg::Dialog));
-        ui.set_context_menu(WidgetId::new("input"), Some(context_menu()));
+        ui.set_context_menu(WidgetId::new("greet"), Some(context_menu()));
         Self {
             ui,
             clicks: 0,
@@ -84,11 +98,15 @@ impl App {
             frames: 0,
             menu_opened: false,
             menu_closed: false,
+            menu_opens: 0,
             menu_command: None,
             dialog_id: None,
             dialog_finished: false,
             file_id: None,
             file_finished: false,
+            edit_menu_sent: false,
+            tooltip_hover_frame: None,
+            tooltip_seen_at: None,
         }
     }
 
@@ -208,7 +226,10 @@ impl Host for App {
         window: &mut WindowHandle<'_>,
     ) -> MenuDecision {
         match event {
-            MenuEvent::Opened { .. } => self.menu_opened = true,
+            MenuEvent::Opened { .. } => {
+                self.menu_opened = true;
+                self.menu_opens += 1;
+            }
             MenuEvent::Closed { command, .. } => {
                 self.menu_closed = true;
                 let text = match command {
@@ -246,8 +267,17 @@ impl Host for App {
         self.ui.ime_surrounding()
     }
 
-    fn menu_command(&mut self, _widget: WidgetId, command: u32, window: &mut WindowHandle<'_>) {
+    fn menu_command(&mut self, widget: WidgetId, command: u32, window: &mut WindowHandle<'_>) {
         self.menu_command = Some(command);
+        // The painted editor's built-in menu ids (Undo/Cut/Copy/Paste/Select
+        // All) are reserved: `Ui` applies them to the widget.
+        if self.ui.menu_command(widget, command, window) {
+            for message in self.ui.drain_messages() {
+                self.apply(message);
+            }
+            window.invalidate_all();
+            return;
+        }
         self.ui
             .set_label(WidgetId::new("status"), format!("Command {command}"));
         window.invalidate_all();
@@ -344,11 +374,78 @@ impl Host for App {
                 window.invalidate_all();
                 return;
             }
-            eprintln!(
-                "linux self-test: painted {} frames (menu + dialog lifecycle ok)",
-                self.frames
-            );
-            window.request_close();
+            // Edit box menu: a secondary click on the field opens its
+            // built-in Undo/Cut/Copy/Paste/Select All popup (the application
+            // installed no menu of its own on the field). The popup closes
+            // itself through `BAMBOO_UI_MENU_TIMEOUT_MS`.
+            if !self.edit_menu_sent {
+                self.edit_menu_sent = true;
+                let pos = Point::new(100.0, 196.0);
+                self.ui.pointer_down_with(
+                    pos,
+                    MouseButton::Right,
+                    PointerModifiers::NONE,
+                    window,
+                );
+                self.ui.pointer_up_with(
+                    pos,
+                    MouseButton::Right,
+                    PointerModifiers::NONE,
+                    window,
+                );
+                window.invalidate_all();
+                return;
+            }
+            if self.menu_opens < 2 {
+                assert!(
+                    self.frames < limit + 300,
+                    "self-test: the edit box menu never opened"
+                );
+                window.invalidate_all();
+                return;
+            }
+            // Tooltip lifecycle: hover the greet button (its 450 ms dwell is
+            // ~28 frames), confirm the popup shows, move away and confirm it
+            // hides.
+            if self.tooltip_hover_frame.is_none() {
+                self.tooltip_hover_frame = Some(self.frames);
+                self.ui
+                    .pointer_move(Point::new(112.0, 140.0), window);
+                window.invalidate_all();
+                return;
+            }
+            let hovered = self.tooltip_hover_frame.unwrap_or(self.frames);
+            if self.tooltip_seen_at.is_none() {
+                if self.frames.saturating_sub(hovered) >= 35 {
+                    assert!(
+                        window.tooltip_visible(),
+                        "self-test: the tooltip never appeared"
+                    );
+                    self.tooltip_seen_at = Some(self.frames);
+                    self.ui.pointer_move(Point::new(620.0, 420.0), window);
+                    window.invalidate_all();
+                } else {
+                    window.invalidate_all();
+                }
+                return;
+            }
+            if self
+                .frames
+                .saturating_sub(self.tooltip_seen_at.unwrap_or(self.frames))
+                >= 5
+            {
+                assert!(
+                    !window.tooltip_visible(),
+                    "self-test: the tooltip did not hide"
+                );
+                eprintln!(
+                    "linux self-test: painted {} frames (menu + edit menu + dialog + tooltip lifecycle ok)",
+                    self.frames
+                );
+                window.request_close();
+            } else {
+                window.invalidate_all();
+            }
         }
     }
 }

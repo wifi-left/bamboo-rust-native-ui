@@ -68,9 +68,18 @@ impl Date {
             let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
             Self::new(time.wYear as i32, time.wMonth as u32, time.wDay as u32)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         {
-            Self::default()
+            let now = unsafe { libc::time(std::ptr::null_mut()) };
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+                return Self::default();
+            }
+            Self::new(
+                (tm.tm_year + 1900) as i32,
+                (tm.tm_mon + 1) as u32,
+                tm.tm_mday as u32,
+            )
         }
     }
 
@@ -903,6 +912,17 @@ mod tests {
             alt: false,
             repeat: false,
         }
+    }
+
+    #[test]
+    fn today_reads_the_local_clock() {
+        let today = Date::today();
+        assert!(
+            today.year >= 2024,
+            "the local date, not the epoch: {today:?}"
+        );
+        assert!((1..=12).contains(&today.month));
+        assert!((1..=31).contains(&today.day));
     }
 
     fn picker() -> DatePicker<Date> {

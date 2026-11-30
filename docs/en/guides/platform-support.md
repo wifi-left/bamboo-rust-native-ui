@@ -31,7 +31,7 @@ calls remain neutral stubs so a cross-platform application compiles without
 | Native text editors (`EDIT`) | yes | no | Windows-only; Linux uses the painted editor. |
 | Window menu bar | yes | no (model stored) | No top-level non-client bar on Linux; applications use the `MenuBar` widget, whose drop-downs open through the popup menu path. |
 | Context/popup menus | yes | yes (self-painted) | `open_menu`/`menu_click`/`dismiss_menu` and the `MenuBar`/`MenuButton`/`SplitButton` drop-downs open override-redirect X11 popups painted with the theme (`MenuEvent` lifecycle and `Host::menu_command` replay unchanged). |
-| Tooltips | yes | no | `tooltip_visible()` returns `false` (the popup surface is ready for them). |
+| Tooltips | yes | yes (self-painted popup) | The `Ui` reports the hover/focus target; the host owns the 450 ms dwell, the 5 s auto-hide and an override-redirect window painted with the small font. A tip takes no input, so moving onto it dismisses it (the X11 equivalent of the Windows click-through popup). `tooltip_visible()` is real. |
 | System dialogs + color window | yes | yes (themed windows, files via XDG portal) | `show_dialog`/`show_color_window` run on a worker thread and report `Host::dialog_finished`. Files/folders go through `org.freedesktop.portal.FileChooser` (multiple selection, directory mode, filters, `x11:<xid>` parent); without a portal the picker reports a cancellation. Messages, fonts and colors are framework-painted owned windows; a modal one sets `WM_TRANSIENT_FOR` + `_NET_WM_STATE_MODAL` and the host drops the owner's input until it closes. |
 | Tray icon (notification area) | yes | yes (StatusNotifier) | Icons, tooltip, click/middle/right actions, and the `TrayIcon` menu as DBusMenu (items, separators, checkmarks, submenus); selections arrive as `TrayEvent::Command`. |
 | Notifications / balloons | yes | yes (freedesktop) | `notify`/`show_tray_balloon` post an `org.freedesktop.Notifications` message; needs a session bus and a notification daemon. |
@@ -55,7 +55,7 @@ is chosen to be harmless and predictable:
 
 | Method | Returns on Linux |
 |---|---|
-| `tooltip_visible`, `menu_bar_installed`, `edit_active` | `false` |
+| `menu_bar_installed`, `edit_active` | `false` |
 | `register_notification_shortcut`, `edit_open_menu` | `false` |
 | `set_menu_bar`, `edit_menu_bar` | the model is stored and read back by `menu_bar()`; no top-level bar is drawn |
 | `end_edit`, `a11y_announce*`, `flush`, `resync_overlay` | no-op |
@@ -78,9 +78,10 @@ selections arrive as `TrayEvent::Command`); desktop notifications
 notification); AT-SPI (`a11y_refresh`/`a11y_focus` publish the tree and emit focus/state/
 property events, `a11y_announce*` sends announcements, and
 `Host::a11y_action` receives invoke/toggle/select/focus/set-value); popup
-menus; dialogs (`show_dialog`/`show_color_window` run on a worker thread: file
-and folder pickers use the XDG Desktop Portal, message/font/color are themed
-owned windows, and a modal one drops the owner's input until it reports back);
+menus; tooltips (dwell, auto-hide and the self-painted popup); dialogs
+(`show_dialog`/`show_color_window` run on a worker thread: file and folder
+pickers use the XDG Desktop Portal, message/font/color are themed owned
+windows, and a modal one drops the owner's input until it reports back);
 `read_gamepad`; and `invalidations()`, which counts damage on both targets.
 `BAMBOO_UI_MENU_TIMEOUT_MS` makes the next popup close itself after that many
 milliseconds, and `BAMBOO_UI_DIALOG_TIMEOUT_MS` answers the next message box
@@ -168,7 +169,7 @@ surface is either a D-Bus protocol or painted by the framework itself:
   pointer and keyboard grabs, theme fonts and colors), shared by the context,
   chrome, programmatic and `MenuBar` drop-down paths. The menu content is a
   surface-independent module that the later Wayland host reuses through
-  `xdg_popup`. The same popup surface is the plan for tooltips; the top-level
+  `xdg_popup`. Tooltips reuse the painted popup (no grabs); the top-level
   `set_menu_bar` model stays Windows-only (a Linux application uses the
   `MenuBar` widget).
 - **Dialogs** — done: files and folders through the XDG Desktop Portal

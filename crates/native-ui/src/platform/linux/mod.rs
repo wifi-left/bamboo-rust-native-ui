@@ -44,7 +44,7 @@ use crate::menu::{Menu, MenuBarModel, MenuDecision, MenuEvent, MenuSource};
 use crate::notification::{Notification, NotificationResult};
 use crate::theme::{Palette, ThemeSettings};
 use crate::tray::TrayIcon;
-use crate::ui::{ContextMenuRequest, UiHost};
+use crate::ui::{ContextMenuRequest, TooltipAnchor, TooltipRequest, UiHost};
 use crate::WidgetId;
 
 use super::RunResult;
@@ -55,6 +55,7 @@ mod ibus;
 mod menu;
 mod notifications;
 mod status_notifier;
+mod tooltip;
 
 use a11y_bus::A11yBus;
 use dialog::DialogQueue;
@@ -162,6 +163,8 @@ fn keysym_key(keysym: u32) -> Option<KeyCode> {
         0xff56 => KeyCode::PageDown,
         0xff63 => KeyCode::Insert,
         0xffff => KeyCode::Delete,
+        // XK_Menu: the context-menu key. `Ui` matches VK_APPS (0x5D).
+        0xff67 => KeyCode::Other(0x5d),
         0xffbe..=0xffd5 => KeyCode::Function((keysym - 0xffbe + 1) as u8),
         _ => {
             let ch = keysym_char(keysym)?;
@@ -468,6 +471,24 @@ impl Drop for ShmBuffer {
 // Window state
 // ---------------------------------------------------------------------------
 
+/// The hover/focus tooltip: the target the `Ui` reported, the dwell and
+/// auto-hide deadlines, and the mapped popup.
+#[derive(Default)]
+struct TooltipState {
+    target: Option<TipTarget>,
+    due: Option<Instant>,
+    hide_at: Option<Instant>,
+    window: Option<tooltip::TipWindow>,
+    visible: bool,
+}
+
+struct TipTarget {
+    text: String,
+    widget: Rect,
+    item: Option<usize>,
+    anchor: TooltipAnchor,
+}
+
 /// A key the engine is deciding on; dispatched locally if it reports the
 /// key as unconsumed.
 struct PendingKey {
@@ -583,6 +604,8 @@ struct WindowState {
     ime_active: bool,
     /// Keys waiting for the engine's `ProcessKeyEvent` answer, in order.
     ibus_pending: VecDeque<PendingKey>,
+    /// Hover/focus tooltip popup.
+    tooltip: TooltipState,
 }
 
 impl WindowState {
@@ -630,13 +653,15 @@ impl WindowState {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        let animation = self.animation.map(|(at, _)| at);
-        match (animation, self.caret_next) {
-            (Some(a), Some(c)) => Some(a.min(c)),
-            (Some(a), None) => Some(a),
-            (None, Some(c)) => Some(c),
-            (None, None) => None,
-        }
+        [
+            self.animation.map(|(at, _)| at),
+            self.caret_next,
+            self.tooltip.due,
+            self.tooltip.hide_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn fire_timers(&mut self) {
@@ -655,6 +680,133 @@ impl WindowState {
                 }
                 self.caret_next = Some(now + CARET_BLINK);
             }
+        }
+        if let Some(due) = self.tooltip.due {
+            if now >= due {
+                self.show_tooltip();
+            }
+        }
+        if let Some(at) = self.tooltip.hide_at {
+            if now >= at {
+                self.hide_tooltip_now();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tooltips (hover/focus dwell, auto-hide, popup)
+    // -----------------------------------------------------------------------
+
+    /// The `Ui` reported a tooltip target (or none). Mirrors the Windows
+    /// dwell: the same target keeps an armed tip and only follows the pointer
+    /// until it is shown.
+    fn update_tooltip(&mut self, request: Option<TooltipRequest<'_>>) {
+        let Some(request) = request else {
+            self.tooltip.target = None;
+            self.hide_tooltip();
+            return;
+        };
+        if let Some(target) = self.tooltip.target.as_mut() {
+            let same_kind = matches!(
+                (target.anchor, request.anchor),
+                (TooltipAnchor::Pointer(_), TooltipAnchor::Pointer(_))
+                    | (TooltipAnchor::Widget(_), TooltipAnchor::Widget(_))
+            );
+            if target.text == request.text
+                && target.widget == request.widget
+                && target.item == request.item
+                && same_kind
+            {
+                if !self.tooltip.visible {
+                    target.anchor = request.anchor;
+                }
+                return;
+            }
+        }
+        self.hide_tooltip();
+        self.tooltip.target = Some(TipTarget {
+            text: request.text.to_string(),
+            widget: request.widget,
+            item: request.item,
+            anchor: request.anchor,
+        });
+        self.tooltip.due =
+            Some(Instant::now() + Duration::from_millis(tooltip::DWELL_MS));
+    }
+
+    /// Hide the popup and cancel its timers but keep the target, so moving
+    /// inside the same widget does not restart the dwell.
+    fn hide_tooltip(&mut self) {
+        self.tooltip.due = None;
+        self.hide_tooltip_now();
+    }
+
+    fn hide_tooltip_now(&mut self) {
+        self.tooltip.hide_at = None;
+        self.tooltip.visible = false;
+        if let Some(window) = self.tooltip.window.take() {
+            tooltip::destroy(&self.conn, window.window);
+            self.invalidate_all();
+        }
+    }
+
+    /// The dwell elapsed: size, place, paint and map the popup for the pending
+    /// target. Runs from the event loop, never inside a callback.
+    fn show_tooltip(&mut self) {
+        self.tooltip.due = None;
+        let Some((text, anchor)) = self
+            .tooltip
+            .target
+            .as_ref()
+            .map(|target| (target.text.clone(), target.anchor))
+        else {
+            return;
+        };
+        self.hide_tooltip_now();
+        let origin = self
+            .conn
+            .translate_coordinates(self.win, self.root, 0, 0)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| (reply.dst_x as i32, reply.dst_y as i32))
+            .unwrap_or((0, 0));
+        let screen = self
+            .conn
+            .setup()
+            .roots
+            .iter()
+            .find(|screen| screen.root == self.root)
+            .map(|screen| {
+                (
+                    screen.width_in_pixels as i32,
+                    screen.height_in_pixels as i32,
+                )
+            })
+            .unwrap_or((1280, 800));
+        let owner = self.full();
+        let scale = self.scale();
+        let dpi = self.dpi;
+        let window = tooltip::show(
+            &self.conn,
+            self.root,
+            self.depth,
+            self.root_visual,
+            self.gc,
+            &mut self.software,
+            &self.painter,
+            scale,
+            dpi,
+            &text,
+            anchor,
+            origin,
+            owner,
+            screen,
+        );
+        self.tooltip.visible = window.is_some();
+        self.tooltip.window = window;
+        if self.tooltip.visible {
+            self.tooltip.hide_at =
+                Some(Instant::now() + Duration::from_millis(tooltip::HIDE_AFTER_MS));
         }
     }
 
@@ -1901,6 +2053,7 @@ impl WindowState {
             }
             Event::FocusOut(_) => {
                 self.active = false;
+                self.hide_tooltip();
                 if self.ibus.focused() {
                     self.ibus.set_focused(false);
                     let _ = self.ibus.send(IbusCommand::FocusOut);
@@ -2350,9 +2503,10 @@ impl WindowHandle<'_> {
     // stays a stub so cross-platform applications compile without `cfg`.
     // -----------------------------------------------------------------------
 
-    /// Windows only: always `false` on Linux (no tooltip host).
+    /// Whether a tooltip popup is currently shown (the host owns its dwell
+    /// and its 5 s auto-hide).
     pub fn tooltip_visible(&self) -> bool {
-        false
+        self.state.tooltip.visible
     }
 
     /// Whether a popup menu owns the pointer and keyboard (diagnostics).
@@ -2473,10 +2627,11 @@ impl WindowHandle<'_> {
         let dialog = dialog.into();
         let id = DialogId(self.state.next_dialog_id.max(1));
         self.state.next_dialog_id = self.state.next_dialog_id.wrapping_add(1).max(1);
-        // A popup menu would stay above the dialog; close it first.
+        // A popup menu or tooltip would stay above the dialog; close it.
         if self.state.menu_open {
             self.state.menu_dismiss = true;
         }
+        self.state.hide_tooltip();
         let modal = dialog.modal();
         let canceled = dialog.canceled_result();
         let theme = self.state.theme.clone();
@@ -2891,6 +3046,10 @@ impl UiHost for WindowHandle<'_> {
         self.state.start_drag(data)
     }
 
+    fn set_tooltip(&mut self, target: Option<TooltipRequest<'_>>) {
+        self.state.update_tooltip(target);
+    }
+
     fn show_context_menu(&mut self, request: ContextMenuRequest<'_>) {
         self.state.request_menu(MenuRequest {
             widget: request.widget,
@@ -3263,6 +3422,7 @@ impl WindowBuilder {
             ibus,
             ime_active: false,
             ibus_pending: VecDeque::new(),
+            tooltip: TooltipState::default(),
         };
         let mut state = state;
         // An owned window (a dialog) stays above its owner; a modal one also
@@ -3523,6 +3683,12 @@ mod tests {
             ),
             u16::from(ModMask::M4)
         );
+    }
+
+    #[test]
+    fn the_menu_key_reaches_the_context_menu_shortcut() {
+        assert_eq!(keysym_key(0xff67), Some(KeyCode::Other(0x5d)));
+        assert_eq!(keysym_key(0xffc7), Some(KeyCode::Function(10)));
     }
 
     #[test]

@@ -28,7 +28,7 @@ portal 文件选择器与主题化对话框、IBus 输入法、托盘图标（�
 | 原生文本编辑器（`EDIT`） | 是 | 否 | 仅 Windows；Linux 使用绘制编辑器。 |
 | 窗口菜单栏 | 是 | 否（保存模型） | Linux 没有非客户区菜单栏；应用使用 `MenuBar` widget，其下拉走弹出菜单路径。 |
 | 上下文/弹出菜单 | 是 | 是（自绘） | `open_menu`/`menu_click`/`dismiss_menu` 以及 `MenuBar`/`MenuButton`/`SplitButton` 的下拉打开 override-redirect X11 弹窗，用主题绘制（`MenuEvent` 生命周期与 `Host::menu_command` 重放不变）。 |
-| 工具提示 | 是 | 否 | `tooltip_visible()` 返回 `false`（弹出表面已具备，后续接入）。 |
+| 工具提示 | 是 | 是（自绘弹窗） | `Ui` 上报悬停/焦点目标；宿主负责 450 ms 停留、5 s 自动隐藏，以及一个用主题小字号绘制的 override-redirect 窗口。提示不接收输入，指针移上去即消失（相当于 Windows 的可穿透弹窗）。`tooltip_visible()` 为真实实现。 |
 | 系统对话框与取色窗口 | 是 | 是（主题化窗口，文件走 XDG portal） | `show_dialog`/`show_color_window` 在工作线程上运行，结果经 `Host::dialog_finished` 回到 UI 线程。文件/文件夹走 `org.freedesktop.portal.FileChooser`（多选、目录模式、过滤器、`x11:<xid>` 父窗口）；没有 portal 时按取消处理。消息/字体/取色是框架自绘的 owned 窗口；模态对话框设置 `WM_TRANSIENT_FOR` + `_NET_WM_STATE_MODAL`，宿主在关闭前丢弃 owner 的输入。 |
 | 托盘图标（通知区） | 是 | 是（StatusNotifier） | 图标、工具提示、单击/中键/右键动作，以及通过 DBusMenu 提供的 `TrayIcon` 菜单（条目、分隔线、勾选、子菜单）；选择以 `TrayEvent::Command` 到达。 |
 | 通知/气泡 | 是 | 是（freedesktop） | `notify`/`show_tray_balloon` 发送 `org.freedesktop.Notifications` 消息；需要会话总线与通知守护进程。 |
@@ -51,7 +51,7 @@ portal 文件选择器与主题化对话框、IBus 输入法、托盘图标（�
 
 | 方法 | Linux 返回值 |
 |---|---|
-| `tooltip_visible`、`menu_bar_installed`、`edit_active` | `false` |
+| `menu_bar_installed`、`edit_active` | `false` |
 | `register_notification_shortcut`、`edit_open_menu` | `false` |
 | `set_menu_bar`、`edit_menu_bar` | 保存模型，`menu_bar()` 可读回；不绘制顶层菜单栏 |
 | `end_edit`、`a11y_announce*`、`flush`、`resync_overlay` | 无操作 |
@@ -152,7 +152,7 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
 - **菜单**：已完成——自绘 X11 弹窗（override-redirect 窗口 + 指针/键盘
   grab，主题字体与配色），上下文菜单、控件下拉、程序化打开和 `MenuBar`
   下拉共用。菜单内容是与“表面”无关的模块，后续 Wayland 宿主用 `xdg_popup`
-  复用它；tooltip 计划复用同一弹出表面。顶层 `set_menu_bar` 模型保持
+  复用它；工具提示复用同一套自绘弹窗（不抓取输入）。顶层 `set_menu_bar` 模型保持
   Windows only（Linux 应用使用 `MenuBar` widget）。
 - **对话框** — 已完成：文件/文件夹走 XDG Desktop Portal
   （`org.freedesktop.portal.FileChooser`，含多选、目录模式、过滤器、

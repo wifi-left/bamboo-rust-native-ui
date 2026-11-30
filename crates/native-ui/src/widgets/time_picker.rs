@@ -58,9 +58,14 @@ impl Time {
             let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
             Self::new(time.wHour as u32, time.wMinute as u32)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         {
-            Self::default()
+            let now = unsafe { libc::time(std::ptr::null_mut()) };
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+                return Self::default();
+            }
+            Self::new(tm.tm_hour as u32, tm.tm_min as u32)
         }
     }
 
@@ -747,6 +752,12 @@ fn normalize_range(min: Option<Time>, max: Option<Time>) -> (Option<Time>, Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn now_reads_the_local_clock() {
+        let now = Time::now();
+        assert!(now.hour < 24 && now.minute < 60, "{now:?}");
+    }
     use crate::event::KeyEvent;
 
     fn key(code: KeyCode) -> KeyEvent {
