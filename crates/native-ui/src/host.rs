@@ -269,6 +269,28 @@ pub trait Host {
         let _ = (text, window);
     }
 
+    /// The input method asked to delete characters around the caret
+    /// (`DeleteSurroundingText`). `offset` is relative to the caret in
+    /// characters (negative = before it). Forward it with
+    /// [`crate::Ui::ime_delete_surrounding`]. A platform without such an
+    /// input method never calls this.
+    fn ime_delete_surrounding(
+        &mut self,
+        offset: i32,
+        nchars: usize,
+        window: &mut WindowHandle<'_>,
+    ) {
+        let _ = (offset, nchars, window);
+    }
+
+    /// The focused editor's text and caret/anchor (character offsets) for the
+    /// input method's surrounding-text request. Return
+    /// [`crate::Ui::ime_surrounding`]'s value. `None` (the default) skips the
+    /// request; engines that correct surrounding text then see nothing.
+    fn ime_surrounding(&mut self) -> Option<(String, usize, usize)> {
+        None
+    }
+
     /// Accessibility tree snapshot, rebuilt when a screen reader asks for the
     /// window's provider. Default: nothing is exposed.
     fn a11y_nodes(&mut self) -> Vec<A11yNode> {

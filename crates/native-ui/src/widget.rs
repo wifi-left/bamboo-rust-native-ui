@@ -610,6 +610,14 @@ pub trait Widget<M> {
         false
     }
 
+    /// Delete characters around the caret for an input method's
+    /// `DeleteSurroundingText`: `offset` is relative to the caret in
+    /// characters (negative = before it), `nchars` the count. Returns whether
+    /// the text changed. Only painted editors implement it.
+    fn ime_delete_surrounding(&mut self, _offset: i32, _nchars: usize) -> bool {
+        false
+    }
+
     /// Observe one typed character the container is about to insert (the
     /// edit-box `on_char` hook). Runs before [`Widget::insert_text`]; the
     /// insertion still happens. `None` stays silent.

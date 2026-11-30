@@ -5,11 +5,12 @@
 > Linux.
 
 Windows is the complete target. Linux (Ubuntu 24.04, X11) is a working host
-for the container, the widgets, the painter and the software canvas; the
-platform-integrated surfaces that need a desktop shell — native menus, dialogs,
-IME — are Windows only and stubbed on Linux so a cross-platform application
-compiles without `#[cfg]`. Tray icons (with their menus), desktop notifications
-and a basic AT-SPI accessibility tree work on both.
+for the container, the widgets, the painter and the software canvas, and it
+covers the desktop shell surfaces without GTK: self-painted menus, portal file
+pickers plus themed dialogs, IBus input methods, tray icons (with their menus),
+desktop notifications and an AT-SPI accessibility tree. A few Windows-only
+calls remain neutral stubs so a cross-platform application compiles without
+`#[cfg]` (the wayland host is still planned).
 
 ## At a glance
 
@@ -38,7 +39,7 @@ and a basic AT-SPI accessibility tree work on both.
 | Window shortcuts | yes | yes | Same chord matching and `menu_bar_command` routing. |
 | UI Automation | yes | no | Windows provider; Linux exposes the same tree through AT-SPI. |
 | AT-SPI | no | yes (basic) | Root + node Accessible/Component/Action/Value served over the a11y bus; text elements also serve `Text` (character offsets, boundary navigation, caret/selection actions) and the tree is announced through the cache interface. Actions arrive as `Host::a11y_action`; refresh emits `StateChanged`/`PropertyChange`/`TextChanged`/`TextCaretMoved`/`TextSelectionChanged` and `a11y_announce` sends `Announcement`. Relations, attributes and locale are not served. |
-| IME composition | yes | no | Linux IME is planned as a direct IBus D-Bus client on X11 (text-input-v3 on Wayland), without GTK (P5). |
+| IME composition | yes | yes (IBus engines) | `platform/linux/ibus.rs` is a direct `org.freedesktop.IBus` D-Bus client: the focused painted editor's keys go through `ProcessKeyEvent` per window on a background thread, the composition is drawn inline (`UpdatePreeditText` → `Ui::ime_compose`) and results insert through `CommitText` → `Ui::ime_commit`; `SetCursorLocation` follows the caret and `SetSurroundingText` carries the field text. IBus engines only (Ubuntu's default); fcitx5's X11 frontend is not covered, and a run with no IBus daemon keeps local key handling. |
 | Drag and drop | yes (OLE) | yes (XDND) | Both directions: `text/uri-list` files or plain text, with a modal drag loop. `set_system_drag_enabled(false)` keeps the in-window session. |
 | Gamepad (XInput) | yes | yes (evdev) | Linux reads `/dev/input/event*`; needs the `input` group. |
 | `CustomBackend` (GPU present) | yes | no | Handles are exposed on both; only Windows presents. |
@@ -84,7 +85,8 @@ owned windows, and a modal one drops the owner's input until it reports back);
 `BAMBOO_UI_MENU_TIMEOUT_MS` makes the next popup close itself after that many
 milliseconds, and `BAMBOO_UI_DIALOG_TIMEOUT_MS` answers the next message box
 itself, which the Linux smoke test uses to exercise both lifecycles
-unattended. Notifications and tray
+unattended. Text editors report `set_ime_active`, so the IBus context follows
+the focus (see the IME row). Notifications and tray
 icons need a D-Bus session (and a status-notifier watcher for the tray); AT-SPI
 needs the accessibility bus from `AT_SPI_BUS_ADDRESS` or `org.a11y.Bus`. When
 one is missing the matching calls report `Failed`/`false` or do nothing.
@@ -177,10 +179,12 @@ surface is either a D-Bus protocol or painted by the framework itself:
   system font database). A system without a portal reports the picker as
   cancelled. The 16 shell custom-color wells of the Windows chooser have no
   Linux equivalent.
-- **IME** — on X11, a direct IBus D-Bus client (the same protocol GTK's and
-  Qt's IBus modules speak; IBus engines only, which is Ubuntu's default). The
-  Wayland host uses `zwp_text_input_v3`, which the compositor forwards to
-  IBus.
+- **IME** — done on X11: a direct IBus D-Bus client (the same protocol GTK's
+  and Qt's IBus modules speak; IBus engines only, which is Ubuntu's default).
+  One process-wide signal pump routes each window's `InputContext`; a
+  background thread answers keys, and a key the engine returns unconsumed is
+  dispatched locally in order. The Wayland host will use
+  `zwp_text_input_v3`, which the compositor forwards to IBus.
 - **Wayland host** — `wayland-client`/`wayland-protocols` (wl_shm, xdg-shell
   with client-side decorations, wl_seat, wl_data_device for clipboard and
   drag and drop, `xdg_popup` menus, text-input-v3). Global hotkeys stay

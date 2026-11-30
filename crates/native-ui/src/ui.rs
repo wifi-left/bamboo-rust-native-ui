@@ -123,6 +123,11 @@ pub trait UiHost: Invalidator {
     /// rectangle to toggle. `None` stops the caret timer.
     fn set_caret_rect(&mut self, _rect: Option<Rect>) {}
 
+    /// The focused widget started (`true`) or stopped (`false`) accepting IME
+    /// text. A host with a platform input method points it at the window on
+    /// `true` and releases it on `false`; other hosts do nothing.
+    fn set_ime_active(&mut self, _active: bool) {}
+
     /// Raise (`true`) or dismiss (`false`) the system on-screen keyboard for a
     /// text session that [`Ui::pad_key`] opened. The framework never reports
     /// pointer or hardware-keyboard text entry here, so a host maps this
@@ -3582,6 +3587,61 @@ impl<M> Ui<M> {
         true
     }
 
+    /// Whether the focused widget accepts IME text: a painted editor that is
+    /// enabled and not read-only. A platform IME routes keys to the engine
+    /// only while this is true.
+    pub fn ime_accepting(&self) -> bool {
+        let Some(index) = self.focus else {
+            return false;
+        };
+        self.widgets[index].inline_edit()
+            && self.widgets[index].enabled()
+            && !self.effective_read_only(index)
+    }
+
+    /// The focused editor's text and caret/anchor as **character** offsets,
+    /// for an input method's surrounding-text request. `None` when no painted
+    /// editor is focused.
+    pub fn ime_surrounding(&self) -> Option<(String, usize, usize)> {
+        let index = self.focus?;
+        if !self.widgets[index].inline_edit() || self.effective_read_only(index) {
+            return None;
+        }
+        let info = self.widgets[index].a11y()?;
+        let text = info.value.unwrap_or_default();
+        let (start, end) = info.text_selection.unwrap_or((text.len(), text.len()));
+        let to_chars = |text: &str, byte: usize| text[..byte.min(text.len())].chars().count();
+        let cursor = to_chars(&text, start);
+        let anchor = to_chars(&text, end);
+        Some((text, cursor, anchor))
+    }
+
+    /// Delete characters around the focused editor's caret (an input method's
+    /// `DeleteSurroundingText`). `offset` is relative to the caret in
+    /// characters (negative = before it); `nchars` is the count to remove.
+    pub fn ime_delete_surrounding(
+        &mut self,
+        offset: i32,
+        nchars: usize,
+        sink: &mut impl UiHost,
+    ) -> bool {
+        let Some(index) = self.focus else {
+            return false;
+        };
+        if !self.widgets[index].inline_edit() || self.effective_read_only(index) {
+            return false;
+        }
+        if !self.widgets[index].ime_delete_surrounding(offset, nchars) {
+            return false;
+        }
+        sink.invalidate(self.bounds(index));
+        if let Some(message) = self.widgets[index].take_change_message() {
+            self.messages.push(message);
+        }
+        self.sync_caret(index, sink);
+        true
+    }
+
     /// Route a context-menu command to a painted editor's built-in menu.
     /// Returns false when the id is not one of the reserved
     /// [`crate::widget::edit_command`] ids or no widget handled it, so the
@@ -5674,6 +5734,8 @@ impl<M> Ui<M> {
         // Keyboard/a11y focus gets the same dwell as hover; pointer focus is
         // already covered by the hover target.
         self.refresh_tooltip(sink);
+        // A platform IME follows the focus into and out of text editors.
+        sink.set_ime_active(self.ime_accepting());
     }
 
     fn run_focus_hook(&mut self, id: WidgetId, gained: bool, reason: FocusReason) -> FocusOutcome {

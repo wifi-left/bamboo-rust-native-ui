@@ -8,7 +8,7 @@
 //! a MIT-SHM (or `PutImage`) presenter. The event loop polls the X11 socket
 //! with a timeout derived from the framework timers; idle windows block.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -51,12 +51,14 @@ use super::RunResult;
 
 mod a11y_bus;
 mod dialog;
+mod ibus;
 mod menu;
 mod notifications;
 mod status_notifier;
 
 use a11y_bus::A11yBus;
 use dialog::DialogQueue;
+use ibus::{Ibus, IbusCommand, IbusEvent};
 use menu::MenuRequest;
 use notifications::{Notifications, Urgency};
 use status_notifier::StatusNotifier;
@@ -466,6 +468,14 @@ impl Drop for ShmBuffer {
 // Window state
 // ---------------------------------------------------------------------------
 
+/// A key the engine is deciding on; dispatched locally if it reports the
+/// key as unconsumed.
+struct PendingKey {
+    key: KeyEvent,
+    keysym: u32,
+    keycode: u8,
+}
+
 /// User input (and the WM close request) that a modal dialog blocks on its
 /// owner. Structure/expose/focus events still flow so the owner repaints.
 fn is_owner_input(event: &Event) -> bool {
@@ -567,6 +577,12 @@ struct WindowState {
     modal_dialogs: u32,
     /// Next [`DialogId`]; starts at 1 so ids are never 0.
     next_dialog_id: u32,
+    /// Direct IBus input method (P5j).
+    ibus: Ibus,
+    /// The focused widget accepts IME text; the Ui reports this on focus.
+    ime_active: bool,
+    /// Keys waiting for the engine's `ProcessKeyEvent` answer, in order.
+    ibus_pending: VecDeque<PendingKey>,
 }
 
 impl WindowState {
@@ -610,6 +626,7 @@ impl WindowState {
         self.caret = rect;
         self.caret_on = true;
         self.caret_next = rect.map(|_| Instant::now() + CARET_BLINK);
+        self.update_ibus_cursor();
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -664,6 +681,139 @@ impl WindowState {
     fn dispatch_dialog_results(&mut self) {
         for done in self.dialogs.drain() {
             self.finish_dialog(done);
+        }
+    }
+
+    /// Whether the engine should see the focused field's keys.
+    fn ime_routes(&self) -> bool {
+        self.ime_active && self.ibus.routes()
+    }
+
+    /// Point the input method at the window or release it, following the Ui's
+    /// focus report. Runs outside callbacks and on focus changes.
+    fn sync_ibus_focus(&mut self) {
+        if self.ime_active && self.ibus.ready() {
+            if !self.ibus.focused() {
+                self.ibus.set_focused(true);
+                let _ = self.ibus.send(IbusCommand::FocusIn);
+                self.send_ibus_surrounding();
+                self.update_ibus_cursor();
+            }
+        } else if self.ibus.focused() {
+            self.ibus.set_focused(false);
+            let _ = self.ibus.send(IbusCommand::FocusOut);
+            let _ = self.ibus.send(IbusCommand::Reset);
+        }
+    }
+
+    fn set_ime_active(&mut self, active: bool) {
+        self.ime_active = active;
+        self.sync_ibus_focus();
+    }
+
+    /// Send the focused editor's text/selection (an IBus engine that corrects
+    /// surrounding text needs it).
+    fn send_ibus_surrounding(&mut self) {
+        if !self.ibus.ready() {
+            return;
+        }
+        let Some((text, cursor, anchor)) =
+            self.with_host(|host, _| host.ime_surrounding()).flatten()
+        else {
+            return;
+        };
+        let _ = self.ibus.send(IbusCommand::Surrounding {
+            text,
+            cursor,
+            anchor,
+        });
+    }
+
+    /// Tell the engine where the composition/candidate window belongs: the
+    /// caret rectangle in root pixels.
+    fn update_ibus_cursor(&mut self) {
+        if !self.ibus.focused() {
+            return;
+        }
+        let Some(rect) = self.caret else {
+            return;
+        };
+        let origin = self
+            .conn
+            .translate_coordinates(self.win, self.root, 0, 0)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| (reply.dst_x as f32, reply.dst_y as f32))
+            .unwrap_or((0.0, 0.0));
+        let scale = self.scale();
+        let x = (origin.0 + rect.left * scale).round() as i32;
+        let y = (origin.1 + rect.top * scale).round() as i32;
+        let w = (rect.width() * scale).round().max(1.0) as i32;
+        let h = (rect.height() * scale).round().max(1.0) as i32;
+        let _ = self.ibus.send(IbusCommand::Cursor { x, y, w, h });
+    }
+
+    /// Deliver IBus signals on the UI thread, outside callbacks.
+    fn dispatch_ibus(&mut self) {
+        for event in self.ibus.drain() {
+            match event {
+                IbusEvent::Ready => {
+                    self.ibus.set_ready(true);
+                    self.sync_ibus_focus();
+                }
+                IbusEvent::Unavailable => self.ibus.set_ready(false),
+                IbusEvent::Key { consumed } => {
+                    let Some(pending) = self.ibus_pending.pop_front() else {
+                        continue;
+                    };
+                    if consumed {
+                        self.consumed_keys.insert(pending.keycode);
+                    } else {
+                        self.consumed_keys.remove(&pending.keycode);
+                        self.dispatch_key_local(pending.key, pending.keysym);
+                    }
+                }
+                IbusEvent::Commit(text) => {
+                    let _ = self.with_host(|host, window| host.ime_commit(&text, window));
+                    self.send_ibus_surrounding();
+                }
+                IbusEvent::Preedit {
+                    text,
+                    cursor,
+                    visible,
+                } => {
+                    let (text, cursor) = if visible {
+                        (text, cursor)
+                    } else {
+                        (String::new(), 0)
+                    };
+                    let _ = self
+                        .with_host(|host, window| host.ime_compose(&text, cursor, window));
+                }
+                IbusEvent::DeleteSurrounding { offset, nchars } => {
+                    let _ = self.with_host(|host, window| {
+                        host.ime_delete_surrounding(offset, nchars as usize, window)
+                    });
+                }
+                IbusEvent::RequireSurrounding => self.send_ibus_surrounding(),
+                IbusEvent::Enabled(enabled) => {
+                    self.ibus.set_engine(enabled);
+                    self.sync_ibus_focus();
+                }
+            }
+        }
+    }
+
+    /// Dispatch a key locally (the engine did not consume it). Mirrors the
+    /// tail of [`WindowState::key_press`]: the key, then its character.
+    fn dispatch_key_local(&mut self, key: KeyEvent, keysym: u32) {
+        self.dispatch(UiEvent::Key(key));
+        if !key.ctrl && !key.alt {
+            if let Some(ch) = keysym_char(keysym) {
+                if !ch.is_control() {
+                    self.dispatch(UiEvent::Char(ch));
+                }
+            }
         }
     }
 
@@ -1746,10 +1896,16 @@ impl WindowState {
             Event::KeyRelease(key) => self.key_release(key),
             Event::FocusIn(_) => {
                 self.active = true;
+                self.sync_ibus_focus();
                 let _ = self.with_host(|host, window| host.activated(true, window));
             }
             Event::FocusOut(_) => {
                 self.active = false;
+                if self.ibus.focused() {
+                    self.ibus.set_focused(false);
+                    let _ = self.ibus.send(IbusCommand::FocusOut);
+                    let _ = self.ibus.send(IbusCommand::Reset);
+                }
                 if self.hotkey_capture {
                     self.finish_hotkey_capture(None);
                 }
@@ -1886,14 +2042,32 @@ impl WindowState {
             alt,
             repeat,
         };
-        self.dispatch(UiEvent::Key(key));
-        if !ctrl && !alt {
-            if let Some(ch) = keysym_char(keysym) {
-                if !ch.is_control() {
-                    self.dispatch(UiEvent::Char(ch));
-                }
+        // A focused text editor with an active engine decides first; its
+        // answer arrives on the UI thread through the queue, and a key it
+        // does not consume is dispatched locally then (same order).
+        let route = !ctrl
+            && !alt
+            && !event.state.contains(KeyButMask::MOD4)
+            && self.ime_routes()
+            && self.ibus_pending.len() < 64;
+        if route {
+            self.consumed_keys.insert(event.detail);
+            let sent = self.ibus.send(IbusCommand::ProcessKey {
+                keyval: keysym,
+                keycode: event.detail as u32,
+                state: ibus::modifier_state(event.state.bits()),
+            });
+            if sent {
+                self.ibus_pending.push_back(PendingKey {
+                    key,
+                    keysym,
+                    keycode: event.detail,
+                });
+                return;
             }
+            self.consumed_keys.remove(&event.detail);
         }
+        self.dispatch_key_local(key, keysym);
     }
 
     fn key_release(&mut self, event: x11rb::protocol::xproto::KeyReleaseEvent) {
@@ -2744,6 +2918,10 @@ impl UiHost for WindowHandle<'_> {
     fn set_caret_rect(&mut self, rect: Option<Rect>) {
         self.state.set_caret_rect(rect);
     }
+
+    fn set_ime_active(&mut self, active: bool) {
+        self.state.set_ime_active(active);
+    }
 }
 
 #[cfg(feature = "custom-backend")]
@@ -2790,6 +2968,9 @@ pub struct WindowBuilder {
     /// also drops the owner's input while a modal dialog is up, because not
     /// every window manager enforces the state.
     modal: bool,
+    /// Connect the window to the IBus input method (default true). Dialog
+    /// windows that carry no text entry pass `false`.
+    ime: bool,
     app_id: Option<String>,
     host: Box<dyn Host>,
 }
@@ -2809,6 +2990,7 @@ impl WindowBuilder {
             custom: None,
             owner: None,
             modal: false,
+            ime: true,
             app_id: None,
             host: Box::new(host),
         }
@@ -2829,6 +3011,13 @@ impl WindowBuilder {
     /// input filtering.
     pub fn modal(mut self, modal: bool) -> Self {
         self.modal = modal;
+        self
+    }
+
+    /// Connect the window to the IBus input method (the default). A dialog
+    /// window without a text field passes `false`, so it starts no context.
+    pub fn ime(mut self, ime: bool) -> Self {
+        self.ime = ime;
         self
     }
 
@@ -2984,9 +3173,14 @@ impl WindowBuilder {
         let (wake_read, wake_write) = UnixStream::pair().map_err(io_other)?;
         let _ = wake_read.set_nonblocking(true);
         let _ = wake_write.set_nonblocking(true);
-        // Dialog results share the tray's wake pipe; the workers get a
-        // duplicate of its write end.
+        // Dialog results and IBus signals share the tray's wake pipe; their
+        // producers get a duplicate of its write end.
         let dialog_wake = wake_write.try_clone().map_err(io_other)?;
+        let ibus = if self.ime {
+            Ibus::start(wake_write.try_clone().map_err(io_other)?)
+        } else {
+            Ibus::inactive()
+        };
         let (a11y_wake_read, a11y_wake_write) = UnixStream::pair().map_err(io_other)?;
         let _ = a11y_wake_read.set_nonblocking(true);
         let _ = a11y_wake_write.set_nonblocking(true);
@@ -3066,6 +3260,9 @@ impl WindowBuilder {
             dialogs: DialogQueue::new(dialog_wake),
             modal_dialogs: 0,
             next_dialog_id: 1,
+            ibus,
+            ime_active: false,
+            ibus_pending: VecDeque::new(),
         };
         let mut state = state;
         // An owned window (a dialog) stays above its owner; a modal one also
@@ -3119,6 +3316,7 @@ impl WindowBuilder {
             state.run_pending_menu();
             state.dispatch_tray_events();
             state.dispatch_dialog_results();
+            state.dispatch_ibus();
             state.refresh_a11y();
             state.dispatch_a11y_actions();
             if !state.running {

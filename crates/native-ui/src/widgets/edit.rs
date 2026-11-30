@@ -2598,6 +2598,24 @@ impl<M: 'static> Widget<M> for TextEdit<M> {
         self.user_insert(text, true)
     }
 
+    /// IME `DeleteSurroundingText`: remove `nchars` characters starting
+    /// `offset` characters from the caret (negative = before it).
+    fn ime_delete_surrounding(&mut self, offset: i32, nchars: usize) -> bool {
+        if !self.painted || !self.enabled || self.read_only {
+            return false;
+        }
+        let len = self.char_len();
+        let caret = self.caret.min(len) as i64;
+        let start = (caret + offset as i64).clamp(0, len as i64) as usize;
+        let end = start.saturating_add(nchars).min(len);
+        if start >= end {
+            return false;
+        }
+        self.push_undo(EditRun::DeleteBack);
+        self.reveal.set(true);
+        self.remove_range(start, end)
+    }
+
     /// A touch press held in place: select the word under it and turn on the
     /// draggable handles, the mobile text-selection model (D121).
     fn long_press(&mut self, pos: Point) -> bool {

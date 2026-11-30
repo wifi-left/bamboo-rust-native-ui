@@ -223,6 +223,29 @@ impl Host for App {
         MenuDecision::Pass
     }
 
+    // The X11 host routes an active IBus engine's results and composition
+    // through these hooks; the page forwards them to its `Ui`.
+    fn ime_compose(&mut self, text: &str, cursor: usize, window: &mut WindowHandle<'_>) {
+        self.ui.ime_compose(text, cursor, window);
+    }
+
+    fn ime_commit(&mut self, text: &str, window: &mut WindowHandle<'_>) {
+        self.ui.ime_commit(text, window);
+    }
+
+    fn ime_delete_surrounding(
+        &mut self,
+        offset: i32,
+        nchars: usize,
+        window: &mut WindowHandle<'_>,
+    ) {
+        self.ui.ime_delete_surrounding(offset, nchars, window);
+    }
+
+    fn ime_surrounding(&mut self) -> Option<(String, usize, usize)> {
+        self.ui.ime_surrounding()
+    }
+
     fn menu_command(&mut self, _widget: WidgetId, command: u32, window: &mut WindowHandle<'_>) {
         self.menu_command = Some(command);
         self.ui

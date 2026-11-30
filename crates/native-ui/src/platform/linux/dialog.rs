@@ -276,7 +276,8 @@ fn run_window(host: impl Host + 'static, title: &str, size: (f32, f32), owner: O
         .size(size.0, size.1)
         .min_size(size.0.min(420.0), 180.0)
         .theme(theme.clone(), dark)
-        .modal(modal);
+        .modal(modal)
+        .ime(false);
     if let Some(owner) = owner {
         builder = builder.owner(owner as isize);
     }

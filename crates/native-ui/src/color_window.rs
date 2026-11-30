@@ -69,7 +69,8 @@ pub(crate) fn show(
     }
     #[cfg(target_os = "linux")]
     {
-        builder = builder.modal(modal);
+        // A dialog window carries no IME text entry (the hex field is ASCII).
+        builder = builder.modal(modal).ime(false);
     }
     #[cfg(windows)]
     let _ = modal;

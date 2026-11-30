@@ -4,10 +4,10 @@
 > Windows-only API 在 Linux 上调用时的行为。
 
 Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容器、控件、
-绘制器与软件画布都可用；需要桌面外壳的平台集成能力——原生菜单、对话框、
-输入法——仅限 Windows，并在 Linux 上提供空桩，使跨平台应用无需到处写
-`#[cfg]`。托盘图标（含菜单）、桌面通知与基础 AT-SPI 无障碍树在两个平台都
-可用。
+绘制器与软件画布都可用，并且不依赖 GTK 就覆盖了桌面外壳能力——自绘菜单、
+portal 文件选择器与主题化对话框、IBus 输入法、托盘图标（含菜单）、桌面通知
+与 AT-SPI 无障碍树。少数 Windows-only 调用仍是中性的空桩，使跨平台应用无需
+到处写 `#[cfg]`（Wayland 宿主仍在计划中）。
 
 ## 一览
 
@@ -36,7 +36,7 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 | 窗口快捷键 | 是 | 是 | 相同的按键匹配与 `menu_bar_command` 路由。 |
 | UI Automation | 是 | 否 | Windows 提供者；Linux 通过 AT-SPI 暴露同一棵树。 |
 | AT-SPI | 否 | 是（基础） | 在无障碍总线上提供根/节点的 Accessible/Component/Action/Value；文本元素还提供 `Text`（字符偏移、边界导航、光标/选区动作），整棵树通过 cache 接口一次性通告。动作以 `Host::a11y_action` 到达；刷新时发出 `StateChanged`/`PropertyChange`/`TextChanged`/`TextCaretMoved`/`TextSelectionChanged`，`a11y_announce` 发送 `Announcement`。关系、属性与 locale 暂不提供。 |
-| 输入法组合输入 | 是 | 否 | Linux 计划在 X11 上直接做 IBus D-Bus 客户端（Wayland 用 text-input-v3），不使用 GTK（P5）。 |
+| 输入法组合输入 | 是 | 是（IBus 引擎） | `platform/linux/ibus.rs` 是直接的 `org.freedesktop.IBus` D-Bus 客户端：焦点文本编辑器的按键在后台线程逐窗走 `ProcessKeyEvent`，组合串内联绘制（`UpdatePreeditText` → `Ui::ime_compose`），上屏走 `CommitText` → `Ui::ime_commit`；`SetCursorLocation` 跟随光标，`SetSurroundingText` 携带字段文本。只覆盖 IBus 引擎（Ubuntu 默认）；fcitx5 的 X11 前端不在范围内；没有 IBus 守护进程时保持本地按键处理。 |
 | 拖放 | 是（OLE） | 是（XDND） | 双向：`text/uri-list` 文件或纯文本，拖动期间运行模态循环；`set_system_drag_enabled(false)` 保留窗口内会话。 |
 | 手柄（XInput） | 是 | 是（evdev） | Linux 读取 `/dev/input/event*`，需要 `input` 组权限。 |
 | `CustomBackend`（GPU 呈现） | 是 | 否 | 两端都暴露句柄；只有 Windows 呈现。 |
@@ -77,7 +77,8 @@ XDG Desktop Portal，消息/字体/取色是主题化 owned 窗口，模态对�
 前丢弃 owner 的输入）；`read_gamepad`；以及 `invalidations()`（两端都统计脏区）。
 `BAMBOO_UI_MENU_TIMEOUT_MS` 让下一个弹窗在指定毫秒后自行关闭，
 `BAMBOO_UI_DIALOG_TIMEOUT_MS` 让下一个消息框自行作答，Linux 冒烟测试用它们
-无人值守地走完菜单与对话框生命周期。通知与托盘图标需要 D-Bus 会话（托盘
+无人值守地走完菜单与对话框生命周期。文本编辑器会报告 `set_ime_active`，
+IBus 输入上下文随焦点进出（见输入法一行）。通知与托盘图标需要 D-Bus 会话（托盘
 还需要 status-notifier watcher）；AT-SPI 需要来自 `AT_SPI_BUS_ADDRESS` 或
 `org.a11y.Bus` 的无障碍总线。缺少时对应调用分别报告 `Failed`/`false`
 或无操作。`register_notification_shortcut` 仍是 Windows 的
@@ -159,7 +160,7 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
   主题化窗口（`ColorWindow` 与 Windows 共用，字体列表来自系统字体库）。
   没有 portal 的系统上选择器按“取消”返回。Windows 取色器的 16 个外壳
   自定义色格在 Linux 上没有对应物。
-- **IME**：X11 上直接做 IBus D-Bus 客户端（与 GTK、Qt 的 IBus 模块是同一
+- **IME** — X11 已完成：直接做 IBus D-Bus 客户端（与 GTK、Qt 的 IBus 模块是同一
   协议；只覆盖 IBus 引擎，即 Ubuntu 默认）。Wayland 宿主使用
   `zwp_text_input_v3`，由合成器转发给 IBus。
 - **Wayland 宿主**：`wayland-client`/`wayland-protocols`（wl_shm、
