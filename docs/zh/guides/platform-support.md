@@ -35,7 +35,7 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 | 全局热键 | 是（`RegisterHotKey`） | 是（`XGrabKey`） | 无对应 keycode 或已被其他客户端占用时 `register_hotkey` 返回 `false`。 |
 | 窗口快捷键 | 是 | 是 | 相同的按键匹配与 `menu_bar_command` 路由。 |
 | UI Automation | 是 | 否 | Windows 提供者；Linux 通过 AT-SPI 暴露同一棵树。 |
-| AT-SPI | 否 | 是（基础） | 在无障碍总线上提供根/节点的 Accessible/Component/Action/Value；动作以 `Host::a11y_action` 到达；刷新时发出 `StateChanged`/`PropertyChange`，`a11y_announce` 发送 `Announcement`。尚无 `Text`、cache 与关系。 |
+| AT-SPI | 否 | 是（基础） | 在无障碍总线上提供根/节点的 Accessible/Component/Action/Value；文本元素还提供 `Text`（字符偏移、边界导航、光标/选区动作），整棵树通过 cache 接口一次性通告。动作以 `Host::a11y_action` 到达；刷新时发出 `StateChanged`/`PropertyChange`/`TextChanged`/`TextCaretMoved`/`TextSelectionChanged`，`a11y_announce` 发送 `Announcement`。关系、属性与 locale 暂不提供。 |
 | 输入法组合输入 | 是 | 否 | Linux 计划在 X11 上直接做 IBus D-Bus 客户端（Wayland 用 text-input-v3），不使用 GTK（P5）。 |
 | 拖放 | 是（OLE） | 是（XDND） | 双向：`text/uri-list` 文件或纯文本，拖动期间运行模态循环；`set_system_drag_enabled(false)` 保留窗口内会话。 |
 | 手柄（XInput） | 是 | 是（evdev） | Linux 读取 `/dev/input/event*`，需要 `input` 组权限。 |
@@ -138,8 +138,8 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
 与 Cairo 不会进入任何目标的依赖树，剩余功能要么走 D-Bus 协议，要么由框架
 自己绘制。
 
-- **AT-SPI 的 `Text`、cache 与关系**：通过 `zbus` 在无障碍总线上提供
-  （当前回合，不涉及 GTK）。
+- **AT-SPI 的关系、属性与 locale**：`Text` 接口和 cache 已通过 `zbus` 在
+  无障碍总线上提供；这几个可选部分仍待补（读屏软件缺了它们会优雅降级）。
 - **菜单**：自绘 X11 弹窗——override-redirect 窗口 + 指针/键盘 grab，用
   框架自己的 `SoftwareCanvas` 和主题绘制。菜单内容是与“表面”无关的模块，
   后续 Wayland 宿主用 `xdg_popup` 复用它；同一套弹出表面也用于 tooltip。

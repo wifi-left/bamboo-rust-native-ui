@@ -2942,6 +2942,21 @@ impl<M: 'static> Widget<M> for TextEdit<M> {
         self.commit_text(text.to_string())
     }
 
+    /// AT-SPI `SetCaretOffset`/`SetSelection`. A selection is not an edit, so
+    /// a read-only field still moves its caret (the D104 session rule); a
+    /// disabled field ignores the request.
+    fn a11y_set_text_selection(
+        &mut self,
+        _child: Option<usize>,
+        start: usize,
+        end: usize,
+    ) -> Option<M> {
+        if self.enabled {
+            self.set_selection(start, end);
+        }
+        None
+    }
+
     fn read_only(&self) -> bool {
         self.read_only
     }

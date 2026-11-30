@@ -815,6 +815,20 @@ pub trait Widget<M> {
         self.a11y_set_value(text)
     }
 
+    /// Assistive technology moved the caret or selection of a text element
+    /// (AT-SPI `Text`). Offsets are character offsets; `start == end` puts a
+    /// caret there. This is not an edit — a read-only field may still move its
+    /// caret — but a disabled widget ignores the request. Returns a message
+    /// when the widget reports the move (text fields stay silent).
+    fn a11y_set_text_selection(
+        &mut self,
+        _child: Option<usize>,
+        _start: usize,
+        _end: usize,
+    ) -> Option<M> {
+        None
+    }
+
     /// Assistive technology expanded or collapsed this element (a menu, a
     /// menu bar) or one published child (a tree row). Unlike a toggle this is
     /// idempotent: expanding an open menu leaves it open.

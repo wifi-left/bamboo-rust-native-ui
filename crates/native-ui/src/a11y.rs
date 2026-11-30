@@ -401,6 +401,11 @@ pub enum A11yActionKind {
         horizontal: Option<f32>,
         vertical: Option<f32>,
     },
+    /// Move a text element's caret or selection (AT-SPI `Text`). Offsets are
+    /// character offsets into the published value; `start == end` collapses
+    /// the selection into a caret. Moving the caret is not an edit, so it is
+    /// allowed in a read-only field.
+    SetTextSelection { start: usize, end: usize },
 }
 
 #[derive(Clone, Debug, PartialEq)]

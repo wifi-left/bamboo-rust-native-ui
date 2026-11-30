@@ -4038,6 +4038,15 @@ impl<M> Ui<M> {
                 sink.invalidate(bounds_before.union(self.bounds(index)));
                 message
             }
+            A11yActionKind::SetTextSelection { start, end } => {
+                // The next paint reports the new caret rectangle to the host,
+                // so only the field's own rectangle needs damage.
+                let bounds_before = self.bounds(index);
+                let message =
+                    self.widgets[index].a11y_set_text_selection(action.child, start, end);
+                sink.invalidate(bounds_before.union(self.bounds(index)));
+                message
+            }
         }
     }
 

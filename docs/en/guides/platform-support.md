@@ -37,7 +37,7 @@ and a basic AT-SPI accessibility tree work on both.
 | Global hotkeys | yes (`RegisterHotKey`) | yes (`XGrabKey`) | `register_hotkey` returns `false` when the chord has no keycode or another client owns it. |
 | Window shortcuts | yes | yes | Same chord matching and `menu_bar_command` routing. |
 | UI Automation | yes | no | Windows provider; Linux exposes the same tree through AT-SPI. |
-| AT-SPI | no | yes (basic) | Root + node Accessible/Component/Action/Value served over the a11y bus; actions arrive as `Host::a11y_action`; refresh emits `StateChanged`/`PropertyChange` and `a11y_announce` sends `Announcement`. No `Text`, cache or relations yet. |
+| AT-SPI | no | yes (basic) | Root + node Accessible/Component/Action/Value served over the a11y bus; text elements also serve `Text` (character offsets, boundary navigation, caret/selection actions) and the tree is announced through the cache interface. Actions arrive as `Host::a11y_action`; refresh emits `StateChanged`/`PropertyChange`/`TextChanged`/`TextCaretMoved`/`TextSelectionChanged` and `a11y_announce` sends `Announcement`. Relations, attributes and locale are not served. |
 | IME composition | yes | no | Linux IME is planned as a direct IBus D-Bus client on X11 (text-input-v3 on Wayland), without GTK (P5). |
 | Drag and drop | yes (OLE) | yes (XDND) | Both directions: `text/uri-list` files or plain text, with a modal drag loop. `set_system_drag_enabled(false)` keeps the in-window session. |
 | Gamepad (XInput) | yes | yes (evdev) | Linux reads `/dev/input/event*`; needs the `input` group. |
@@ -148,8 +148,9 @@ Linux parity continues in later milestones (P5) **without GTK**. GTK, GLib
 and Cairo stay out of the dependency tree on every target; each remaining
 surface is either a D-Bus protocol or painted by the framework itself:
 
-- **AT-SPI `Text`, cache and relations** — served over the accessibility bus
-  with `zbus` (the current round; no GTK involved).
+- **AT-SPI relations, attributes and locale** — the `Text` interface and the
+  cache are served over the accessibility bus with `zbus`; these optional
+  pieces remain (screen readers degrade gracefully without them).
 - **Menus** — self-painted X11 popups: an override-redirect window with
   pointer and keyboard grabs, drawn with the framework's `SoftwareCanvas` and
   theme. The menu content is a surface-independent module that the later

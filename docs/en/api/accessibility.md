@@ -117,8 +117,14 @@ pub struct A11yAction {
 pub enum A11yActionKind {
     Invoke, Toggle, Select, SetValue, Focus, Expand, Collapse,
     Scroll { horizontal: Option<f32>, vertical: Option<f32> },
+    SetTextSelection { start: usize, end: usize },
 }
 ```
+
+`SetTextSelection` carries character offsets into a text element's value
+(`start == end` moves the caret); a widget implements it through
+`Widget::a11y_set_text_selection`, and `TextEdit` maps it to its own
+selection.
 
 `AnnouncementPriority` is `Polite` (default; keeps only the newest message) or
 `Assertive` (interrupts the current utterance).
@@ -128,6 +134,7 @@ pub enum A11yActionKind {
 | API | Signature |
 |---|---|
 | `Widget::a11y` | `fn a11y(&self) -> Option<A11yInfo>` |
+| `Widget::a11y_set_text_selection` | `fn a11y_set_text_selection(&mut self, child, start, end) -> Option<M>` |
 | `Ui::a11y_nodes` | `a11y_nodes(&self) -> Vec<A11yNode>` |
 | `Ui::apply_a11y` | `apply_a11y(&mut self, action: &A11yAction, sink) -> Option<M>` |
 | `Host::a11y_nodes` | `fn a11y_nodes(&mut self) -> Vec<A11yNode>` |

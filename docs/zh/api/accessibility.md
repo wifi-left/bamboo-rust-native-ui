@@ -111,8 +111,12 @@ pub struct A11yAction {
 pub enum A11yActionKind {
     Invoke, Toggle, Select, SetValue, Focus, Expand, Collapse,
     Scroll { horizontal: Option<f32>, vertical: Option<f32> },
+    SetTextSelection { start: usize, end: usize },
 }
 ```
+
+`SetTextSelection` 携带文本值中的字符偏移（`start == end` 表示移动光标）；控件通过
+`Widget::a11y_set_text_selection` 实现，`TextEdit` 把它映射到自己的选区。
 
 `AnnouncementPriority` 为 `Polite`（默认；仅保留最新消息）或 `Assertive`（打断当前朗读）。
 
@@ -121,6 +125,7 @@ pub enum A11yActionKind {
 | API | 签名 |
 |---|---|
 | `Widget::a11y` | `fn a11y(&self) -> Option<A11yInfo>` |
+| `Widget::a11y_set_text_selection` | `fn a11y_set_text_selection(&mut self, child, start, end) -> Option<M>` |
 | `Ui::a11y_nodes` | `a11y_nodes(&self) -> Vec<A11yNode>` |
 | `Ui::apply_a11y` | `apply_a11y(&mut self, action: &A11yAction, sink) -> Option<M>` |
 | `Host::a11y_nodes` | `fn a11y_nodes(&mut self) -> Vec<A11yNode>` |

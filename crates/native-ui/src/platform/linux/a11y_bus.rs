@@ -19,13 +19,20 @@
 //! After a refresh the host diffs the new tree against the previous one and
 //! emits `org.a11y.atspi.Event.Object` signals: `StateChanged` for
 //! focus/checked/selected/expanded, `PropertyChange` for name/description/
-//! value, and `Announcement` for [`crate::Host::a11y_announce`]. Actions
-//! (`DoAction`, `GrabFocus`, `SetCurrentValue`) are queued and delivered to
-//! [`crate::Host::a11y_action`] on the UI thread through a self-pipe. The
-//! `Text` interface, relations, attributes, locale and the cache interface are
-//! not implemented yet.
+//! value, `TextChanged`/`TextCaretMoved`/`TextSelectionChanged` for text
+//! fields, and `Announcement` for [`crate::Host::a11y_announce`]. Actions
+//! (`DoAction`, `GrabFocus`, `SetCurrentValue`, `SetCaretOffset`,
+//! `SetSelection`) are queued and delivered to [`crate::Host::a11y_action`] on
+//! the UI thread through a self-pipe.
+//!
+//! Text elements (`Text`/`TextField`/`NumberField`) serve
+//! `org.a11y.atspi.Text`; AT-SPI offsets are characters while
+//! [`A11yNode::text_selection`] holds byte offsets, so the interface converts.
+//! The tree is also announced to clients that build it in bulk through
+//! `org.a11y.atspi.Cache` (`GetItems`, `AddAccessible`, `RemoveAccessible`).
+//! Relations, attributes and locale are not implemented.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
@@ -38,15 +45,27 @@ use crate::a11y::{A11yAction, A11yActionKind, A11yNode, A11yRole};
 use crate::WidgetId;
 
 const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
+const CACHE_PATH: &str = "/org/a11y/atspi/cache";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const ACTION: &str = "org.a11y.atspi.Action";
 const VALUE: &str = "org.a11y.atspi.Value";
+const TEXT: &str = "org.a11y.atspi.Text";
+const CACHE: &str = "org.a11y.atspi.Cache";
 const APPLICATION: &str = "org.a11y.atspi.Application";
 const EVENT_OBJECT: &str = "org.a11y.atspi.Event.Object";
 const TOOLKIT: &str = "bamboo-native-ui";
 const ATSPI_VERSION: &str = "2.1";
+
+/// AT-SPI text boundary types (`atspi-common` 0.14 `TextBoundaryType`).
+const BOUNDARY_CHAR: u32 = 0;
+const BOUNDARY_WORD_START: u32 = 1;
+const BOUNDARY_WORD_END: u32 = 2;
+const BOUNDARY_SENTENCE_START: u32 = 3;
+const BOUNDARY_SENTENCE_END: u32 = 4;
+const BOUNDARY_LINE_START: u32 = 5;
+const BOUNDARY_LINE_END: u32 = 6;
 
 /// AT-SPI role numbers (`atspi-common` 0.14 `Role`, `repr(u32)`).
 fn role_of(role: A11yRole) -> (u32, &'static str) {
@@ -170,7 +189,375 @@ fn interfaces_of(node: &A11yNode) -> Vec<String> {
     if node.range.is_some() {
         interfaces.push(VALUE.to_string());
     }
+    if text_of(node).is_some() {
+        interfaces.push(TEXT.to_string());
+    }
     interfaces
+}
+
+/// Text content a node publishes through AT-SPI `Text`: the value for an
+/// entry, or the name for a plain text element. A text field without a value
+/// has no text to serve.
+fn text_of(node: &A11yNode) -> Option<&str> {
+    match node.role {
+        A11yRole::Text => Some(node.value.as_deref().unwrap_or(node.name.as_str())),
+        A11yRole::TextField | A11yRole::NumberField => node.value.as_deref(),
+        _ => None,
+    }
+}
+
+/// Byte offset → character offset (code points), clamped down to a character
+/// boundary. `text_selection` holds byte offsets; AT-SPI counts characters.
+fn char_offset(text: &str, byte: usize) -> usize {
+    let mut byte = byte.min(text.len());
+    while !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    text[..byte].chars().count()
+}
+
+/// Character offset → byte offset, clamped to the text.
+fn byte_offset(text: &str, chars: usize) -> usize {
+    text.char_indices()
+        .nth(chars)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
+}
+
+fn char_count(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// A string slice between two character offsets (`end < 0` means the end).
+fn char_slice(text: &str, start: i32, end: i32) -> &str {
+    let total = char_count(text);
+    let start = (start.max(0) as usize).min(total);
+    let end = if end < 0 {
+        total
+    } else {
+        (end as usize).min(total)
+    };
+    if start >= end {
+        return "";
+    }
+    &text[byte_offset(text, start)..byte_offset(text, end)]
+}
+
+/// The caret as a character offset (the selection end), or the text end when
+/// the element publishes no caret.
+fn caret_chars(node: &A11yNode, text: &str) -> usize {
+    node.text_selection
+        .map(|(_, end)| char_offset(text, end))
+        .unwrap_or_else(|| char_count(text))
+}
+
+/// The selected character range; `None` when collapsed or absent.
+fn selection_chars(node: &A11yNode, text: &str) -> Option<(usize, usize)> {
+    let (start, end) = node.text_selection?;
+    let start = char_offset(text, start);
+    let end = char_offset(text, end);
+    (start != end).then_some((start.min(end), start.max(end)))
+}
+
+/// Only an enabled, editable entry that publishes a caret accepts
+/// caret/selection writes.
+fn text_writable(node: &A11yNode) -> bool {
+    matches!(node.role, A11yRole::TextField | A11yRole::NumberField)
+        && node.enabled
+        && !node.read_only
+        && node.text_selection.is_some()
+}
+
+fn word_char(ch: char) -> bool {
+    ch.is_alphanumeric()
+}
+
+fn sentence_end(ch: char) -> bool {
+    matches!(ch, '.' | '!' | '?' | '。' | '！' | '？' | '…')
+}
+
+/// The maximal run of one character class around `offset`; a caret exactly on
+/// a class boundary prefers the following run for `*_START` and the preceding
+/// one for `*_END`.
+fn run_span(
+    chars: &[char],
+    offset: usize,
+    class: impl Fn(char) -> bool,
+    prefer_before: bool,
+) -> (usize, usize) {
+    let n = chars.len();
+    if n == 0 || offset >= n {
+        return (n, n);
+    }
+    let mut index = offset;
+    if prefer_before && offset > 0 && class(chars[offset - 1]) != class(chars[offset]) {
+        index = offset - 1;
+    }
+    let kind = class(chars[index]);
+    let mut start = index;
+    while start > 0 && class(chars[start - 1]) == kind {
+        start -= 1;
+    }
+    let mut end = index + 1;
+    while end < n && class(chars[end]) == kind {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn word_span(chars: &[char], offset: usize, prefer_before: bool) -> (usize, usize) {
+    run_span(chars, offset, word_char, prefer_before)
+}
+
+/// The line containing `offset`; a caret on a newline belongs to the next line
+/// for `LINE_START` and the previous one for `LINE_END`.
+fn line_span(chars: &[char], offset: usize, prefer_before: bool) -> (usize, usize) {
+    let n = chars.len();
+    if n == 0 || offset >= n {
+        return (n, n);
+    }
+    let mut index = offset;
+    if chars[index] == '\n' {
+        if prefer_before {
+            if index == 0 {
+                return (0, 0);
+            }
+            index -= 1;
+        } else {
+            index += 1;
+            if index >= n {
+                return (n, n);
+            }
+        }
+    }
+    let mut start = index;
+    while start > 0 && chars[start - 1] != '\n' {
+        start -= 1;
+    }
+    let mut end = index;
+    while end < n && chars[end] != '\n' {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Sentence spans; a sentence ends after `.`/`!`/`?` (and the CJK forms) plus
+/// their trailing spaces. A decimal point is not an ender because the next
+/// character is not whitespace.
+fn sentence_spans(chars: &[char]) -> Vec<(usize, usize)> {
+    let n = chars.len();
+    let mut spans = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < n {
+        if sentence_end(chars[i]) {
+            let mut end = i + 1;
+            while end < n && chars[end].is_whitespace() && chars[end] != '\n' {
+                end += 1;
+            }
+            if end == i + 1 && end < n {
+                // The next character is not whitespace: an ender inside a word
+                // ("3.14") does not split the sentence.
+                i += 1;
+                continue;
+            }
+            spans.push((start, end));
+            start = end;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    if start < n {
+        spans.push((start, n));
+    }
+    spans
+}
+
+fn sentence_span(chars: &[char], offset: usize, prefer_before: bool) -> (usize, usize) {
+    let n = chars.len();
+    if n == 0 || offset >= n {
+        return (n, n);
+    }
+    let spans = sentence_spans(chars);
+    let mut index = spans
+        .iter()
+        .rposition(|(start, _)| *start <= offset)
+        .unwrap_or(0);
+    if prefer_before && index > 0 && spans[index].0 == offset {
+        index -= 1;
+    }
+    spans.get(index).copied().unwrap_or((n, n))
+}
+
+/// The unit at `offset` for `GetTextAtOffset`.
+fn unit_span(chars: &[char], offset: usize, boundary: u32) -> (usize, usize) {
+    let n = chars.len();
+    let offset = offset.min(n);
+    match boundary {
+        BOUNDARY_CHAR => {
+            if offset < n {
+                (offset, offset + 1)
+            } else {
+                (n, n)
+            }
+        }
+        BOUNDARY_WORD_START => word_span(chars, offset, false),
+        BOUNDARY_WORD_END => word_span(chars, offset, true),
+        BOUNDARY_SENTENCE_START => sentence_span(chars, offset, false),
+        BOUNDARY_SENTENCE_END => sentence_span(chars, offset, true),
+        BOUNDARY_LINE_START => line_span(chars, offset, false),
+        BOUNDARY_LINE_END => line_span(chars, offset, true),
+        _ => (offset, offset),
+    }
+}
+
+/// The previous word for `GetTextBeforeOffset`: the unit ends at the current
+/// word's start, so a caret inside a word looks at the word before it.
+fn previous_word(chars: &[char], offset: usize) -> (usize, usize) {
+    let (start, _) = word_span(chars, offset.min(chars.len()), false);
+    let mut end = start;
+    while end > 0 && !word_char(chars[end - 1]) {
+        end -= 1;
+    }
+    let mut begin = end;
+    while begin > 0 && word_char(chars[begin - 1]) {
+        begin -= 1;
+    }
+    (begin, end)
+}
+
+fn next_word(chars: &[char], offset: usize) -> (usize, usize) {
+    let (_, end) = word_span(chars, offset.min(chars.len()), false);
+    let n = chars.len();
+    let mut begin = end.min(n);
+    while begin < n && !word_char(chars[begin]) {
+        begin += 1;
+    }
+    let mut stop = begin;
+    while stop < n && word_char(chars[stop]) {
+        stop += 1;
+    }
+    (begin, stop)
+}
+
+fn previous_line(chars: &[char], offset: usize) -> (usize, usize) {
+    let (start, _) = line_span(chars, offset.min(chars.len()), false);
+    if start == 0 {
+        return (0, 0);
+    }
+    line_span(chars, start - 1, true)
+}
+
+fn next_line(chars: &[char], offset: usize) -> (usize, usize) {
+    let (_, end) = line_span(chars, offset.min(chars.len()), false);
+    let n = chars.len();
+    if end >= n {
+        return (n, n);
+    }
+    line_span(chars, (end + 1).min(n), false)
+}
+
+fn previous_sentence(chars: &[char], offset: usize) -> (usize, usize) {
+    let spans = sentence_spans(chars);
+    if spans.is_empty() {
+        return (0, 0);
+    }
+    // The span containing the offset; an offset at the very end belongs to
+    // the last sentence.
+    let index = spans
+        .iter()
+        .position(|(start, end)| offset >= *start && offset < *end)
+        .unwrap_or(spans.len() - 1);
+    if index == 0 {
+        (0, 0)
+    } else {
+        spans[index - 1]
+    }
+}
+
+fn next_sentence(chars: &[char], offset: usize) -> (usize, usize) {
+    let spans = sentence_spans(chars);
+    if spans.is_empty() {
+        return (chars.len(), chars.len());
+    }
+    let index = spans
+        .iter()
+        .position(|(start, end)| offset >= *start && offset < *end)
+        .unwrap_or(spans.len() - 1);
+    spans
+        .get(index + 1)
+        .copied()
+        .unwrap_or((chars.len(), chars.len()))
+}
+
+/// The text unit before/after `offset` for `GetTextBefore/AfterOffset`.
+fn unit_before(chars: &[char], offset: usize, boundary: u32) -> (usize, usize) {
+    match boundary {
+        BOUNDARY_CHAR => {
+            let offset = offset.min(chars.len());
+            if offset == 0 {
+                (0, 0)
+            } else {
+                (offset - 1, offset)
+            }
+        }
+        BOUNDARY_WORD_START | BOUNDARY_WORD_END => previous_word(chars, offset),
+        BOUNDARY_SENTENCE_START | BOUNDARY_SENTENCE_END => previous_sentence(chars, offset),
+        BOUNDARY_LINE_START | BOUNDARY_LINE_END => previous_line(chars, offset),
+        _ => (0, 0),
+    }
+}
+
+fn unit_after(chars: &[char], offset: usize, boundary: u32) -> (usize, usize) {
+    let n = chars.len();
+    match boundary {
+        BOUNDARY_CHAR => {
+            let offset = offset.min(n);
+            if offset >= n {
+                (n, n)
+            } else {
+                (offset, offset + 1)
+            }
+        }
+        BOUNDARY_WORD_START | BOUNDARY_WORD_END => next_word(chars, offset),
+        BOUNDARY_SENTENCE_START | BOUNDARY_SENTENCE_END => next_sentence(chars, offset),
+        BOUNDARY_LINE_START | BOUNDARY_LINE_END => next_line(chars, offset),
+        _ => (n, n),
+    }
+}
+
+/// The changed middle of two strings: the common byte prefix and the byte
+/// ranges that differ. The suffix never overlaps the prefix.
+fn text_change<'a>(old: &'a str, new: &'a str) -> (usize, &'a str, &'a str) {
+    let prefix = old
+        .char_indices()
+        .zip(new.chars())
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map(|((byte, ch), _)| byte + ch.len_utf8())
+        .unwrap_or(0);
+    let old_rest = &old[prefix..];
+    let new_rest = &new[prefix..];
+    let suffix = old_rest
+        .chars()
+        .rev()
+        .zip(new_rest.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_tail = old_rest
+        .chars()
+        .rev()
+        .take(suffix)
+        .map(char::len_utf8)
+        .sum::<usize>();
+    let new_tail = new_rest
+        .chars()
+        .rev()
+        .take(suffix)
+        .map(char::len_utf8)
+        .sum::<usize>();
+    (prefix, &old[prefix..old.len() - old_tail], &new[prefix..new.len() - new_tail])
 }
 
 /// Screen-space extents in pixels for a node rectangle in DIPs.
@@ -223,6 +610,26 @@ impl Tree {
             .collect()
     }
 
+    /// The node's position among its siblings (`-1` when unknown).
+    fn index_in_parent(&self, id: u64) -> i32 {
+        let Some(&index) = self.current.get(&id) else {
+            return -1;
+        };
+        let siblings: Vec<usize> = match self.nodes.get(index).and_then(|node| node.parent) {
+            Some(parent) => self
+                .nodes
+                .get(parent)
+                .map(|parent| parent.children.clone())
+                .unwrap_or_default(),
+            None => self.root_indices(),
+        };
+        siblings
+            .iter()
+            .position(|sibling| *sibling == index)
+            .map(|position| position as i32)
+            .unwrap_or(-1)
+    }
+
     fn path_of(id: u64) -> String {
         format!("/org/a11y/atspi/accessible/{id}")
     }
@@ -256,6 +663,22 @@ enum Emission {
     Announcement {
         text: String,
         assertive: bool,
+    },
+    /// `insert` appends text at `start`; otherwise `length` characters are
+    /// removed there.
+    TextChange {
+        id: u64,
+        insert: bool,
+        start: usize,
+        length: usize,
+        text: String,
+    },
+    Caret {
+        id: u64,
+        position: usize,
+    },
+    Selection {
+        id: u64,
     },
 }
 
@@ -337,6 +760,45 @@ fn diff(previous: &[(u64, A11yNode)], tree: &Tree) -> Vec<Emission> {
                 }
             }
         }
+        if let (Some(old_text), Some(new_text)) = (text_of(old), text_of(new)) {
+            if old_text != new_text {
+                let (prefix, removed, inserted) = text_change(old_text, new_text);
+                let start = char_offset(old_text, prefix);
+                if !removed.is_empty() {
+                    events.push(Emission::TextChange {
+                        id: *id,
+                        insert: false,
+                        start,
+                        length: char_count(removed),
+                        text: removed.to_string(),
+                    });
+                }
+                if !inserted.is_empty() {
+                    events.push(Emission::TextChange {
+                        id: *id,
+                        insert: true,
+                        start,
+                        length: char_count(inserted),
+                        text: inserted.to_string(),
+                    });
+                }
+            }
+            // Only elements that publish a caret report caret/selection
+            // changes; other values (a progress bar, a combo) carry none.
+            if old.text_selection.is_some() || new.text_selection.is_some() {
+                let old_caret = caret_chars(old, old_text);
+                let new_caret = caret_chars(new, new_text);
+                if old_caret != new_caret {
+                    events.push(Emission::Caret {
+                        id: *id,
+                        position: new_caret,
+                    });
+                }
+                if selection_chars(old, old_text) != selection_chars(new, new_text) {
+                    events.push(Emission::Selection { id: *id });
+                }
+            }
+        }
     }
     events
 }
@@ -390,6 +852,8 @@ pub(crate) struct A11yBus {
     shared: Arc<Shared>,
     /// Served node ids and their object paths.
     served: HashMap<u64, String>,
+    /// Node ids that serve `org.a11y.atspi.Text`.
+    text_served: HashSet<u64>,
     /// The snapshot of the previous refresh, for change events.
     previous: Vec<(u64, A11yNode)>,
 }
@@ -421,6 +885,7 @@ impl A11yBus {
             connection: None,
             shared: shared.clone(),
             served: HashMap::new(),
+            text_served: HashSet::new(),
             previous: Vec::new(),
         };
         let Some(connection) = connect_bus() else {
@@ -464,6 +929,15 @@ impl A11yBus {
         if !registered {
             return bus;
         }
+        // Clients that build the tree in bulk query the cache instead of
+        // walking Accessible one call at a time. It is optional: the tree is
+        // still served when the object cannot be registered.
+        let _ = connection.object_server().at(
+            CACHE_PATH,
+            CacheInterface {
+                shared: shared.clone(),
+            },
+        );
         if let Ok(reply) = connection.call_method(
             Some(REGISTRY),
             ROOT_PATH,
@@ -503,7 +977,8 @@ impl A11yBus {
         size: (f64, f64),
         title: String,
     ) {
-        let (events, to_add, to_remove) = {
+        let bus_name = self.shared.bus_name();
+        let (events, to_add, to_remove, text_added, text_removed, cache_added, cache_removed) = {
             let Ok(mut tree) = self.shared.tree.lock() else {
                 return;
             };
@@ -543,7 +1018,40 @@ impl A11yBus {
                 .filter(|(id, _)| !tree.current.contains_key(id))
                 .map(|(id, path)| (*id, path.clone()))
                 .collect();
-            (events, to_add, to_remove)
+            let text_added: Vec<(u64, String)> = tree
+                .current
+                .keys()
+                .filter(|id| !self.text_served.contains(id))
+                .filter(|id| tree.node(**id).and_then(text_of).is_some())
+                .map(|id| (*id, Tree::path_of(*id)))
+                .collect();
+            let text_removed: Vec<(u64, String)> = self
+                .text_served
+                .iter()
+                .filter(|id| !tree.current.contains_key(id))
+                .map(|id| (*id, Tree::path_of(*id)))
+                .collect();
+            let cache_added: Vec<CacheItem> = to_add
+                .iter()
+                .filter_map(|(id, _)| cache_item(&tree, &bus_name, *id))
+                .collect();
+            let cache_removed: Vec<(String, OwnedObjectPath)> = to_remove
+                .iter()
+                .filter_map(|(_, path)| {
+                    OwnedObjectPath::try_from(path.as_str())
+                        .ok()
+                        .map(|path| (bus_name.clone(), path))
+                })
+                .collect();
+            (
+                events,
+                to_add,
+                to_remove,
+                text_added,
+                text_removed,
+                cache_added,
+                cache_removed,
+            )
         };
         let Some(connection) = self.connection.as_ref() else {
             return;
@@ -562,6 +1070,12 @@ impl A11yBus {
                 .object_server()
                 .remove::<NodeValue, _>(path.as_str());
             self.served.remove(&id);
+        }
+        for (id, path) in text_removed {
+            let _ = connection
+                .object_server()
+                .remove::<NodeText, _>(path.as_str());
+            self.text_served.remove(&id);
         }
         for (id, path) in to_add {
             let accessible = NodeAccessible {
@@ -599,6 +1113,39 @@ impl A11yBus {
             if ok {
                 self.served.insert(id, path);
             }
+        }
+        for (id, path) in text_added {
+            let ok = connection
+                .object_server()
+                .at(
+                    path.as_str(),
+                    NodeText {
+                        shared: self.shared.clone(),
+                        id,
+                    },
+                )
+                .is_ok();
+            if ok {
+                self.text_served.insert(id);
+            }
+        }
+        for (service, path) in cache_removed {
+            let _ = connection.emit_signal(
+                None::<&str>,
+                CACHE_PATH,
+                CACHE,
+                "RemoveAccessible",
+                &((service, path),),
+            );
+        }
+        for item in cache_added {
+            let _ = connection.emit_signal(
+                None::<&str>,
+                CACHE_PATH,
+                CACHE,
+                "AddAccessible",
+                &(item,),
+            );
         }
         for event in events {
             self.emit(event);
@@ -654,6 +1201,45 @@ impl A11yBus {
                     detail1: i32::from(assertive),
                     detail2: 0,
                     any_data: Value::from(text),
+                    properties: HashMap::new(),
+                },
+            ),
+            Emission::TextChange {
+                id,
+                insert,
+                start,
+                length,
+                text,
+            } => (
+                Tree::path_of(id),
+                "TextChanged",
+                EventBody {
+                    kind: if insert { "insert" } else { "delete" },
+                    detail1: start as i32,
+                    detail2: length as i32,
+                    any_data: Value::from(text),
+                    properties: HashMap::new(),
+                },
+            ),
+            Emission::Caret { id, position } => (
+                Tree::path_of(id),
+                "TextCaretMoved",
+                EventBody {
+                    kind: "",
+                    detail1: position as i32,
+                    detail2: 0,
+                    any_data: Value::from(""),
+                    properties: HashMap::new(),
+                },
+            ),
+            Emission::Selection { id } => (
+                Tree::path_of(id),
+                "TextSelectionChanged",
+                EventBody {
+                    kind: "",
+                    detail1: 0,
+                    detail2: 0,
+                    any_data: Value::from(""),
                     properties: HashMap::new(),
                 },
             ),
@@ -1296,6 +1882,317 @@ impl NodeValue {
     }
 }
 
+/// `org.a11y.atspi.Text` on one text element. AT-SPI counts characters while
+/// the snapshot's caret/selection hold byte offsets, so every method converts.
+struct NodeText {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl NodeText {
+    fn snapshot<R>(&self, f: impl FnOnce(&Tree, &A11yNode, &str) -> R) -> Option<R> {
+        self.shared
+            .with_node(self.id, |tree, node| {
+                text_of(node).map(|text| f(tree, node, text))
+            })
+            .flatten()
+    }
+
+    fn slice(&self, start: i32, end: i32) -> String {
+        self.snapshot(|_, _, text| char_slice(text, start, end).to_string())
+            .unwrap_or_default()
+    }
+
+    fn unit_text(
+        &self,
+        offset: i32,
+        boundary: u32,
+        select: fn(&[char], usize, u32) -> (usize, usize),
+    ) -> (String, i32, i32) {
+        let Some(result) = self.snapshot(|_, _, text| {
+            let chars: Vec<char> = text.chars().collect();
+            let (start, end) = select(&chars, offset.max(0) as usize, boundary);
+            let text: String = chars
+                .get(start..end)
+                .map(|slice| slice.iter().collect())
+                .unwrap_or_default();
+            (text, start as i32, end as i32)
+        }) else {
+            return (String::new(), 0, 0);
+        };
+        result
+    }
+
+    /// Queue a caret/selection write; only an editable entry that publishes a
+    /// caret accepts one.
+    fn queue_selection(&self, start: usize, end: usize) -> bool {
+        let action = self
+            .shared
+            .with_node(self.id, |_, node| {
+                if !text_writable(node) {
+                    return None;
+                }
+                let count = text_of(node).map(char_count).unwrap_or(0);
+                let start = start.min(count);
+                let end = end.min(count);
+                Some(A11yAction {
+                    kind: A11yActionKind::SetTextSelection {
+                        start: start.min(end),
+                        end: start.max(end),
+                    },
+                    id: node.id,
+                    child: node.child,
+                    value: None,
+                    number: None,
+                })
+            })
+            .flatten();
+        match action {
+            Some(action) => {
+                self.shared.push(action);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+#[interface(name = "org.a11y.atspi.Text")]
+impl NodeText {
+    #[zbus(property)]
+    fn character_count(&self) -> i32 {
+        self.snapshot(|_, _, text| char_count(text) as i32)
+            .unwrap_or(0)
+    }
+
+    #[zbus(property)]
+    fn caret_offset(&self) -> i32 {
+        self.snapshot(|_, node, text| caret_chars(node, text) as i32)
+            .unwrap_or(0)
+    }
+
+    /// `Properties.Set("CaretOffset")` and the `SetCaretOffset` method both
+    /// move the caret; they share the queued action.
+    #[zbus(property)]
+    fn set_caret_offset(&self, offset: i32) {
+        let _ = self.set_caret(offset);
+    }
+
+    #[zbus(name = "SetCaretOffset")]
+    fn set_caret(&self, offset: i32) -> bool {
+        let offset = offset.max(0) as usize;
+        self.queue_selection(offset, offset)
+    }
+
+    fn get_string(&self, start_offset: i32, end_offset: i32) -> String {
+        self.slice(start_offset, end_offset)
+    }
+
+    /// The deprecated spelling of `GetString`; clients still call it.
+    fn get_text(&self, start_offset: i32, end_offset: i32) -> String {
+        self.slice(start_offset, end_offset)
+    }
+
+    fn get_text_at_offset(&self, offset: i32, boundary_type: u32) -> (String, i32, i32) {
+        self.unit_text(offset, boundary_type, unit_span)
+    }
+
+    fn get_text_before_offset(&self, offset: i32, boundary_type: u32) -> (String, i32, i32) {
+        self.unit_text(offset, boundary_type, unit_before)
+    }
+
+    fn get_text_after_offset(&self, offset: i32, boundary_type: u32) -> (String, i32, i32) {
+        self.unit_text(offset, boundary_type, unit_after)
+    }
+
+    fn get_character_at_offset(&self, offset: i32) -> i32 {
+        self.snapshot(|_, _, text| {
+            text.chars()
+                .nth(offset.max(0) as usize)
+                .map(|ch| ch as i32)
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+    }
+
+    fn get_attribute_value(&self, _offset: i32, _attribute_name: &str) -> String {
+        String::new()
+    }
+
+    /// Text attributes (font family/size and the like) are not in the a11y
+    /// snapshot; the whole value shares one empty attribute run.
+    fn get_attributes(&self, _offset: i32) -> (HashMap<String, String>, i32, i32) {
+        (HashMap::new(), 0, self.character_count())
+    }
+
+    fn get_default_attributes(&self) -> HashMap<String, String> {
+        HashMap::new()
+    }
+
+    /// Character geometry is not in the snapshot (there is no text layout at
+    /// this layer): every character reports the element's whole rectangle, so
+    /// a magnifier can at least reveal the right region.
+    fn get_character_extents(&self, offset: i32, coord_type: u32) -> (i32, i32, i32, i32) {
+        self.snapshot(|tree, node, text| {
+            if offset < 0 || offset as usize > char_count(text) {
+                (0, 0, 0, 0)
+            } else {
+                extents_dip(tree, node.rect, coord_type)
+            }
+        })
+        .unwrap_or((0, 0, 0, 0))
+    }
+
+    fn get_range_extents(
+        &self,
+        start_offset: i32,
+        end_offset: i32,
+        coord_type: u32,
+    ) -> (i32, i32, i32, i32) {
+        self.snapshot(|tree, node, text| {
+            let count = char_count(text) as i32;
+            if start_offset < 0 || end_offset < 0 || start_offset > count || end_offset > count {
+                (0, 0, 0, 0)
+            } else {
+                extents_dip(tree, node.rect, coord_type)
+            }
+        })
+        .unwrap_or((0, 0, 0, 0))
+    }
+
+    fn get_n_selections(&self) -> i32 {
+        self.snapshot(|_, node, text| i32::from(selection_chars(node, text).is_some()))
+            .unwrap_or(0)
+    }
+
+    fn get_selection(&self, selection_num: i32) -> (i32, i32) {
+        if selection_num != 0 {
+            return (-1, -1);
+        }
+        self.snapshot(|_, node, text| {
+            selection_chars(node, text)
+                .map(|(start, end)| (start as i32, end as i32))
+                .unwrap_or((-1, -1))
+        })
+        .unwrap_or((-1, -1))
+    }
+
+    /// A single-selection element adds by replacing; the new range is queued
+    /// as an ordinary `SetSelection`.
+    fn add_selection(&self, start_offset: i32, end_offset: i32) -> bool {
+        self.queue_selection(start_offset.max(0) as usize, end_offset.max(0) as usize)
+    }
+
+    fn remove_selection(&self, selection_num: i32) -> bool {
+        if selection_num != 0 {
+            return false;
+        }
+        let Some(has_selection) =
+            self.snapshot(|_, node, text| selection_chars(node, text).is_some())
+        else {
+            return false;
+        };
+        if !has_selection {
+            return false;
+        }
+        let caret = self
+            .snapshot(|_, node, text| caret_chars(node, text))
+            .unwrap_or(0);
+        self.queue_selection(caret, caret)
+    }
+
+    fn set_selection(&self, selection_num: i32, start_offset: i32, end_offset: i32) -> bool {
+        if selection_num != 0 {
+            return false;
+        }
+        self.queue_selection(start_offset.max(0) as usize, end_offset.max(0) as usize)
+    }
+
+    fn scroll_substring_to(
+        &self,
+        _start_offset: i32,
+        _end_offset: i32,
+        _scroll_type: u32,
+    ) -> bool {
+        false
+    }
+
+    fn scroll_substring_to_point(
+        &self,
+        _start_offset: i32,
+        _end_offset: i32,
+        _coord_type: u32,
+        _x: i32,
+        _y: i32,
+    ) -> bool {
+        false
+    }
+}
+
+/// One `org.a11y.atspi.Cache` item: `((so)(so)(so)iiassusau)`.
+#[derive(Debug, serde::Serialize, zbus::zvariant::Type)]
+struct CacheItem {
+    object: (String, OwnedObjectPath),
+    app: (String, OwnedObjectPath),
+    parent: (String, OwnedObjectPath),
+    index: i32,
+    child_count: i32,
+    interfaces: Vec<String>,
+    name: String,
+    role: u32,
+    description: String,
+    states: Vec<u32>,
+}
+
+fn cache_item(tree: &Tree, bus: &str, id: u64) -> Option<CacheItem> {
+    let node = tree.node(id)?;
+    let reference = |path: String| -> Option<(String, OwnedObjectPath)> {
+        OwnedObjectPath::try_from(path)
+            .ok()
+            .map(|path| (bus.to_string(), path))
+    };
+    let app = reference(ROOT_PATH.to_string())?;
+    let object = reference(Tree::path_of(id))?;
+    let parent = match node.parent.and_then(|parent| tree.ids.get(parent).copied()) {
+        Some(parent) => reference(Tree::path_of(parent))?,
+        None => app.clone(),
+    };
+    Some(CacheItem {
+        object,
+        app,
+        parent,
+        index: tree.index_in_parent(id),
+        child_count: node.children.len() as i32,
+        interfaces: interfaces_of(node),
+        name: node.name.clone(),
+        role: role_of(node.role).0,
+        description: node.description.clone().unwrap_or_default(),
+        states: state_of(node),
+    })
+}
+
+/// `org.a11y.atspi.Cache` on `/org/a11y/atspi/cache`. Clients that build the
+/// tree in bulk query every object once and then follow the
+/// `AddAccessible`/`RemoveAccessible` signals `refresh` emits.
+struct CacheInterface {
+    shared: Arc<Shared>,
+}
+
+#[interface(name = "org.a11y.atspi.Cache")]
+impl CacheInterface {
+    fn get_items(&self) -> Vec<CacheItem> {
+        let Ok(tree) = self.shared.tree.lock() else {
+            return Vec::new();
+        };
+        let bus = self.shared.bus_name();
+        tree.ids
+            .iter()
+            .copied()
+            .filter_map(|id| cache_item(&tree, &bus, id))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1414,6 +2311,104 @@ mod tests {
             kind: "checked",
             on: true
         }));
+    }
+
+    #[test]
+    fn text_offsets_convert_between_bytes_and_characters() {
+        assert_eq!(char_offset("héllo", 0), 0);
+        assert_eq!(char_offset("héllo", 1), 1);
+        // A byte offset inside a multibyte character clamps down.
+        assert_eq!(char_offset("héllo", 2), 1);
+        assert_eq!(char_offset("héllo", 3), 2);
+        assert_eq!(char_offset("竹韵", 3), 1);
+        assert_eq!(char_offset("竹韵", 99), 2);
+        assert_eq!(byte_offset("héllo", 2), 3);
+        assert_eq!(byte_offset("竹韵", 1), 3);
+        assert_eq!(byte_offset("竹韵", 9), 6);
+        assert_eq!(char_slice("héllo", 1, 3), "él");
+        assert_eq!(char_slice("héllo", 0, -1), "héllo");
+        assert_eq!(char_slice("héllo", 3, 1), "");
+    }
+
+    #[test]
+    fn text_changes_keep_the_common_prefix_and_suffix() {
+        assert_eq!(text_change("abc", "abXc"), (2, "", "X"));
+        assert_eq!(text_change("abc", "ac"), (1, "b", ""));
+        assert_eq!(text_change("竹韵", "竹音"), (3, "韵", "音"));
+        assert_eq!(text_change("", "a"), (0, "", "a"));
+    }
+
+    #[test]
+    fn boundary_spans_cover_chars_words_lines_and_sentences() {
+        let text = "héllo wörld\nsecond line. One two!";
+        let chars: Vec<char> = text.chars().collect();
+        assert_eq!(unit_span(&chars, 1, BOUNDARY_CHAR), (1, 2));
+        // The containing word; a caret on the space belongs to the space run
+        // for WORD_START and to the word for WORD_END.
+        assert_eq!(unit_span(&chars, 1, BOUNDARY_WORD_START), (0, 5));
+        assert_eq!(unit_span(&chars, 5, BOUNDARY_WORD_START), (5, 6));
+        assert_eq!(unit_span(&chars, 5, BOUNDARY_WORD_END), (0, 5));
+        // Before/after skip the separator run.
+        assert_eq!(unit_before(&chars, 6, BOUNDARY_WORD_START), (0, 5));
+        assert_eq!(unit_after(&chars, 5, BOUNDARY_WORD_START), (6, 11));
+        // Lines.
+        assert_eq!(&text[14..], "second line. One two!");
+        assert_eq!(unit_span(&chars, 12, BOUNDARY_LINE_START), (12, 33));
+        assert_eq!(unit_before(&chars, 12, BOUNDARY_LINE_START), (0, 11));
+        assert_eq!(unit_after(&chars, 1, BOUNDARY_LINE_START), (12, 33));
+        // Sentences: a newline is not a sentence end, so the first sentence
+        // runs up to and including "line. ".
+        assert_eq!(unit_span(&chars, 30, BOUNDARY_SENTENCE_START), (25, 33));
+        assert_eq!(unit_before(&chars, 30, BOUNDARY_SENTENCE_START), (0, 25));
+        assert_eq!(unit_after(&chars, 12, BOUNDARY_SENTENCE_START), (25, 33));
+        // A decimal point does not split a sentence.
+        let decimal: Vec<char> = "Price 3.14 today.".chars().collect();
+        assert_eq!(unit_span(&decimal, 7, BOUNDARY_SENTENCE_START), (0, 17));
+    }
+
+    #[test]
+    fn text_roles_serve_the_text_interface() {
+        let mut field = node("entry", A11yRole::TextField);
+        field.value = Some("abc".into());
+        assert!(interfaces_of(&field).contains(&TEXT.to_string()));
+        let label = node("label", A11yRole::Text);
+        assert!(interfaces_of(&label).contains(&TEXT.to_string()));
+        assert!(!interfaces_of(&node("button", A11yRole::Button)).contains(&TEXT.to_string()));
+        // A text field without a published value has no text to serve.
+        assert!(!interfaces_of(&node("empty", A11yRole::TextField)).contains(&TEXT.to_string()));
+    }
+
+    #[test]
+    fn the_diff_reports_text_caret_and_selection_changes() {
+        let mut old = node("entry", A11yRole::TextField);
+        old.value = Some("abc".into());
+        old.text_selection = Some((0, 1));
+        let previous = vec![(7u64, old)];
+        let mut new = node("entry", A11yRole::TextField);
+        new.value = Some("abXc".into());
+        new.text_selection = Some((1, 2));
+        let mut tree = tree(vec![new]);
+        tree.ids = vec![7];
+        tree.current = HashMap::from([(7u64, 0usize)]);
+        let events = diff(&previous, &tree);
+        assert!(events.contains(&Emission::TextChange {
+            id: 7,
+            insert: true,
+            start: 2,
+            length: 1,
+            text: "X".into()
+        }));
+        assert!(events.contains(&Emission::Caret { id: 7, position: 2 }));
+        assert!(events.contains(&Emission::Selection { id: 7 }));
+    }
+
+    #[test]
+    fn cache_items_carry_the_wire_signature() {
+        use zbus::zvariant::Type;
+        assert_eq!(
+            CacheItem::signature().to_string(),
+            "((so)(so)(so)iiassusau)"
+        );
     }
 
     /// Register against a mock registry on the session bus (the test points
@@ -1535,5 +2530,162 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].kind, A11yActionKind::Invoke);
         assert_eq!(actions[0].id, WidgetId::new("button"));
+
+        // A text field serves Text; character offsets address "héllo"
+        // (é is two bytes, so the snapshot's byte selection (1, 3) selects
+        // the one character é).
+        let button = node("button", A11yRole::Button);
+        let mut slider = node("volume", A11yRole::Slider);
+        slider.range = Some((0.0, 100.0, 40.0));
+        slider.rect = crate::Rect::from_xywh(10.0, 40.0, 60.0, 20.0);
+        let mut field = node("entry", A11yRole::TextField);
+        field.value = Some("héllo".into());
+        field.text_selection = Some((1, 3));
+        bus.refresh(
+            vec![button, slider, field],
+            2.0,
+            (100.0, 50.0),
+            (100.0, 50.0),
+            "Bamboo".into(),
+        );
+        let children = client
+            .call_method(
+                Some(name.as_str()),
+                root,
+                Some(ACCESSIBLE),
+                "GetChildren",
+                &(),
+            )
+            .expect("children");
+        let children: Vec<(String, OwnedObjectPath)> =
+            children.body().deserialize().expect("children body");
+        assert_eq!(children.len(), 3);
+        let field_path = children[2].1.as_str();
+        let interfaces = client
+            .call_method(
+                Some(name.as_str()),
+                field_path,
+                Some(ACCESSIBLE),
+                "GetInterfaces",
+                &(),
+            )
+            .expect("interfaces");
+        let interfaces: Vec<String> = interfaces.body().deserialize().unwrap();
+        assert!(interfaces.iter().any(|interface| interface == TEXT));
+        let count = client
+            .call_method(
+                Some(name.as_str()),
+                field_path,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(TEXT, "CharacterCount"),
+            )
+            .expect("character count");
+        let count: OwnedValue = count.body().deserialize().unwrap();
+        assert_eq!(count.downcast_ref::<i32>().unwrap(), 5);
+        let string = client
+            .call_method(
+                Some(name.as_str()),
+                field_path,
+                Some(TEXT),
+                "GetString",
+                &(0i32, 5i32),
+            )
+            .expect("get string");
+        assert_eq!(string.body().deserialize::<String>().unwrap(), "héllo");
+        let at = client
+            .call_method(
+                Some(name.as_str()),
+                field_path,
+                Some(TEXT),
+                "GetTextAtOffset",
+                &(1i32, BOUNDARY_CHAR),
+            )
+            .expect("text at offset");
+        let (text, start, end): (String, i32, i32) = at.body().deserialize().unwrap();
+        assert_eq!((text.as_str(), start, end), ("é", 1, 2));
+        let selections = client
+            .call_method(
+                Some(name.as_str()),
+                field_path,
+                Some(TEXT),
+                "GetNSelections",
+                &(),
+            )
+            .expect("selections");
+        assert_eq!(selections.body().deserialize::<i32>().unwrap(), 1);
+        let selection = client
+            .call_method(
+                Some(name.as_str()),
+                field_path,
+                Some(TEXT),
+                "GetSelection",
+                &(0i32,),
+            )
+            .expect("selection");
+        let (start, end): (i32, i32) = selection.body().deserialize().unwrap();
+        assert_eq!((start, end), (1, 2));
+        let moved = client
+            .call_method(
+                Some(name.as_str()),
+                field_path,
+                Some(TEXT),
+                "SetCaretOffset",
+                &(2i32,),
+            )
+            .expect("set caret");
+        assert!(moved.body().deserialize::<bool>().unwrap());
+        let actions = bus.drain();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            actions[0].kind,
+            A11yActionKind::SetTextSelection { start: 2, end: 2 }
+        );
+        assert_eq!(actions[0].id, WidgetId::new("entry"));
+
+        // The cache lists every object in the standard item shape.
+        #[derive(serde::Deserialize, zbus::zvariant::Type)]
+        struct WireItem {
+            object: (String, OwnedObjectPath),
+            app: (String, OwnedObjectPath),
+            parent: (String, OwnedObjectPath),
+            index: i32,
+            child_count: i32,
+            interfaces: Vec<String>,
+            name: String,
+            role: u32,
+            description: String,
+            states: Vec<u32>,
+        }
+        let items = client
+            .call_method(
+                Some(name.as_str()),
+                CACHE_PATH,
+                Some(CACHE),
+                "GetItems",
+                &(),
+            )
+            .expect("cache items");
+        assert_eq!(
+            items.body().signature().expect("cache signature").to_string(),
+            "a((so)(so)(so)iiassusau)"
+        );
+        let items: Vec<WireItem> = items.body().deserialize().expect("cache body");
+        assert_eq!(items.len(), 3);
+        let entry = items
+            .iter()
+            .find(|item| item.name == "entry")
+            .expect("text item");
+        assert_eq!(entry.role, 79);
+        assert_eq!(entry.index, 2);
+        assert_eq!(entry.object.0, name);
+        assert_eq!(entry.object.1.as_str(), "/org/a11y/atspi/accessible/3");
+        assert_eq!(entry.app.1.as_str(), ROOT_PATH);
+        assert_eq!(entry.parent.0, name);
+        assert_eq!(entry.parent.1.as_str(), root);
+        assert_eq!(entry.child_count, 0);
+        assert!(entry.description.is_empty());
+        assert!(entry.interfaces.iter().any(|interface| interface == TEXT));
+        assert!(entry.states.iter().any(|bits| *bits != 0));
     }
 }
