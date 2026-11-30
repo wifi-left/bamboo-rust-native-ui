@@ -1194,6 +1194,9 @@ impl WindowState {
             request.avoid,
             &mut self.menu_dismiss,
             &mut deferred,
+            &self.buffer,
+            self.pixels_w,
+            self.pixels_h,
         );
         self.menu_open = false;
         self.menu_dismiss = false;

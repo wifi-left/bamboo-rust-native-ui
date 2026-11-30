@@ -29,6 +29,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::backend::linux::software::{SoftwareCanvas, SoftwareResources};
 use crate::backend::{Canvas, ImageData, ImageId, TextAlign};
+use crate::color::Color;
 use crate::geometry::{Point, Rect, Size};
 use crate::menu::{Menu, MenuEntry, MenuSource};
 use crate::painter::Painter;
@@ -45,7 +46,7 @@ const ROW_MIN_H: f32 = 22.0;
 const ROW_PAD_Y: f32 = 5.0;
 const SEPARATOR_H: f32 = 9.0;
 const HIGHLIGHT_INSET: f32 = 2.0;
-const PANEL_OVERLAP: i32 = 2;
+const PANEL_OVERLAP: i32 = 0;
 
 /// A menu the application asked to open. Anchors are client DIPs; the host
 /// converts them to screen pixels when the popup opens.
@@ -602,6 +603,10 @@ struct Scene<'a> {
     bounds: (i32, i32, i32, i32),
     atoms: PopupAtoms,
     popups: Vec<Popup>,
+    page: &'a [u8],
+    page_w: u16,
+    page_h: u16,
+    client_origin: (i32, i32),
 }
 
 impl<'a> Scene<'a> {
@@ -731,9 +736,42 @@ impl<'a> Scene<'a> {
 
     fn close_below(&mut self, depth: usize) {
         while self.popups.len() > depth + 1 {
-            let popup = self.popups.pop().expect("checked length");
-            let _ = self.conn.destroy_window(popup.window);
+            let mut popup = self.popups.pop().expect("checked length");
+            self.retire(&mut popup);
         }
+        let _ = self.conn.flush();
+    }
+
+    /// Close one panel. WSLg (1.0.73) delays removing a closed X11 window by
+    /// ~1 s, so the panel first gets the page pixels under it: the lingering
+    /// frame then shows the page instead of a stale menu.
+    fn retire(&mut self, popup: &mut Popup) {
+        paint_page_under(
+            &mut popup.buffer,
+            popup.px_w,
+            popup.px_h,
+            self.page,
+            self.page_w as usize,
+            self.page_h as usize,
+            popup.origin.0 - self.client_origin.0,
+            popup.origin.1 - self.client_origin.1,
+            self.painter.palette().background,
+        );
+        let _ = self.conn.put_image(
+            ImageFormat::Z_PIXMAP,
+            popup.window,
+            self.gc,
+            popup.px_w,
+            popup.px_h,
+            0,
+            0,
+            0,
+            self.depth,
+            &popup.buffer,
+        );
+        let _ = self.conn.unmap_window(popup.window);
+        let _ = self.conn.flush();
+        let _ = self.conn.destroy_window(popup.window);
     }
 
     fn highlight(&mut self, panel: usize, row: Option<usize>) {
@@ -800,6 +838,9 @@ impl<'a> Scene<'a> {
             }
         }
         for (x, y, w, h) in bands {
+            // `put_image` reads the pixels from the start of the slice: a row
+            // band must upload *its own* rows, not the top of the buffer.
+            let data = band_slice(&buffer, popup.px_w, y, h);
             let _ = self.conn.put_image(
                 ImageFormat::Z_PIXMAP,
                 popup.window,
@@ -810,7 +851,7 @@ impl<'a> Scene<'a> {
                 y,
                 0,
                 self.depth,
-                &buffer,
+                data,
             );
         }
         popup.buffer = buffer;
@@ -1035,6 +1076,52 @@ fn other_is_popup(scene: &Scene<'_>, event: &Event) -> bool {
     }
 }
 
+/// The BGRA rows `top..top + height` of a full-width popup buffer.
+fn band_slice(buffer: &[u8], width: u16, top: i16, height: u16) -> &[u8] {
+    let width = width as usize;
+    let start = (top.max(0) as usize) * width * 4;
+    let end = start + height as usize * width * 4;
+    &buffer[start.min(buffer.len())..end.min(buffer.len())]
+}
+
+/// Copy the app's page pixels under a popup into its buffer, so a compositor
+/// that removes the window late (WSLg delays window teardown by ~1 s) shows
+/// the page instead of a stale menu. Areas outside the client area get the
+/// window background.
+fn paint_page_under(
+    buffer: &mut [u8],
+    width: u16,
+    height: u16,
+    page: &[u8],
+    page_w: usize,
+    page_h: usize,
+    cx: i32,
+    cy: i32,
+    background: Color,
+) {
+    let (b, g, r) = (background.b, background.g, background.r);
+    for pixel in buffer.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&[b, g, r, 255]);
+    }
+    let w = width as i32;
+    let h = height as i32;
+    let source_left = cx.max(0);
+    let source_top = cy.max(0);
+    let source_right = (cx + w).min(page_w as i32);
+    let source_bottom = (cy + h).min(page_h as i32);
+    if source_right <= source_left || source_bottom <= source_top {
+        return;
+    }
+    for row in source_top..source_bottom {
+        let target_row = (row - cy) as usize;
+        let source_start = (row as usize * page_w + source_left as usize) * 4;
+        let source_end = (row as usize * page_w + source_right as usize) * 4;
+        let target_start = (target_row * width as usize + (source_left - cx) as usize) * 4;
+        let length = source_end - source_start;
+        buffer[target_start..target_start + length].copy_from_slice(&page[source_start..source_end]);
+    }
+}
+
 /// Wait for one X event, or return `None` after `timeout_ms`.
 fn wait_event(conn: &RustConnection, timeout_ms: i32) -> Option<Event> {
     if let Ok(Some(event)) = conn.poll_for_event() {
@@ -1077,6 +1164,9 @@ pub(crate) fn show(
     avoid: Option<Rect>,
     dismiss: &mut bool,
     deferred: &mut Vec<Event>,
+    page: &[u8],
+    page_w: u16,
+    page_h: u16,
 ) -> Option<u32> {
     let bounds = work_area(conn, root);
     let (origin_x, origin_y) = client_origin(conn, owner, root);
@@ -1108,6 +1198,10 @@ pub(crate) fn show(
         bounds,
         atoms,
         popups: Vec::new(),
+        page,
+        page_w,
+        page_h,
+        client_origin: (origin_x, origin_y),
     };
     let layout = scene.measure(menu);
     let size = (
@@ -1233,15 +1327,8 @@ pub(crate) fn show(
     *dismiss = false;
     let _ = conn.ungrab_keyboard(0u32);
     let _ = conn.ungrab_pointer(0u32);
-    // Unmap first and flush: some compositors (XWayland under a Wayland
-    // compositor) remove the surface on unmap more promptly than on destroy.
-    let windows: Vec<Window> = scene.popups.drain(..).map(|popup| popup.window).collect();
-    for window in &windows {
-        let _ = conn.unmap_window(*window);
-    }
-    let _ = conn.flush();
-    for window in windows {
-        let _ = conn.destroy_window(window);
+    while let Some(mut popup) = scene.popups.pop() {
+        scene.retire(&mut popup);
     }
     let _ = conn.flush();
     result
@@ -1348,12 +1435,30 @@ mod tests {
     fn submenus_flip_left_at_the_right_edge() {
         let bounds = (0, 0, 1920, 1040);
         let parent = (900, 300, 200, 400);
-        assert_eq!(place_submenu(parent, 320, (180, 240), bounds), (1098, 316));
+        // The submenu starts at the parent's right edge (no overlap: a closed
+        // panel is repainted with the page and must not leave a stripe).
+        assert_eq!(place_submenu(parent, 320, (180, 240), bounds), (1100, 316));
         let parent = (1740, 300, 200, 400);
         assert_eq!(
             place_submenu(parent, 320, (180, 240), bounds),
-            (1740 - 180 + 2, 316)
+            (1740 - 180, 316)
         );
+    }
+
+    #[test]
+    fn a_row_band_uploads_its_own_rows() {
+        // 2px wide, 3 rows, each row a distinct value.
+        let mut buffer = Vec::new();
+        for row in 0..3u8 {
+            for _ in 0..2 {
+                buffer.extend_from_slice(&[row, row, row, 255]);
+            }
+        }
+        let band = band_slice(&buffer, 2, 1, 1);
+        assert_eq!(band.len(), 2 * 4);
+        assert_eq!(&band[..4], &[1, 1, 1, 255]);
+        assert_eq!(band_slice(&buffer, 2, 2, 1)[0], 2);
+        assert!(band_slice(&buffer, 2, 3, 1).is_empty());
     }
 
     #[test]
