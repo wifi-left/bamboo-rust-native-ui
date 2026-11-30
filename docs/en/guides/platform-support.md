@@ -28,9 +28,9 @@ and a basic AT-SPI accessibility tree work on both.
 | `.buixml`/`.buitheme` documents | yes | yes | Feature-gated, not platform-gated. |
 | Painted text editors | opt-in | default | `TextEdit`/`TextArea`/`PasswordBox` default to `.painted()` off Windows. |
 | Native text editors (`EDIT`) | yes | no | Windows-only; Linux uses the painted editor. |
-| Window menu bar | yes | no (model stored) | Commands and accelerators are Windows only. |
-| Context/popup menus | yes | no | `open_menu`, `menu_click`, `dismiss_menu` are stubs. |
-| Tooltips | yes | no | `tooltip_visible()` returns `false`. |
+| Window menu bar | yes | no (model stored) | No top-level non-client bar on Linux; applications use the `MenuBar` widget, whose drop-downs open through the popup menu path. |
+| Context/popup menus | yes | yes (self-painted) | `open_menu`/`menu_click`/`dismiss_menu` and the `MenuBar`/`MenuButton`/`SplitButton` drop-downs open override-redirect X11 popups painted with the theme (`MenuEvent` lifecycle and `Host::menu_command` replay unchanged). |
+| Tooltips | yes | no | `tooltip_visible()` returns `false` (the popup surface is ready for them). |
 | System dialogs + color window | yes | no | `show_dialog` returns `DialogId(0)`; no callback. |
 | Tray icon (notification area) | yes | yes (StatusNotifier) | Icons, tooltip, click/middle/right actions, and the `TrayIcon` menu as DBusMenu (items, separators, checkmarks, submenus); selections arrive as `TrayEvent::Command`. |
 | Notifications / balloons | yes | yes (freedesktop) | `notify`/`show_tray_balloon` post an `org.freedesktop.Notifications` message; needs a session bus and a notification daemon. |
@@ -54,12 +54,17 @@ nothing). The behavior is chosen to be harmless and predictable:
 
 | Method | Returns on Linux |
 |---|---|
-| `tooltip_visible`, `menu_active`, `is_menu_open`, `menu_bar_installed`, `edit_active` | `false` |
-| `active_menu_widget`, `active_menu_source` | `None` |
-| `menu_click`, `register_notification_shortcut`, `edit_open_menu` | `false` |
+| `tooltip_visible`, `menu_bar_installed`, `edit_active` | `false` |
+| `register_notification_shortcut`, `edit_open_menu` | `false` |
 | `show_dialog`, `show_color_window` | `DialogId(0)`; no `Host::dialog_finished` follows |
-| `set_menu_bar`, `edit_menu_bar` | the model is stored and read back by `menu_bar()`; no native bar is drawn |
-| `open_menu`, `dismiss_menu`, `dismiss_context_menu`, `end_edit`, `a11y_announce*`, `flush`, `resync_overlay` | no-op |
+| `set_menu_bar`, `edit_menu_bar` | the model is stored and read back by `menu_bar()`; no top-level bar is drawn |
+| `end_edit`, `a11y_announce*`, `flush`, `resync_overlay` | no-op |
+
+The menu API is real on Linux as well: `open_menu`, `menu_click`,
+`is_menu_open`/`menu_active`, `active_menu_widget`/`active_menu_source` and
+`dismiss_menu` operate on the self-painted popups (`edit_open_menu` returns
+`false`: the popup is modal and owns the model while it is up — edit the menu
+in the `MenuEvent::Opening`/`Opened` hook instead).
 
 Real on Linux as well: `copy_text` (X11 clipboard) and `raise` (restack); the
 whole hotkey API (window shortcuts, `XGrabKey` globals, capture); XDND in both
@@ -72,8 +77,11 @@ selections arrive as `TrayEvent::Command`); desktop notifications
 (`notify`/`show_tray_balloon*`, a `group:tag` replaces the previous
 notification); AT-SPI (`a11y_refresh`/`a11y_focus` publish the tree and emit focus/state/
 property events, `a11y_announce*` sends announcements, and
-`Host::a11y_action` receives invoke/toggle/select/focus/set-value); `read_gamepad`; and
-`invalidations()`, which counts damage on both targets. Notifications and tray
+`Host::a11y_action` receives invoke/toggle/select/focus/set-value); popup
+menus; `read_gamepad`; and `invalidations()`, which counts damage on both
+targets. `BAMBOO_UI_MENU_TIMEOUT_MS` makes the next popup close itself after
+that many milliseconds, which the Linux smoke test uses to exercise the
+lifecycle unattended. Notifications and tray
 icons need a D-Bus session (and a status-notifier watcher for the tray); AT-SPI
 needs the accessibility bus from `AT_SPI_BUS_ADDRESS` or `org.a11y.Bus`. When
 one is missing the matching calls report `Failed`/`false` or do nothing.
@@ -151,13 +159,13 @@ surface is either a D-Bus protocol or painted by the framework itself:
 - **AT-SPI relations, attributes and locale** — the `Text` interface and the
   cache are served over the accessibility bus with `zbus`; these optional
   pieces remain (screen readers degrade gracefully without them).
-- **Menus** — self-painted X11 popups: an override-redirect window with
-  pointer and keyboard grabs, drawn with the framework's `SoftwareCanvas` and
-  theme. The menu content is a surface-independent module that the later
-  Wayland host reuses through `xdg_popup`, and the same popup surface serves
-  tooltips. The in-window `MenuBar`/`MenuButton`/`SplitButton` widgets get
-  their drop-downs from it; the top-level `set_menu_bar` model stays
-  Windows-only (a Linux application uses the `MenuBar` widget).
+- **Menus** — done: self-painted X11 popups (override-redirect windows with
+  pointer and keyboard grabs, theme fonts and colors), shared by the context,
+  chrome, programmatic and `MenuBar` drop-down paths. The menu content is a
+  surface-independent module that the later Wayland host reuses through
+  `xdg_popup`. The same popup surface is the plan for tooltips; the top-level
+  `set_menu_bar` model stays Windows-only (a Linux application uses the
+  `MenuBar` widget).
 - **Dialogs** — files and folders through the XDG Desktop Portal
   (`org.freedesktop.portal.FileChooser` over D-Bus, including multiple
   selection, directory mode and filters); message, font and color dialogs are

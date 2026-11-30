@@ -44,16 +44,18 @@ use crate::menu::{Menu, MenuBarModel, MenuDecision, MenuEvent, MenuSource};
 use crate::notification::{Notification, NotificationResult};
 use crate::theme::{Palette, ThemeSettings};
 use crate::tray::TrayIcon;
-use crate::ui::UiHost;
+use crate::ui::{ContextMenuRequest, UiHost};
 use crate::WidgetId;
 
 use super::RunResult;
 
 mod a11y_bus;
+mod menu;
 mod notifications;
 mod status_notifier;
 
 use a11y_bus::A11yBus;
+use menu::MenuRequest;
 use notifications::{Notifications, Urgency};
 use status_notifier::StatusNotifier;
 
@@ -468,6 +470,8 @@ struct WindowState {
     root: Window,
     gc: Gcontext,
     depth: u8,
+    /// The screen's root visual (popup windows paint through it).
+    root_visual: u32,
     wm_delete: Atom,
     shm: Option<ShmBuffer>,
     software: SoftwareResources,
@@ -529,6 +533,16 @@ struct WindowState {
     title: String,
     theme: ThemeSettings,
     dark: bool,
+    /// A context/chrome/programmatic menu waiting for the loop to open it.
+    pending_menu: Option<MenuRequest>,
+    /// A `menu_click` queued from a `Host` callback (delivered after it).
+    pending_menu_click: Option<(WidgetId, u32)>,
+    /// A popup menu owns the pointer and keyboard right now.
+    menu_open: bool,
+    /// `dismiss_menu` asked the open popup to close.
+    menu_dismiss: bool,
+    /// The widget and path of the last menu (source tracking for `menu_click`).
+    menu_target: Option<(Option<WidgetId>, MenuSource)>,
 }
 
 impl WindowState {
@@ -1063,6 +1077,154 @@ impl WindowState {
         let _ = self.with_host(|host, window| host.drag_finished(effect, window));
     }
 
+    // -----------------------------------------------------------------------
+    // Popup menus (D161)
+    // -----------------------------------------------------------------------
+
+    /// Deliver one menu lifecycle event to the application hook. The host is
+    /// taken out so the hook can call back into the window.
+    fn raise_menu_event(&mut self, event: &mut MenuEvent<'_>) -> MenuDecision {
+        let Some(mut host) = self.host.take() else {
+            return MenuDecision::Pass;
+        };
+        let decision = {
+            let mut window = WindowHandle { state: self };
+            host.menu_event(event, &mut window)
+        };
+        self.host = Some(host);
+        decision
+    }
+
+    fn dispatch_menu_command(&mut self, widget: WidgetId, command: u32) {
+        let Some(mut host) = self.host.take() else {
+            return;
+        };
+        {
+            let mut window = WindowHandle { state: self };
+            host.menu_command(widget, command, &mut window);
+        }
+        self.host = Some(host);
+    }
+
+    /// Queue a popup. An empty menu requests nothing; a second request before
+    /// the loop runs replaces the first.
+    fn request_menu(&mut self, request: MenuRequest) {
+        if request.menu.is_empty() {
+            return;
+        }
+        self.pending_menu = Some(request);
+    }
+
+    /// Deliver a queued `menu_click` after the callback that asked for it.
+    fn run_pending_menu_click(&mut self) {
+        let Some((widget, command)) = self.pending_menu_click.take() else {
+            return;
+        };
+        let source = self
+            .menu_target
+            .filter(|(target, _)| *target == Some(widget))
+            .map(|(_, source)| source)
+            .unwrap_or(MenuSource::Programmatic);
+        let mut command = command;
+        let handled = self.raise_menu_event(&mut MenuEvent::Selected {
+            widget: Some(widget),
+            source,
+            command: &mut command,
+        }) == MenuDecision::Handled;
+        self.menu_target = Some((Some(widget), source));
+        if !handled {
+            self.dispatch_menu_command(widget, command);
+        }
+    }
+
+    /// Run the queued popup: the lifecycle, the modal loop and the command
+    /// replay.
+    fn run_pending_menu(&mut self) {
+        let Some(mut request) = self.pending_menu.take() else {
+            return;
+        };
+        let widget = request.widget;
+        let source = request.source;
+        let anchor = request.anchor;
+        let opening = self.raise_menu_event(&mut MenuEvent::Opening {
+            widget: Some(widget),
+            source,
+            anchor,
+            menu: &mut request.menu,
+        });
+        if opening == MenuDecision::Handled || request.menu.is_empty() {
+            self.raise_menu_event(&mut MenuEvent::Closed {
+                widget: Some(widget),
+                source,
+                command: None,
+            });
+            return;
+        }
+        // `Opened` runs before the popup grabs input. The model handed out is
+        // the one the popup shows; `edit_open_menu` cannot reach it (the loop
+        // below is modal and owns the model).
+        {
+            let mut menu = std::mem::take(&mut request.menu);
+            self.raise_menu_event(&mut MenuEvent::Opened {
+                widget: Some(widget),
+                source,
+                menu: &mut menu,
+            });
+            request.menu = menu;
+        }
+        self.menu_open = true;
+        self.menu_dismiss = false;
+        self.menu_target = Some((Some(widget), source));
+        let scale = self.scale();
+        let mut deferred = Vec::new();
+        let command = menu::show(
+            &self.conn,
+            self.root,
+            self.win,
+            self.gc,
+            &mut self.software,
+            &self.painter,
+            scale,
+            self.dpi,
+            self.depth,
+            self.root_visual,
+            &self.keymap,
+            &request.menu,
+            anchor,
+            request.avoid,
+            &mut self.menu_dismiss,
+            &mut deferred,
+        );
+        self.menu_open = false;
+        self.menu_dismiss = false;
+        // The popup covered client pixels and consumed the owner's expose
+        // events, so nothing queued a repaint for the uncovered area; the
+        // deferred events (sizes, focus) are delivered now.
+        for event in deferred {
+            self.handle(event);
+        }
+        self.invalidate_all();
+        let mut command = command;
+        let mut handled = false;
+        if let Some(choice) = command.as_mut() {
+            handled = self.raise_menu_event(&mut MenuEvent::Selected {
+                widget: Some(widget),
+                source,
+                command: choice,
+            }) == MenuDecision::Handled;
+        }
+        self.raise_menu_event(&mut MenuEvent::Closed {
+            widget: Some(widget),
+            source,
+            command,
+        });
+        if let Some(command) = command
+            && !handled
+        {
+            self.dispatch_menu_command(widget, command);
+        }
+    }
+
     fn run_drag(&mut self, data: DragData) -> DropEffect {
         let uses_uri = matches!(data, DragData::Files(_));
         self.drag = Some(DragOut {
@@ -1503,7 +1665,14 @@ impl WindowState {
                 }
             }
             Event::ClientMessage(message) => self.client_message(message),
-            Event::DestroyNotify(_) => self.running = false,
+            // Only the owner window ending stops the loop: popup menus create
+            // and destroy their own windows, and their DestroyNotify must not
+            // end the application.
+            Event::DestroyNotify(destroy) => {
+                if destroy.window == self.win {
+                    self.running = false;
+                }
+            }
             Event::ButtonPress(button) => self.button_press(button),
             Event::ButtonRelease(button) => self.button_release(button),
             Event::MotionNotify(motion) => {
@@ -1952,9 +2121,8 @@ impl WindowHandle<'_> {
     }
 
     // -----------------------------------------------------------------------
-    // Windows-only surface, stubbed so cross-platform applications compile
-    // without `cfg`. These are documented as Windows only; Linux parity
-    // (menus/dialogs via GTK/XDG portal, trays, hotkeys, AT-SPI) is P5.
+    // Menus (D161: self-painted X11 popups) and the Windows-only surface that
+    // stays a stub so cross-platform applications compile without `cfg`.
     // -----------------------------------------------------------------------
 
     /// Windows only: always `false` on Linux (no tooltip host).
@@ -1962,43 +2130,62 @@ impl WindowHandle<'_> {
         false
     }
 
-    /// Windows only: always `false` on Linux (no native popup menu).
+    /// Whether a popup menu owns the pointer and keyboard (diagnostics).
     pub fn menu_active(&self) -> bool {
-        false
+        self.state.menu_open
     }
 
     /// Alias for [`WindowHandle::menu_active`].
     pub fn is_menu_open(&self) -> bool {
-        false
+        self.state.menu_open
     }
 
-    /// Windows only: always `None` on Linux.
+    /// The widget whose menu was the last one shown; `None` before the first
+    /// menu (the tray menu has no widget).
     pub fn active_menu_widget(&self) -> Option<WidgetId> {
-        None
+        self.state.menu_target.and_then(|(widget, _)| widget)
     }
 
-    /// Windows only: always `None` on Linux.
+    /// Which path produced the last menu (context, chrome or programmatic).
     pub fn active_menu_source(&self) -> Option<MenuSource> {
-        None
+        self.state.menu_target.map(|(_, source)| source)
     }
 
-    /// Windows only: no popup is shown on Linux.
+    /// Open a popup menu from application code. `anchor` is the popup's
+    /// top-left in client DIPs; `avoid` is a control rectangle the popup must
+    /// not cover (it flips above it). Deferred like a context menu: the popup
+    /// opens from the event loop, the `MenuEvent` hook sees it and the
+    /// selection is replayed through [`crate::Host::menu_command`]. An empty
+    /// menu requests nothing; a second request before the loop runs replaces
+    /// the first.
     pub fn open_menu(
         &mut self,
-        _widget: WidgetId,
-        _menu: Menu,
-        _anchor: Point,
-        _avoid: Option<Rect>,
+        widget: WidgetId,
+        menu: Menu,
+        anchor: Point,
+        avoid: Option<Rect>,
     ) {
+        self.state.request_menu(MenuRequest {
+            widget,
+            menu,
+            anchor,
+            avoid,
+            source: MenuSource::Programmatic,
+        });
     }
 
-    /// Windows only: `false` on Linux (nothing was queued).
-    pub fn menu_click(&mut self, _widget: WidgetId, _command: u32) -> bool {
-        false
+    /// Deliver a menu selection without showing the popup: the `MenuEvent`
+    /// hook sees `Selected` (and may rewrite or consume the command) and the
+    /// command then takes the normal `Host::menu_command` replay path. Queued
+    /// so it is safe from a `Host` callback; `true` means it was queued.
+    pub fn menu_click(&mut self, widget: WidgetId, command: u32) -> bool {
+        self.state.pending_menu_click = Some((widget, command));
+        true
     }
 
-    /// Windows only: the model is kept for [`WindowHandle::menu_bar`] but no
-    /// native bar is drawn (GTK menus are P5).
+    /// The model is kept for [`WindowHandle::menu_bar`]; no top-level window
+    /// bar is drawn on Linux (applications use the `MenuBar` widget, whose
+    /// drop-downs open through the popup menu path).
     pub fn set_menu_bar(&mut self, menu_bar: Option<MenuBarModel>) {
         self.state.menu_bar = menu_bar;
     }
@@ -2009,13 +2196,13 @@ impl WindowHandle<'_> {
         self.state.menu_bar.as_ref()
     }
 
-    /// Windows only: always `false` on Linux (no native menu bar).
+    /// Always `false` on Linux: there is no non-client menu bar.
     pub fn menu_bar_installed(&self) -> bool {
         false
     }
 
     /// Edit the stored model; returns whether it changed. No native redraw
-    /// follows on Linux (menus are Windows only).
+    /// follows on Linux (the `MenuBar` widget owns its own model).
     pub fn edit_menu_bar(&mut self, edit: impl FnOnce(&mut MenuBarModel) -> bool) -> bool {
         let Some(model) = self.state.menu_bar.as_mut() else {
             return false;
@@ -2023,16 +2210,25 @@ impl WindowHandle<'_> {
         edit(model)
     }
 
-    /// Windows only: no-op on Linux.
-    pub fn dismiss_menu(&mut self) {}
+    /// Close the open popup (no selection). The popup loop checks the flag on
+    /// its next iteration, so this is best called from a `MenuEvent` hook.
+    pub fn dismiss_menu(&mut self) {
+        if self.state.menu_open {
+            self.state.menu_dismiss = true;
+        }
+    }
 
-    /// Windows only: always `false` on Linux.
+    /// Always `false` on Linux: the popup is modal and owns the model while it
+    /// is up, so a live edit from a timer cannot reach it. Edit the model in
+    /// the `MenuEvent::Opening`/`Opened` hook instead.
     pub fn edit_open_menu(&mut self, _edit: impl FnOnce(&mut Menu)) -> bool {
         false
     }
 
     /// Alias for [`WindowHandle::dismiss_menu`].
-    pub fn dismiss_context_menu(&mut self) {}
+    pub fn dismiss_context_menu(&mut self) {
+        self.dismiss_menu();
+    }
 
     /// Windows only: no dialog is shown; `DialogId(0)` is returned and no
     /// [`crate::Host::dialog_finished`] follows (GTK/XDG portal is P5).
@@ -2420,6 +2616,16 @@ impl UiHost for WindowHandle<'_> {
         self.state.start_drag(data)
     }
 
+    fn show_context_menu(&mut self, request: ContextMenuRequest<'_>) {
+        self.state.request_menu(MenuRequest {
+            widget: request.widget,
+            menu: request.menu.clone(),
+            anchor: request.anchor,
+            avoid: request.avoid,
+            source: request.source,
+        });
+    }
+
     fn clipboard_text(&mut self) -> Option<String> {
         self.state.paste()
     }
@@ -2678,6 +2884,7 @@ impl WindowBuilder {
             root: screen.root,
             gc,
             depth: screen.root_depth,
+            root_visual: screen.root_visual,
             wm_delete,
             shm,
             software: SoftwareResources::new(),
@@ -2734,6 +2941,11 @@ impl WindowBuilder {
             title: self.title,
             theme: self.theme,
             dark: self.dark,
+            pending_menu: None,
+            pending_menu_click: None,
+            menu_open: false,
+            menu_dismiss: false,
+            menu_target: None,
         };
         let mut state = state;
         let _ = self.owner;
@@ -2756,6 +2968,8 @@ impl WindowBuilder {
             }
             state.fire_timers();
             state.run_pending_drag();
+            state.run_pending_menu_click();
+            state.run_pending_menu();
             state.dispatch_tray_events();
             state.refresh_a11y();
             state.dispatch_a11y_actions();

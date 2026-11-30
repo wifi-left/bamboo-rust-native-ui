@@ -26,9 +26,9 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 | `.buixml`/`.buitheme` 文档 | 是 | 是 | 由特性开关控制，不按平台编译。 |
 | 绘制文本编辑器 | 可选 | 默认 | 非 Windows 上 `TextEdit`/`TextArea`/`PasswordBox` 默认 `.painted()`。 |
 | 原生文本编辑器（`EDIT`） | 是 | 否 | 仅 Windows；Linux 使用绘制编辑器。 |
-| 窗口菜单栏 | 是 | 否（保存模型） | 命令与加速键仅 Windows。 |
-| 上下文/弹出菜单 | 是 | 否 | `open_menu`、`menu_click`、`dismiss_menu` 为空桩。 |
-| 工具提示 | 是 | 否 | `tooltip_visible()` 返回 `false`。 |
+| 窗口菜单栏 | 是 | 否（保存模型） | Linux 没有非客户区菜单栏；应用使用 `MenuBar` widget，其下拉走弹出菜单路径。 |
+| 上下文/弹出菜单 | 是 | 是（自绘） | `open_menu`/`menu_click`/`dismiss_menu` 以及 `MenuBar`/`MenuButton`/`SplitButton` 的下拉打开 override-redirect X11 弹窗，用主题绘制（`MenuEvent` 生命周期与 `Host::menu_command` 重放不变）。 |
+| 工具提示 | 是 | 否 | `tooltip_visible()` 返回 `false`（弹出表面已具备，后续接入）。 |
 | 系统对话框与取色窗口 | 是 | 否 | `show_dialog` 返回 `DialogId(0)`，不触发回调。 |
 | 托盘图标（通知区） | 是 | 是（StatusNotifier） | 图标、工具提示、单击/中键/右键动作，以及通过 DBusMenu 提供的 `TrayIcon` 菜单（条目、分隔线、勾选、子菜单）；选择以 `TrayEvent::Command` 到达。 |
 | 通知/气泡 | 是 | 是（freedesktop） | `notify`/`show_tray_balloon` 发送 `org.freedesktop.Notifications` 消息；需要会话总线与通知守护进程。 |
@@ -51,12 +51,16 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 
 | 方法 | Linux 返回值 |
 |---|---|
-| `tooltip_visible`、`menu_active`、`is_menu_open`、`menu_bar_installed`、`edit_active` | `false` |
-| `active_menu_widget`、`active_menu_source` | `None` |
-| `menu_click`、`register_notification_shortcut`、`edit_open_menu` | `false` |
+| `tooltip_visible`、`menu_bar_installed`、`edit_active` | `false` |
+| `register_notification_shortcut`、`edit_open_menu` | `false` |
 | `show_dialog`、`show_color_window` | `DialogId(0)`；不会触发 `Host::dialog_finished` |
-| `set_menu_bar`、`edit_menu_bar` | 保存模型，`menu_bar()` 可读回；不绘制原生菜单栏 |
-| `open_menu`、`dismiss_menu`、`dismiss_context_menu`、`end_edit`、`a11y_announce*`、`flush`、`resync_overlay` | 无操作 |
+| `set_menu_bar`、`edit_menu_bar` | 保存模型，`menu_bar()` 可读回；不绘制顶层菜单栏 |
+| `end_edit`、`a11y_announce*`、`flush`、`resync_overlay` | 无操作 |
+
+菜单接口在 Linux 上也是真实的：`open_menu`、`menu_click`、
+`is_menu_open`/`menu_active`、`active_menu_widget`/`active_menu_source` 与
+`dismiss_menu` 都作用于自绘弹窗（`edit_open_menu` 返回 `false`：弹窗是模态的，
+运行期间独占模型——请在 `MenuEvent::Opening`/`Opened` 钩子里修改菜单）。
 
 在 Linux 上同样是真实实现的：`copy_text`（X11 剪贴板）与 `raise`（置顶）；
 完整热键 API（窗口快捷键、`XGrabKey` 全局热键、捕获）；XDND 双向拖放
@@ -68,8 +72,9 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 （`notify`/`show_tray_balloon*`，同一 `group:tag` 会替换上一条通知）；
 AT-SPI（`a11y_refresh`/`a11y_focus` 发布树并发出焦点/状态/属性事件，
 `a11y_announce*` 发送播报，`Host::a11y_action` 收到
-invoke/toggle/select/focus/set-value）；`read_gamepad`；以及
-`invalidations()`（两端都统计脏区）。通知与托盘图标需要 D-Bus 会话（托盘
+invoke/toggle/select/focus/set-value）；弹出菜单；`read_gamepad`；以及
+`invalidations()`（两端都统计脏区）。`BAMBOO_UI_MENU_TIMEOUT_MS` 让下一个
+弹窗在指定毫秒后自行关闭，Linux 冒烟测试用它无人值守地走完菜单生命周期。通知与托盘图标需要 D-Bus 会话（托盘
 还需要 status-notifier watcher）；AT-SPI 需要来自 `AT_SPI_BUS_ADDRESS` 或
 `org.a11y.Bus` 的无障碍总线。缺少时对应调用分别报告 `Failed`/`false`
 或无操作。`register_notification_shortcut` 仍是 Windows 的
@@ -140,11 +145,11 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
 
 - **AT-SPI 的关系、属性与 locale**：`Text` 接口和 cache 已通过 `zbus` 在
   无障碍总线上提供；这几个可选部分仍待补（读屏软件缺了它们会优雅降级）。
-- **菜单**：自绘 X11 弹窗——override-redirect 窗口 + 指针/键盘 grab，用
-  框架自己的 `SoftwareCanvas` 和主题绘制。菜单内容是与“表面”无关的模块，
-  后续 Wayland 宿主用 `xdg_popup` 复用它；同一套弹出表面也用于 tooltip。
-  窗口内的 `MenuBar`/`MenuButton`/`SplitButton` 下拉由此实现；顶层
-  `set_menu_bar` 模型保持 Windows only（Linux 应用使用 `MenuBar` widget）。
+- **菜单**：已完成——自绘 X11 弹窗（override-redirect 窗口 + 指针/键盘
+  grab，主题字体与配色），上下文菜单、控件下拉、程序化打开和 `MenuBar`
+  下拉共用。菜单内容是与“表面”无关的模块，后续 Wayland 宿主用 `xdg_popup`
+  复用它；tooltip 计划复用同一弹出表面。顶层 `set_menu_bar` 模型保持
+  Windows only（Linux 应用使用 `MenuBar` widget）。
 - **对话框**：文件/文件夹走 XDG Desktop Portal
   （`org.freedesktop.portal.FileChooser`，含多选、目录模式和过滤器）；
   消息/字体/颜色对话框是框架自己的主题化窗口（颜色窗口在 Windows 端已经
