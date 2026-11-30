@@ -19,7 +19,7 @@ use bamboo_native_ui::dialog::{
     DialogId, DialogResult, FileDialog, MessageButtons, MessageDialog, MessageIcon,
 };
 use bamboo_native_ui::props::WidgetProps;
-use bamboo_native_ui::widgets::{Button, Label, TextEdit};
+use bamboo_native_ui::widgets::{Button, Label, MenuBar, TextEdit};
 use bamboo_native_ui::{
     Event, Host, Menu, MenuDecision, MenuEvent, PaintCtx, Point, Rect, Size, ThemeSettings, Ui,
     WidgetId, WindowBuilder, WindowHandle,
@@ -32,6 +32,8 @@ enum Msg {
     Menu,
     Dialog,
     TallMenu,
+    /// A menu bar / menu button command.
+    Command(u32),
 }
 
 struct App {
@@ -54,6 +56,8 @@ struct App {
     edit_menu_sent: bool,
     /// Tall-menu smoke: a 40-row menu clamped to the work area.
     tall_menu_sent: bool,
+    /// Menu-bar smoke: a synthetic click on the bar's first cell.
+    bar_menu_sent: bool,
     /// Tooltip smoke: the synthetic hover starts after the edit menu closes.
     tooltip_hover_frame: Option<u32>,
     tooltip_seen_at: Option<u32>,
@@ -81,6 +85,18 @@ fn tall_menu() -> Menu {
     menu
 }
 
+fn menu_bar_model() -> MenuBar<Msg> {
+    MenuBar::new("bar", Msg::Command)
+        .item(
+            "&File",
+            Menu::new().item(21, "New").item(22, "Quit"),
+        )
+        .item(
+            "&Edit",
+            Menu::new().item(23, "Undo").item(24, "Redo"),
+        )
+}
+
 fn context_menu() -> Menu {
     Menu::new()
         .item(11, "复制(&C)")
@@ -92,6 +108,7 @@ fn context_menu() -> Menu {
 impl App {
     fn new(limit: Option<u32>) -> Self {
         let mut ui = Ui::new();
+        ui.add(menu_bar_model());
         ui.add(Label::new("title", "Bamboo Native UI — Linux/X11"));
         ui.add(Label::new("status", "Software canvas + cosmic-text"));
         ui.add_with(
@@ -120,6 +137,7 @@ impl App {
             file_finished: false,
             edit_menu_sent: false,
             tall_menu_sent: false,
+            bar_menu_sent: false,
             tooltip_hover_frame: None,
             tooltip_seen_at: None,
         }
@@ -136,6 +154,10 @@ impl App {
             }
             Msg::Text(text) => {
                 self.ui.set_label(WidgetId::new("status"), format!("Text: {text}"));
+            }
+            Msg::Command(command) => {
+                self.ui
+                    .set_label(WidgetId::new("status"), format!("Bar command {command}"));
             }
             Msg::Menu | Msg::Dialog | Msg::TallMenu => {
                 // Handled where the window is available.
@@ -156,8 +178,8 @@ impl App {
         window.open_menu(
             WidgetId::new("tall"),
             tall_menu(),
-            Point::new(384.0, 400.0),
-            Some(Rect::from_xywh(384.0, 216.0, 160.0, 40.0)),
+            Point::new(384.0, 408.0),
+            Some(Rect::from_xywh(384.0, 224.0, 160.0, 40.0)),
         );
     }
 
@@ -190,32 +212,36 @@ impl Host for App {
 
     fn resize(&mut self, size: Size, _dpi: f32, window: &mut WindowHandle<'_>) {
         self.ui.set_rect(
+            WidgetId::new("bar"),
+            Rect::from_xywh(32.0, 8.0, 420.0, 26.0),
+        );
+        self.ui.set_rect(
             WidgetId::new("title"),
-            Rect::from_xywh(32.0, 28.0, size.width - 64.0, 40.0),
+            Rect::from_xywh(32.0, 44.0, size.width - 64.0, 40.0),
         );
         self.ui.set_rect(
             WidgetId::new("status"),
-            Rect::from_xywh(32.0, 76.0, size.width - 64.0, 28.0),
+            Rect::from_xywh(32.0, 92.0, size.width - 64.0, 28.0),
         );
         self.ui.set_rect(
             WidgetId::new("greet"),
-            Rect::from_xywh(32.0, 120.0, 160.0, 40.0),
+            Rect::from_xywh(32.0, 128.0, 160.0, 40.0),
         );
         self.ui.set_rect(
             WidgetId::new("input"),
-            Rect::from_xywh(32.0, 176.0, (size.width - 64.0).max(240.0), 40.0),
+            Rect::from_xywh(32.0, 184.0, (size.width - 64.0).max(240.0), 40.0),
         );
         self.ui.set_rect(
             WidgetId::new("menu"),
-            Rect::from_xywh(32.0, 216.0, 160.0, 40.0),
+            Rect::from_xywh(32.0, 224.0, 160.0, 40.0),
         );
         self.ui.set_rect(
             WidgetId::new("dialog"),
-            Rect::from_xywh(208.0, 216.0, 160.0, 40.0),
+            Rect::from_xywh(208.0, 224.0, 160.0, 40.0),
         );
         self.ui.set_rect(
             WidgetId::new("tall"),
-            Rect::from_xywh(384.0, 216.0, 160.0, 40.0),
+            Rect::from_xywh(384.0, 224.0, 160.0, 40.0),
         );
         window.invalidate_all();
     }
@@ -409,7 +435,7 @@ impl Host for App {
             // itself through `BAMBOO_UI_MENU_TIMEOUT_MS`.
             if !self.edit_menu_sent {
                 self.edit_menu_sent = true;
-                let pos = Point::new(100.0, 196.0);
+                let pos = Point::new(100.0, 204.0);
                 self.ui.pointer_down_with(
                     pos,
                     MouseButton::Right,
@@ -450,13 +476,41 @@ impl Host for App {
                 window.invalidate_all();
                 return;
             }
+            // The in-window `MenuBar` widget: a click on its first cell opens
+            // that top-level menu through the chrome path.
+            if !self.bar_menu_sent {
+                self.bar_menu_sent = true;
+                let pos = Point::new(52.0, 21.0);
+                self.ui.pointer_down_with(
+                    pos,
+                    MouseButton::Left,
+                    PointerModifiers::NONE,
+                    window,
+                );
+                self.ui.pointer_up_with(
+                    pos,
+                    MouseButton::Left,
+                    PointerModifiers::NONE,
+                    window,
+                );
+                window.invalidate_all();
+                return;
+            }
+            if self.menu_opens < 4 {
+                assert!(
+                    self.frames < limit + 300,
+                    "self-test: the menu bar menu never opened"
+                );
+                window.invalidate_all();
+                return;
+            }
             // Tooltip lifecycle: hover the greet button (its 450 ms dwell is
             // ~28 frames), confirm the popup shows, move away and confirm it
             // hides.
             if self.tooltip_hover_frame.is_none() {
                 self.tooltip_hover_frame = Some(self.frames);
                 self.ui
-                    .pointer_move(Point::new(112.0, 140.0), window);
+                    .pointer_move(Point::new(112.0, 148.0), window);
                 window.invalidate_all();
                 return;
             }
@@ -485,7 +539,7 @@ impl Host for App {
                     "self-test: the tooltip did not hide"
                 );
                 eprintln!(
-                    "linux self-test: painted {} frames (menu + edit menu + tall menu + dialog + tooltip lifecycle ok)",
+                    "linux self-test: painted {} frames (menu + edit menu + tall menu + bar menu + dialog + tooltip lifecycle ok)",
                     self.frames
                 );
                 window.request_close();
