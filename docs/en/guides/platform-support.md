@@ -37,7 +37,7 @@ cross-platform application compiles without `#[cfg]`.
 | UI Automation | yes | no | Tree building is shared; the provider is Windows only. |
 | AT-SPI | no | no | Planned (P5). |
 | IME composition | yes | no | Linux IME is planned via IBus/GTK IM module (P5). |
-| Drag and drop | yes (OLE) | drop target (XDND) | Linux accepts files/text dropped in; starting a drag from the window is not implemented. |
+| Drag and drop | yes (OLE) | yes (XDND) | Both directions: `text/uri-list` files or plain text, with a modal drag loop. `set_system_drag_enabled(false)` keeps the in-window session. |
 | Gamepad (XInput) | yes | yes (evdev) | Linux reads `/dev/input/event*`; needs the `input` group. |
 | `CustomBackend` (GPU present) | yes | no | Handles are exposed on both; only Windows presents. |
 | `--self-test` | full catalog (diagnostic) | 4-frame smoke | The Linux smoke is the Linux CI gate; Windows CI opens and closes normally. |
@@ -61,13 +61,16 @@ does nothing). The behavior is chosen to be harmless and predictable:
 | `open_menu`, `dismiss_menu`, `dismiss_context_menu`, `end_edit`, `a11y_refresh`, `a11y_focus`, `a11y_announce*`, `flush`, `resync_overlay` | no-op |
 
 Real on Linux as well: `copy_text` (X11 clipboard) and `raise` (restack); the
-whole hotkey API (window shortcuts, `XGrabKey` globals, capture); the XDND drop
-target (`drag_enter`/`drag_over`/`drag_drop`/`drag_leave` and `files_dropped`);
-`read_gamepad`; and `invalidations()`, which counts damage on both targets.
+whole hotkey API (window shortcuts, `XGrabKey` globals, capture); XDND in both
+directions (`start_drag` as source, `drag_enter`/`drag_over`/`drag_drop`/
+`drag_leave` and `files_dropped` as target); `read_gamepad`; and
+`invalidations()`, which counts damage on both targets.
 
 XDND delivers the payload only at drop time, so `drag_enter`/`drag_over` see an
 empty `DragData` of the offered kind (`Files` for `text/uri-list`, `Text`
-otherwise); `drag_drop` receives the decoded files/text.
+otherwise); `drag_drop` receives the decoded files/text. A drag started with
+`start_drag` runs a modal loop from the event loop (never inside a callback)
+and reports `Host::drag_finished`; Escape or 60 seconds cancels it.
 
 An application that needs the *result* of a Windows-only feature should gate
 that feature on the target, for example with `cfg!(windows)` around a tray
@@ -134,8 +137,7 @@ not a promise of parity with Win32:
 - IME via the **IBus/GTK IM module**.
 - Native menus and dialogs via **GTK / XDG portal**.
 - Tray/notifications (StatusNotifier), AT-SPI, and a Wayland host.
-- Starting a drag *from* a window (the XDND source half) and richer drag
-  payloads.
+- Richer drag payloads (XDND `DragData` carries text or files).
 - A built-in Vulkan presenter is re-evaluated only if an application asks; the
   current GPU story is the [`CustomBackend`](custom-backend.md) seam.
 

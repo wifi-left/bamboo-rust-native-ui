@@ -19,7 +19,7 @@ use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
     ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
-    GrabMode, ImageFormat, KeyButMask, ModMask, PropMode, SelectionNotifyEvent,
+    GrabMode, GrabStatus, ImageFormat, KeyButMask, ModMask, PropMode, SelectionNotifyEvent,
     SelectionRequestEvent, StackMode, Window, WindowClass, CLIENT_MESSAGE_EVENT,
 };
 use x11rb::protocol::Event;
@@ -239,6 +239,7 @@ struct XdndAtoms {
     uri_list: Atom,
     text_plain: Atom,
     utf8_plain: Atom,
+    targets: Atom,
 }
 
 impl XdndAtoms {
@@ -259,8 +260,52 @@ impl XdndAtoms {
             uri_list: intern(conn, b"text/uri-list")?,
             text_plain: intern(conn, b"text/plain")?,
             utf8_plain: intern(conn, b"text/plain;charset=utf-8")?,
+            targets: intern(conn, b"TARGETS")?,
         })
     }
+}
+
+/// Encode a URI path component: keep RFC 3986 unreserved characters and `/`,
+/// percent-encode every other byte (`%20` for a space, UTF-8 for non-ASCII).
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The `text/uri-list` payload for a file drag (one `file://` URI per line).
+fn build_uri_list(data: &DragData) -> String {
+    match data {
+        DragData::Files(paths) => {
+            let mut out = String::new();
+            for path in paths {
+                out.push_str("file://");
+                out.push_str(&percent_encode(&path.to_string_lossy()));
+                out.push_str("\r\n");
+            }
+            out
+        }
+        DragData::Text(text) => text.clone(),
+    }
+}
+
+/// State of a drag this window is the *source* of (XDND source half).
+struct DragOut {
+    /// Whether the payload is a file list (`text/uri-list`) rather than text.
+    uses_uri: bool,
+    /// The encoded `text/uri-list` payload (file drags).
+    uri_list: String,
+    /// The plain-text payload.
+    text: String,
+    target: Option<Window>,
+    accepted: bool,
+    action: DropEffect,
 }
 
 /// Decode `%XX` escapes in a URI path (UTF-8). Invalid escapes are kept
@@ -450,6 +495,9 @@ struct WindowState {
     xdnd_uri: bool,
     xdnd_over: bool,
     xdnd_pos: Point,
+    system_drag: bool,
+    pending_drag: Option<DragData>,
+    drag: Option<DragOut>,
     title: String,
     theme: ThemeSettings,
     dark: bool,
@@ -908,6 +956,326 @@ impl WindowState {
         let _ = self.conn.flush();
     }
 
+    // -----------------------------------------------------------------------
+    // XDND drag source
+    // -----------------------------------------------------------------------
+
+    /// Queue a drag (the source half). The modal XDND loop runs from the event
+    /// loop after the calling callback returns, so the host is never re-entered.
+    fn start_drag(&mut self, data: DragData) -> bool {
+        if !self.system_drag || data.is_empty() {
+            return false;
+        }
+        self.pending_drag = Some(data);
+        true
+    }
+
+    fn run_pending_drag(&mut self) {
+        let Some(data) = self.pending_drag.take() else {
+            return;
+        };
+        if !self.system_drag || data.is_empty() {
+            return;
+        }
+        let effect = self.run_drag(data);
+        let _ = self.with_host(|host, window| host.drag_finished(effect, window));
+    }
+
+    fn run_drag(&mut self, data: DragData) -> DropEffect {
+        let uses_uri = matches!(data, DragData::Files(_));
+        self.drag = Some(DragOut {
+            uses_uri,
+            uri_list: build_uri_list(&data),
+            text: data.as_text().unwrap_or_default().to_string(),
+            target: None,
+            accepted: false,
+            action: DropEffect::Copy,
+        });
+        let types = self.drag_types();
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            self.win,
+            self.xdnd.type_list,
+            AtomEnum::ATOM,
+            &types,
+        );
+        let _ = self
+            .conn
+            .set_selection_owner(self.win, self.xdnd.selection, 0u32);
+        let _ = self.conn.flush();
+        let mask = EventMask::POINTER_MOTION
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::KEY_PRESS;
+        let grabbed = self
+            .conn
+            .grab_pointer(
+                false,
+                self.win,
+                mask,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                0u32,
+                0u32,
+                0u32,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.status == GrabStatus::SUCCESS)
+            .unwrap_or(false);
+        if !grabbed {
+            self.end_drag_source();
+            return DropEffect::None;
+        }
+        if let Some(pointer) = self
+            .conn
+            .query_pointer(self.root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        {
+            // A drag without a held button would wait for a release that
+            // never comes (`start_drag` is normally queued from the press).
+            if !pointer.mask.contains(KeyButMask::BUTTON1) {
+                self.end_drag_source();
+                return DropEffect::None;
+            }
+            self.drag_motion(pointer.root_x, pointer.root_y);
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut effect = DropEffect::None;
+        while Instant::now() < deadline {
+            let Some(event) = self.wait_event(20) else {
+                continue;
+            };
+            match event {
+                Event::MotionNotify(motion) => self.drag_motion(motion.root_x, motion.root_y),
+                Event::ButtonRelease(_) => {
+                    let target = self.drag.as_ref().and_then(|drag| drag.target);
+                    if let Some(target) = target {
+                        let accepted = self
+                            .drag
+                            .as_ref()
+                            .map(|drag| drag.accepted)
+                            .unwrap_or(false);
+                        if accepted {
+                            self.send_xdnd_drop(target);
+                            effect = self.wait_drag_finished(target);
+                        } else {
+                            self.send_xdnd_leave(target);
+                        }
+                    }
+                    break;
+                }
+                Event::KeyPress(key) => {
+                    if self.keymap.keysym(key.detail, false, false) == 0xff1b {
+                        break;
+                    }
+                }
+                Event::SelectionRequest(request) => self.selection_request(request),
+                Event::ClientMessage(message) if message.format == 32 => {
+                    let data = message.data.as_data32();
+                    if message.type_ == self.xdnd.status {
+                        self.drag_status(data);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A target that saw no drop (Esc, timeout) is told the drag left.
+        if let Some(target) = self.drag.as_ref().and_then(|drag| drag.target) {
+            self.send_xdnd_leave(target);
+        }
+        self.end_drag_source();
+        // Events were consumed while the modal loop ran; repaint when it ends.
+        self.invalidate_all();
+        effect
+    }
+
+    fn wait_event(&mut self, timeout_ms: i32) -> Option<Event> {
+        if let Ok(Some(event)) = self.conn.poll_for_event() {
+            return Some(event);
+        }
+        let fd = self.conn.stream().as_raw_fd();
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut poll, 1, timeout_ms) } <= 0 {
+            return None;
+        }
+        self.conn.poll_for_event().ok().flatten()
+    }
+
+    fn drag_types(&self) -> Vec<Atom> {
+        match self.drag.as_ref() {
+            Some(drag) if drag.uses_uri => vec![self.xdnd.uri_list],
+            _ => vec![self.xdnd.utf8_plain, self.xdnd.text_plain],
+        }
+    }
+
+    fn drag_motion(&mut self, root_x: i16, root_y: i16) {
+        let target = self.window_at().filter(|window| *window != self.win);
+        let previous = self.drag.as_ref().and_then(|drag| drag.target);
+        if target != previous {
+            if let Some(window) = previous {
+                self.send_xdnd_leave(window);
+            }
+            if let Some(window) = target {
+                self.send_xdnd_enter(window);
+            }
+            if let Some(drag) = self.drag.as_mut() {
+                drag.target = target;
+                drag.accepted = false;
+                drag.action = DropEffect::Copy;
+            }
+        }
+        if target.is_some() {
+            self.send_xdnd_position(root_x, root_y);
+        }
+    }
+
+    /// The deepest window under the pointer that advertises `XdndAware`.
+    /// Frames are reparented and usually lack the property, so the descent
+    /// walks from the root down and then back up until one accepts.
+    fn window_at(&self) -> Option<Window> {
+        let mut path = Vec::new();
+        let mut current = self.root;
+        for _ in 0..32 {
+            let reply = self
+                .conn
+                .query_pointer(current)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())?;
+            if reply.child == 0 {
+                break;
+            }
+            path.push(reply.child);
+            current = reply.child;
+        }
+        for window in path.iter().rev() {
+            if self.has_xdnd_aware(*window) {
+                return Some(*window);
+            }
+        }
+        None
+    }
+
+    fn has_xdnd_aware(&self, window: Window) -> bool {
+        self.conn
+            .get_property(false, window, self.xdnd.aware, AtomEnum::ATOM, 0, 1)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.format == 32 && !reply.value.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn send_xdnd_enter(&self, target: Window) {
+        let types = self.drag_types();
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            self.win,
+            self.xdnd.type_list,
+            AtomEnum::ATOM,
+            &types,
+        );
+        let mut data = [0u32; 5];
+        data[0] = self.win;
+        data[1] = 5 << 24;
+        for (slot, atom) in data[2..5].iter_mut().zip(types.iter()) {
+            *slot = u32::from(*atom);
+        }
+        self.send_client_message(target, self.xdnd.enter, data);
+    }
+
+    fn send_xdnd_leave(&self, target: Window) {
+        let mut data = [0u32; 5];
+        data[0] = self.win;
+        self.send_client_message(target, self.xdnd.leave, data);
+    }
+
+    fn send_xdnd_position(&self, root_x: i16, root_y: i16) {
+        let Some(target) = self.drag.as_ref().and_then(|drag| drag.target) else {
+            return;
+        };
+        let action = self
+            .drag
+            .as_ref()
+            .map(|drag| if drag.accepted { drag.action } else { DropEffect::Copy })
+            .unwrap_or(DropEffect::Copy);
+        let mut data = [0u32; 5];
+        data[0] = self.win;
+        data[2] = pack_coords(root_x, root_y);
+        data[4] = u32::from(self.action_atom(action));
+        self.send_client_message(target, self.xdnd.position, data);
+    }
+
+    fn send_xdnd_drop(&self, target: Window) {
+        let mut data = [0u32; 5];
+        data[0] = self.win;
+        self.send_client_message(target, self.xdnd.drop, data);
+    }
+
+    fn drag_status(&mut self, data: [u32; 5]) {
+        let action = self.effect_from_atom(data[4]);
+        if let Some(drag) = self.drag.as_mut() {
+            if drag.target == Some(data[0] as Window) {
+                drag.accepted = data[1] & 1 != 0;
+                drag.action = action;
+            }
+        }
+    }
+
+    fn wait_drag_finished(&mut self, target: Window) -> DropEffect {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            let Some(event) = self.wait_event(20) else {
+                continue;
+            };
+            match event {
+                Event::ClientMessage(message) if message.format == 32 => {
+                    let data = message.data.as_data32();
+                    if message.type_ == self.xdnd.finished && data[0] == target {
+                        if let Some(drag) = self.drag.as_mut() {
+                            drag.target = None;
+                        }
+                        return if data[1] & 1 != 0 {
+                            self.effect_from_atom(data[2])
+                        } else {
+                            DropEffect::None
+                        };
+                    }
+                }
+                Event::SelectionRequest(request) => self.selection_request(request),
+                _ => {}
+            }
+        }
+        DropEffect::None
+    }
+
+    fn effect_from_atom(&self, atom: u32) -> DropEffect {
+        if atom == 0 {
+            DropEffect::None
+        } else if atom == u32::from(self.xdnd.action_copy) {
+            DropEffect::Copy
+        } else if atom == u32::from(self.xdnd.action_move) {
+            DropEffect::Move
+        } else if atom == u32::from(self.xdnd.action_link) {
+            DropEffect::Link
+        } else {
+            DropEffect::None
+        }
+    }
+
+    fn end_drag_source(&mut self) {
+        let _ = self.conn.ungrab_pointer(0u32);
+        let _ = self
+            .conn
+            .set_selection_owner(Window::from(0u32), self.xdnd.selection, 0u32);
+        let _ = self.conn.flush();
+        self.drag = None;
+    }
+
     fn paint(&mut self) -> io::Result<()> {
         if self.dirty.is_empty() {
             return Ok(());
@@ -1248,29 +1616,80 @@ impl WindowState {
     }
 
     fn selection_request(&mut self, request: SelectionRequestEvent) {
-        if request.selection != self.clipboard_atom || !self.selection_owned {
-            return;
-        }
         let property = if request.property == Atom::from(0u32) {
             request.target
         } else {
             request.property
         };
-        let supported = request.target == self.utf8_atom || request.target == AtomEnum::STRING.into();
-        if supported {
-            let type_ = if request.target == self.utf8_atom {
-                self.utf8_atom
-            } else {
-                AtomEnum::STRING.into()
+        let served = if request.selection == self.xdnd.selection {
+            let Some(drag) = self.drag.as_ref() else {
+                return;
             };
-            let _ = self.conn.change_property8(
-                PropMode::REPLACE,
-                request.requestor,
-                property,
-                type_,
-                self.clipboard.as_bytes(),
-            );
-        }
+            if request.target == self.xdnd.targets {
+                let types = if drag.uses_uri {
+                    vec![self.xdnd.uri_list]
+                } else {
+                    vec![self.xdnd.utf8_plain, self.xdnd.text_plain]
+                };
+                self.conn
+                    .change_property32(
+                        PropMode::REPLACE,
+                        request.requestor,
+                        property,
+                        AtomEnum::ATOM,
+                        &types,
+                    )
+                    .is_ok()
+            } else if drag.uses_uri && request.target == self.xdnd.uri_list {
+                self.conn
+                    .change_property8(
+                        PropMode::REPLACE,
+                        request.requestor,
+                        property,
+                        self.xdnd.uri_list,
+                        drag.uri_list.as_bytes(),
+                    )
+                    .is_ok()
+            } else if !drag.uses_uri
+                && (request.target == self.xdnd.utf8_plain
+                    || request.target == self.xdnd.text_plain)
+            {
+                self.conn
+                    .change_property8(
+                        PropMode::REPLACE,
+                        request.requestor,
+                        property,
+                        request.target,
+                        drag.text.as_bytes(),
+                    )
+                    .is_ok()
+            } else {
+                false
+            }
+        } else if request.selection == self.clipboard_atom && self.selection_owned {
+            let supported =
+                request.target == self.utf8_atom || request.target == AtomEnum::STRING.into();
+            if supported {
+                let type_ = if request.target == self.utf8_atom {
+                    self.utf8_atom
+                } else {
+                    AtomEnum::STRING.into()
+                };
+                self.conn
+                    .change_property8(
+                        PropMode::REPLACE,
+                        request.requestor,
+                        property,
+                        type_,
+                        self.clipboard.as_bytes(),
+                    )
+                    .is_ok()
+            } else {
+                false
+            }
+        } else {
+            return;
+        };
         let event = SelectionNotifyEvent {
             response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
             sequence: 0,
@@ -1278,7 +1697,7 @@ impl WindowState {
             requestor: request.requestor,
             selection: request.selection,
             target: request.target,
-            property: if supported { property } else { Atom::from(0u32) },
+            property: if served { property } else { Atom::from(0u32) },
         };
         let _ = self
             .conn
@@ -1404,17 +1823,25 @@ impl WindowHandle<'_> {
         self.state.size
     }
 
-    /// Not implemented on Linux yet: dropping files/folders *onto* the window
-    /// works through XDND (see [`crate::Host::drag_drop`] and
-    /// [`crate::Host::files_dropped`]), but starting a drag from this window
-    /// is not wired. Always `false`.
-    pub fn start_drag(&mut self, _data: crate::drag::DragData) -> bool {
-        false
+    /// Start a system drag carrying `data` (XDND source). The drag runs from
+    /// the event loop after the current callback returns, so the application
+    /// is never re-entered; `Host::drag_finished` reports the result. `false`
+    /// when the payload is empty or system drags are disabled
+    /// (`set_system_drag_enabled`).
+    pub fn start_drag(&mut self, data: crate::drag::DragData) -> bool {
+        UiHost::start_drag(self, data)
     }
 
-    pub fn set_system_drag_enabled(&mut self, _enabled: bool) {}
+    /// Enable or disable system (XDND) drags for this window. Automated runs
+    /// turn them off: a synthetic pointer has no real button release to end
+    /// the modal drag loop, so `Ui` keeps its in-window drag session instead.
+    pub fn set_system_drag_enabled(&mut self, enabled: bool) {
+        self.state.system_drag = enabled;
+    }
+
+    /// Whether system (XDND) drags are available and enabled.
     pub fn system_drag_enabled(&self) -> bool {
-        false
+        self.state.system_drag
     }
 
     /// X11 window id as an `isize` (diagnostics).
@@ -1831,6 +2258,10 @@ impl WindowHandle<'_> {
 }
 
 impl UiHost for WindowHandle<'_> {
+    fn start_drag(&mut self, data: DragData) -> bool {
+        self.state.start_drag(data)
+    }
+
     fn clipboard_text(&mut self) -> Option<String> {
         self.state.paste()
     }
@@ -2121,6 +2552,9 @@ impl WindowBuilder {
             xdnd_uri: false,
             xdnd_over: false,
             xdnd_pos: Point::default(),
+            system_drag: true,
+            pending_drag: None,
+            drag: None,
             title: self.title,
             theme: self.theme,
             dark: self.dark,
@@ -2146,6 +2580,7 @@ impl WindowBuilder {
                 state.handle(event);
             }
             state.fire_timers();
+            state.run_pending_drag();
             if !state.running {
                 break;
             }
@@ -2371,6 +2806,21 @@ mod tests {
         for (x, y) in [(10i16, 20i16), (-5, 4000), (0, 0), (i16::MAX, i16::MIN)] {
             assert_eq!(unpack_coords(pack_coords(x, y)), (x, y));
         }
+    }
+
+    #[test]
+    fn drag_uri_lists_percent_encode_paths() {
+        let data = DragData::files(["/home/me/a b.mp3", "/home/me/曲.flac"]);
+        assert_eq!(
+            build_uri_list(&data),
+            "file:///home/me/a%20b.mp3\r\nfile:///home/me/%E6%9B%B2.flac\r\n"
+        );
+    }
+
+    #[test]
+    fn text_drags_use_the_text_payload() {
+        assert_eq!(build_uri_list(&DragData::text("hello")), "hello");
+        assert_eq!(percent_encode("a-b_c.d~e/f"), "a-b_c.d~e/f");
     }
 }
 

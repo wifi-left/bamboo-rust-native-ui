@@ -19,8 +19,8 @@ and the source disagree, the source wins.
   surface. Menus, dialogs, tray, notifications, UI Automation and IME are
   Windows only; on Linux the same `WindowHandle` methods exist as documented
   stubs (neutral return values, no effect). Linux does implement global
-  (`XGrabKey`) and window hotkeys, the XDND drop target (files/text in; no
-  drag source), and evdev gamepads; AT-SPI and IME are still missing.
+  (`XGrabKey`) and window hotkeys, XDND drag and drop (source and target),
+  and evdev gamepads; AT-SPI and IME are still missing.
 - Messages: widgets return `Option<M>` from `input`, where `M` is the
   application's message enum. `ui.drain_messages()` yields `Vec<M>`.
 

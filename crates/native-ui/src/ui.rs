@@ -158,11 +158,12 @@ pub trait UiHost: Invalidator {
         false
     }
 
-    /// Start a **system** drag (OLE) carrying `data`. Called when a registered
-    /// drag source crosses the threshold. `WindowHandle` queues the drag and
-    /// starts it after the current callback returns (never re-entering the
-    /// application from inside `Ui`); a host without system drags returns
-    /// `false`, and the container falls back to its in-window session.
+    /// Start a **system** drag carrying `data` (OLE on Windows, XDND on
+    /// Linux). Called when a registered drag source crosses the threshold.
+    /// `WindowHandle` queues the drag and starts it after the current callback
+    /// returns (never re-entering the application from inside `Ui`); a host
+    /// without system drags returns `false`, and the container falls back to
+    /// its in-window session.
     fn start_drag(&mut self, _data: DragData) -> bool {
         false
     }

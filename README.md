@@ -42,7 +42,7 @@ framework keeps the opposite contract:
 - GDI default, Direct2D software/hardware backends.
 - Linux/X11 core: window host, BGRA software canvas + cosmic-text, MIT-SHM
   presentation (PutImage fallback), clipboard and painted text editors, global
-  (`XGrabKey`) and window hotkeys, the XDND drop target and evdev gamepads. The
+  (`XGrabKey`) and window hotkeys, XDND drag and drop, evdev gamepads. The
   native menus/dialogs/tray/UIA/IME remain Windows-only.
 - Application-provided GPU/Vulkan presenters through `custom-backend` (the
   standalone wgpu example lives in `examples/custom-backend-wgpu`; the main

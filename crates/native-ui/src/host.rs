@@ -222,8 +222,8 @@ pub trait Host {
 
     /// A drag this window started finished (dropped or cancelled). `effect` is
     /// what the receiving target reported. Clear the source widget's drag
-    /// state; the pointer release was consumed by OLE, so no `PointerUp`
-    /// follows.
+    /// state; the pointer release was consumed by the system drag (OLE/XDND),
+    /// so no `PointerUp` follows.
     fn drag_finished(&mut self, effect: DropEffect, window: &mut WindowHandle<'_>) {
         let _ = (effect, window);
     }

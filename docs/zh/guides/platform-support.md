@@ -35,7 +35,7 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 | UI Automation | 是 | 否 | 树构建共享；提供者仅 Windows。 |
 | AT-SPI | 否 | 否 | 计划中（P5）。 |
 | 输入法组合输入 | 是 | 否 | Linux 计划用 IBus/GTK IM module（P5）。 |
-| 拖放 | 是（OLE） | 拖入目标（XDND） | Linux 可接收拖入的文件/文本；从本窗口发起拖动尚未实现。 |
+| 拖放 | 是（OLE） | 是（XDND） | 双向：`text/uri-list` 文件或纯文本，拖动期间运行模态循环；`set_system_drag_enabled(false)` 保留窗口内会话。 |
 | 手柄（XInput） | 是 | 是（evdev） | Linux 读取 `/dev/input/event*`，需要 `input` 组权限。 |
 | `CustomBackend`（GPU 呈现） | 是 | 否 | 两端都暴露句柄；只有 Windows 呈现。 |
 | `--self-test` | 完整目录（诊断） | 4 帧冒烟 | Linux 冒烟是 Linux 的 CI 门槛；Windows CI 只做正常启动。 |
@@ -58,13 +58,15 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 | `open_menu`、`dismiss_menu`、`dismiss_context_menu`、`end_edit`、`a11y_refresh`、`a11y_focus`、`a11y_announce*`、`flush`、`resync_overlay` | 无操作 |
 
 在 Linux 上同样是真实实现的：`copy_text`（X11 剪贴板）与 `raise`（置顶）；
-完整热键 API（窗口快捷键、`XGrabKey` 全局热键、捕获）；XDND 拖入目标
-（`drag_enter`/`drag_over`/`drag_drop`/`drag_leave` 与 `files_dropped`）；
-`read_gamepad`；以及 `invalidations()`（两端都统计脏区）。
+完整热键 API（窗口快捷键、`XGrabKey` 全局热键、捕获）；XDND 双向拖放
+（`start_drag` 作为源；`drag_enter`/`drag_over`/`drag_drop`/`drag_leave` 与
+`files_dropped` 作为目标）；`read_gamepad`；以及 `invalidations()`（两端都
+统计脏区）。
 
 XDND 只在放下时才提供数据，因此 `drag_enter`/`drag_over` 看到的是对应类型的
 空 `DragData`（`text/uri-list` 为 `Files`，否则为 `Text`）；`drag_drop`
-收到解码后的文件/文本。
+收到解码后的文件/文本。由 `start_drag` 发起的拖动在事件循环里运行模态循环
+（绝不在回调内），结果通过 `Host::drag_finished` 报告；Esc 或 60 秒取消。
 
 如果应用依赖某个 Windows-only 能力的**结果**，请用 `cfg!(windows)` 之类的
 目标判断包住该功能，而不是依赖空桩的中性返回值。
@@ -126,7 +128,7 @@ Win32 逐条对齐的承诺：
 - 通过 **IBus/GTK IM module** 支持输入法。
 - 通过 **GTK / XDG portal** 支持原生菜单与对话框。
 - 托盘/通知（StatusNotifier）、AT-SPI 与 Wayland 宿主。
-- 从窗口**发起**拖动（XDND 的 source 半边）与更丰富的拖放负载。
+- 更丰富的拖放负载（XDND 的 `DragData` 只有文本或文件）。
 - 内置 Vulkan 呈现只在应用明确提出时重新评估；当前的 GPU 方案是
   [`CustomBackend`](custom-backend.md) 接口。
 
