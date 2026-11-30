@@ -14,7 +14,8 @@
   UI Automation 与 IME 仅限 Windows；在 Linux 上同名 `WindowHandle` 方法是有
   文档的空桩（中性返回值、无效果）。Linux 已实现全局（`XGrabKey`）与窗口
   热键、XDND 双向拖放、托盘图标（StatusNotifier + DBusMenu）、D-Bus 桌面
-  通知与 evdev 手柄；AT-SPI 与输入法仍缺。
+  通知、基础 AT-SPI 树（Accessible/Component/Action/Value；尚无事件与
+  `Text`）与 evdev 手柄；输入法仍缺。
 - 消息：控件从 `input` 返回 `Option<M>`，其中 `M` 是应用的消息枚举。`ui.drain_messages()` 产出 `Vec<M>`。
 
 ## Crate 与依赖

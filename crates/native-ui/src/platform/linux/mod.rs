@@ -49,9 +49,11 @@ use crate::WidgetId;
 
 use super::RunResult;
 
+mod a11y_bus;
 mod notifications;
 mod status_notifier;
 
+use a11y_bus::A11yBus;
 use notifications::{Notifications, Urgency};
 use status_notifier::StatusNotifier;
 
@@ -520,6 +522,9 @@ struct WindowState {
     /// Read end of the self-pipe the D-Bus threads write when they queue an
     /// event for the UI thread.
     wake_read: UnixStream,
+    a11y: A11yBus,
+    a11y_dirty: bool,
+    a11y_wake_read: UnixStream,
     app_id: Option<String>,
     title: String,
     theme: ThemeSettings,
@@ -615,6 +620,42 @@ impl WindowState {
         self.drain_wake();
         for event in self.tray.drain() {
             let _ = self.with_host(|host, window| host.tray_event(event, window));
+        }
+    }
+
+    /// Rebuild the AT-SPI tree from a fresh `Host::a11y_nodes` snapshot. Runs
+    /// outside callbacks because it borrows the host.
+    fn refresh_a11y(&mut self) {
+        if !self.a11y_dirty || !self.a11y.active() {
+            return;
+        }
+        self.a11y_dirty = false;
+        let Some(nodes) = self.with_host(|host, _| host.a11y_nodes()) else {
+            return;
+        };
+        let origin = self
+            .conn
+            .translate_coordinates(self.win, self.root, 0, 0)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| (reply.dst_x as f64, reply.dst_y as f64))
+            .unwrap_or((0.0, 0.0));
+        let scale = self.scale() as f64;
+        let size = (self.size.width as f64, self.size.height as f64);
+        let title = self.title.clone();
+        self.a11y.refresh(nodes, scale, origin, size, title);
+    }
+
+    /// Deliver queued AT-SPI actions on the UI thread.
+    fn dispatch_a11y_actions(&mut self) {
+        let mut buffer = [0u8; 64];
+        while let Ok(read) = self.a11y_wake_read.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+        }
+        for action in self.a11y.drain() {
+            let _ = self.with_host(|host, window| host.a11y_action(action, window));
         }
     }
 
@@ -2214,11 +2255,25 @@ impl WindowHandle<'_> {
     /// No-op on Linux: there is no native editor to commit.
     pub fn end_edit(&mut self) {}
 
-    /// No-op on Linux: the UI Automation tree is Windows only (AT-SPI is P5).
-    pub fn a11y_refresh(&mut self) {}
+    /// Mark the AT-SPI tree stale. The event loop rebuilds it from
+    /// `Host::a11y_nodes` after the current callback returns. A no-op when no
+    /// accessibility bus is available.
+    pub fn a11y_refresh(&mut self) {
+        if self.state.a11y.active() {
+            self.state.a11y_dirty = true;
+        }
+    }
 
-    /// No-op on Linux (AT-SPI is P5).
-    pub fn a11y_focus(&mut self, _id: Option<WidgetId>) {}
+    /// Mark the AT-SPI tree stale so the focused state is re-read. Focus
+    /// change events are not emitted yet.
+    pub fn a11y_focus(&mut self, _id: Option<WidgetId>) {
+        if self.state.a11y.active() {
+            self.state.a11y_dirty = true;
+        }
+    }
+
+    /// No-op on Linux: AT-SPI announcements need the event stream, which is
+    /// not implemented yet.
 
     /// No-op on Linux (AT-SPI is P5).
     pub fn a11y_announce(&mut self, _text: impl Into<String>) {}
@@ -2607,6 +2662,14 @@ impl WindowBuilder {
         let (wake_read, wake_write) = UnixStream::pair().map_err(io_other)?;
         let _ = wake_read.set_nonblocking(true);
         let _ = wake_write.set_nonblocking(true);
+        let (a11y_wake_read, a11y_wake_write) = UnixStream::pair().map_err(io_other)?;
+        let _ = a11y_wake_read.set_nonblocking(true);
+        let _ = a11y_wake_write.set_nonblocking(true);
+        let a11y = A11yBus::start(
+            a11y_wake_write,
+            self.app_id.clone().unwrap_or_default(),
+            self.title.clone(),
+        );
         let state = WindowState {
             conn,
             win,
@@ -2662,6 +2725,9 @@ impl WindowBuilder {
             notifications: Notifications::default(),
             tray: StatusNotifier::new(wake_write),
             wake_read,
+            a11y,
+            a11y_dirty: false,
+            a11y_wake_read,
             app_id: self.app_id,
             title: self.title,
             theme: self.theme,
@@ -2689,6 +2755,8 @@ impl WindowBuilder {
             state.fire_timers();
             state.run_pending_drag();
             state.dispatch_tray_events();
+            state.refresh_a11y();
+            state.dispatch_a11y_actions();
             if !state.running {
                 break;
             }
@@ -2703,6 +2771,7 @@ impl WindowBuilder {
                 .unwrap_or(-1);
             let x11 = state.conn.stream().as_raw_fd();
             let wake = state.wake_read.as_raw_fd();
+            let a11y = state.a11y_wake_read.as_raw_fd();
             let mut fds = [
                 libc::pollfd {
                     fd: x11,
@@ -2711,6 +2780,11 @@ impl WindowBuilder {
                 },
                 libc::pollfd {
                     fd: wake,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: a11y,
                     events: libc::POLLIN,
                     revents: 0,
                 },

@@ -7,9 +7,9 @@
 Windows is the complete target. Linux (Ubuntu 24.04, X11) is a working host
 for the container, the widgets, the painter and the software canvas; the
 platform-integrated surfaces that need a desktop shell — native menus, dialogs,
-UI Automation, IME — are Windows only and stubbed on Linux so a
-cross-platform application compiles without `#[cfg]`. Tray icons (with their
-menus) and desktop notifications work on both.
+IME — are Windows only and stubbed on Linux so a cross-platform application
+compiles without `#[cfg]`. Tray icons (with their menus), desktop notifications
+and a basic AT-SPI accessibility tree work on both.
 
 ## At a glance
 
@@ -36,8 +36,8 @@ menus) and desktop notifications work on both.
 | Notifications / balloons | yes | yes (freedesktop) | `notify`/`show_tray_balloon` post an `org.freedesktop.Notifications` message; needs a session bus and a notification daemon. |
 | Global hotkeys | yes (`RegisterHotKey`) | yes (`XGrabKey`) | `register_hotkey` returns `false` when the chord has no keycode or another client owns it. |
 | Window shortcuts | yes | yes | Same chord matching and `menu_bar_command` routing. |
-| UI Automation | yes | no | Tree building is shared; the provider is Windows only. |
-| AT-SPI | no | no | Planned (P5). |
+| UI Automation | yes | no | Windows provider; Linux exposes the same tree through AT-SPI. |
+| AT-SPI | no | yes (basic) | Root + node Accessible/Component/Action/Value served over the a11y bus; actions arrive as `Host::a11y_action`. No events, `Text` or cache interface yet. |
 | IME composition | yes | no | Linux IME is planned via IBus/GTK IM module (P5). |
 | Drag and drop | yes (OLE) | yes (XDND) | Both directions: `text/uri-list` files or plain text, with a modal drag loop. `set_system_drag_enabled(false)` keeps the in-window session. |
 | Gamepad (XInput) | yes | yes (evdev) | Linux reads `/dev/input/event*`; needs the `input` group. |
@@ -59,7 +59,7 @@ nothing). The behavior is chosen to be harmless and predictable:
 | `menu_click`, `register_notification_shortcut`, `edit_open_menu` | `false` |
 | `show_dialog`, `show_color_window` | `DialogId(0)`; no `Host::dialog_finished` follows |
 | `set_menu_bar`, `edit_menu_bar` | the model is stored and read back by `menu_bar()`; no native bar is drawn |
-| `open_menu`, `dismiss_menu`, `dismiss_context_menu`, `end_edit`, `a11y_refresh`, `a11y_focus`, `a11y_announce*`, `flush`, `resync_overlay` | no-op |
+| `open_menu`, `dismiss_menu`, `dismiss_context_menu`, `end_edit`, `a11y_announce*`, `flush`, `resync_overlay` | no-op |
 
 Real on Linux as well: `copy_text` (X11 clipboard) and `raise` (restack); the
 whole hotkey API (window shortcuts, `XGrabKey` globals, capture); XDND in both
@@ -70,10 +70,12 @@ directions (`start_drag` as source, `drag_enter`/`drag_over`/`drag_drop`/
 `MiddleClick`/`RightClick`, and the icon menu served as a DBusMenu whose
 selections arrive as `TrayEvent::Command`); desktop notifications
 (`notify`/`show_tray_balloon*`, a `group:tag` replaces the previous
-notification); `read_gamepad`; and `invalidations()`, which counts damage on
-both targets. Notifications and tray icons need a D-Bus session (and a
-status-notifier watcher for the tray); without one `notify` reports `Failed`,
-`set_tray_icon_at` returns `false` and `tray_icon_visible` is `false`.
+notification); AT-SPI (`a11y_refresh`/`a11y_focus` publish the tree and
+`Host::a11y_action` receives invoke/toggle/select/focus/set-value); `read_gamepad`; and
+`invalidations()`, which counts damage on both targets. Notifications and tray
+icons need a D-Bus session (and a status-notifier watcher for the tray); AT-SPI
+needs the accessibility bus from `AT_SPI_BUS_ADDRESS` or `org.a11y.Bus`. When
+one is missing the matching calls report `Failed`/`false` or do nothing.
 `register_notification_shortcut` stays a Windows AppUserModelID concept.
 
 XDND delivers the payload only at drop time, so `drag_enter`/`drag_over` see an
@@ -146,7 +148,7 @@ not a promise of parity with Win32:
 
 - IME via the **IBus/GTK IM module**.
 - Native menus and dialogs via **GTK / XDG portal**.
-- AT-SPI and a Wayland host.
+- AT-SPI events, the `Text` and cache interfaces, and a Wayland host.
 - Richer drag payloads (XDND `DragData` carries text or files).
 - A built-in Vulkan presenter is re-evaluated only if an application asks; the
   current GPU story is the [`CustomBackend`](custom-backend.md) seam.

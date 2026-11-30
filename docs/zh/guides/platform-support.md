@@ -5,8 +5,9 @@
 
 Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容器、控件、
 绘制器与软件画布都可用；需要桌面外壳的平台集成能力——原生菜单、对话框、
-UI Automation、输入法——仅限 Windows，并在 Linux 上提供空桩，使跨平台应用
-无需到处写 `#[cfg]`。托盘图标（含菜单）与桌面通知在两个平台都可用。
+输入法——仅限 Windows，并在 Linux 上提供空桩，使跨平台应用无需到处写
+`#[cfg]`。托盘图标（含菜单）、桌面通知与基础 AT-SPI 无障碍树在两个平台都
+可用。
 
 ## 一览
 
@@ -33,8 +34,8 @@ UI Automation、输入法——仅限 Windows，并在 Linux 上提供空桩，�
 | 通知/气泡 | 是 | 是（freedesktop） | `notify`/`show_tray_balloon` 发送 `org.freedesktop.Notifications` 消息；需要会话总线与通知守护进程。 |
 | 全局热键 | 是（`RegisterHotKey`） | 是（`XGrabKey`） | 无对应 keycode 或已被其他客户端占用时 `register_hotkey` 返回 `false`。 |
 | 窗口快捷键 | 是 | 是 | 相同的按键匹配与 `menu_bar_command` 路由。 |
-| UI Automation | 是 | 否 | 树构建共享；提供者仅 Windows。 |
-| AT-SPI | 否 | 否 | 计划中（P5）。 |
+| UI Automation | 是 | 否 | Windows 提供者；Linux 通过 AT-SPI 暴露同一棵树。 |
+| AT-SPI | 否 | 是（基础） | 在无障碍总线上提供根/节点的 Accessible/Component/Action/Value；动作以 `Host::a11y_action` 到达。尚无事件、`Text` 与 cache 接口。 |
 | 输入法组合输入 | 是 | 否 | Linux 计划用 IBus/GTK IM module（P5）。 |
 | 拖放 | 是（OLE） | 是（XDND） | 双向：`text/uri-list` 文件或纯文本，拖动期间运行模态循环；`set_system_drag_enabled(false)` 保留窗口内会话。 |
 | 手柄（XInput） | 是 | 是（evdev） | Linux 读取 `/dev/input/event*`，需要 `input` 组权限。 |
@@ -55,7 +56,7 @@ UI Automation、输入法——仅限 Windows，并在 Linux 上提供空桩，�
 | `menu_click`、`register_notification_shortcut`、`edit_open_menu` | `false` |
 | `show_dialog`、`show_color_window` | `DialogId(0)`；不会触发 `Host::dialog_finished` |
 | `set_menu_bar`、`edit_menu_bar` | 保存模型，`menu_bar()` 可读回；不绘制原生菜单栏 |
-| `open_menu`、`dismiss_menu`、`dismiss_context_menu`、`end_edit`、`a11y_refresh`、`a11y_focus`、`a11y_announce*`、`flush`、`resync_overlay` | 无操作 |
+| `open_menu`、`dismiss_menu`、`dismiss_context_menu`、`end_edit`、`a11y_announce*`、`flush`、`resync_overlay` | 无操作 |
 
 在 Linux 上同样是真实实现的：`copy_text`（X11 剪贴板）与 `raise`（置顶）；
 完整热键 API（窗口快捷键、`XGrabKey` 全局热键、捕获）；XDND 双向拖放
@@ -65,11 +66,13 @@ UI Automation、输入法——仅限 Windows，并在 Linux 上提供空桩，�
 映射为 `TrayAction::Click`/`MiddleClick`/`RightClick`，图标菜单以 DBusMenu
 提供、选择以 `TrayEvent::Command` 到达）；桌面通知
 （`notify`/`show_tray_balloon*`，同一 `group:tag` 会替换上一条通知）；
-`read_gamepad`；以及 `invalidations()`（两端都统计脏区）。通知与托盘图标
-需要 D-Bus 会话（托盘还需要 status-notifier watcher）；没有时 `notify`
-报告 `Failed`、`set_tray_icon_at` 返回 `false`、`tray_icon_visible` 为
-`false`。`register_notification_shortcut` 仍是 Windows 的 AppUserModelID
-概念。
+AT-SPI（`a11y_refresh`/`a11y_focus` 发布树，`Host::a11y_action` 收到
+invoke/toggle/select/focus/set-value）；`read_gamepad`；以及
+`invalidations()`（两端都统计脏区）。通知与托盘图标需要 D-Bus 会话（托盘
+还需要 status-notifier watcher）；AT-SPI 需要来自 `AT_SPI_BUS_ADDRESS` 或
+`org.a11y.Bus` 的无障碍总线。缺少时对应调用分别报告 `Failed`/`false`
+或无操作。`register_notification_shortcut` 仍是 Windows 的
+AppUserModelID 概念。
 
 XDND 只在放下时才提供数据，因此 `drag_enter`/`drag_over` 看到的是对应类型的
 空 `DragData`（`text/uri-list` 为 `Files`，否则为 `Text`）；`drag_drop`
@@ -135,7 +138,7 @@ Win32 逐条对齐的承诺：
 
 - 通过 **IBus/GTK IM module** 支持输入法。
 - 通过 **GTK / XDG portal** 支持原生菜单与对话框。
-- AT-SPI 与 Wayland 宿主。
+- AT-SPI 事件、`Text`/cache 接口，以及 Wayland 宿主。
 - 更丰富的拖放负载（XDND 的 `DragData` 只有文本或文件）。
 - 内置 Vulkan 呈现只在应用明确提出时重新评估；当前的 GPU 方案是
   [`CustomBackend`](custom-backend.md) 接口。
