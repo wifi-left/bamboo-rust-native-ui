@@ -31,6 +31,7 @@ enum Msg {
     Text(String),
     Menu,
     Dialog,
+    TallMenu,
 }
 
 struct App {
@@ -51,6 +52,8 @@ struct App {
     file_finished: bool,
     /// Edit-menu smoke: a synthetic secondary click on the field.
     edit_menu_sent: bool,
+    /// Tall-menu smoke: a 40-row menu clamped to the work area.
+    tall_menu_sent: bool,
     /// Tooltip smoke: the synthetic hover starts after the edit menu closes.
     tooltip_hover_frame: Option<u32>,
     tooltip_seen_at: Option<u32>,
@@ -66,6 +69,16 @@ fn demo_menu() -> Menu {
             Menu::new().item(3, "复制链接").disabled_item(4, "属性"),
         )
         .item(5, "退出(&Q)")
+}
+
+/// A menu taller than the screen: the popup clamps to the work area, shows
+/// scroll indicators and scrolls with the wheel or keyboard.
+fn tall_menu() -> Menu {
+    let mut menu = Menu::new();
+    for index in 1..=40 {
+        menu = menu.item(index, format!("Item {index}"));
+    }
+    menu
 }
 
 fn context_menu() -> Menu {
@@ -90,6 +103,7 @@ impl App {
         ui.add(TextEdit::new("input", "type here", Msg::Text).painted());
         ui.add(Button::new("menu", "Open menu", Msg::Menu));
         ui.add(Button::new("dialog", "Open dialog", Msg::Dialog));
+        ui.add(Button::new("tall", "Tall menu", Msg::TallMenu));
         ui.set_context_menu(WidgetId::new("greet"), Some(context_menu()));
         Self {
             ui,
@@ -105,6 +119,7 @@ impl App {
             file_id: None,
             file_finished: false,
             edit_menu_sent: false,
+            tall_menu_sent: false,
             tooltip_hover_frame: None,
             tooltip_seen_at: None,
         }
@@ -122,7 +137,7 @@ impl App {
             Msg::Text(text) => {
                 self.ui.set_label(WidgetId::new("status"), format!("Text: {text}"));
             }
-            Msg::Menu | Msg::Dialog => {
+            Msg::Menu | Msg::Dialog | Msg::TallMenu => {
                 // Handled where the window is available.
             }
         }
@@ -134,6 +149,15 @@ impl App {
             demo_menu(),
             Point::new(32.0, 256.0),
             Some(Rect::from_xywh(32.0, 216.0, 160.0, 40.0)),
+        );
+    }
+
+    fn show_tall_menu(&mut self, window: &mut WindowHandle<'_>) {
+        window.open_menu(
+            WidgetId::new("tall"),
+            tall_menu(),
+            Point::new(384.0, 400.0),
+            Some(Rect::from_xywh(384.0, 216.0, 160.0, 40.0)),
         );
     }
 
@@ -189,6 +213,10 @@ impl Host for App {
             WidgetId::new("dialog"),
             Rect::from_xywh(208.0, 216.0, 160.0, 40.0),
         );
+        self.ui.set_rect(
+            WidgetId::new("tall"),
+            Rect::from_xywh(384.0, 216.0, 160.0, 40.0),
+        );
         window.invalidate_all();
     }
 
@@ -213,6 +241,7 @@ impl Host for App {
             match message {
                 Msg::Menu => self.show_menu(window),
                 Msg::Dialog => self.show_dialog(window),
+                Msg::TallMenu => self.show_tall_menu(window),
                 other => self.apply(other),
             }
         }
@@ -404,6 +433,23 @@ impl Host for App {
                 window.invalidate_all();
                 return;
             }
+            // A menu taller than the screen: the popup must open clamped to
+            // the work area (scroll indicators, wheel/keyboard scrolling) and
+            // close through the same timeout.
+            if !self.tall_menu_sent {
+                self.tall_menu_sent = true;
+                self.show_tall_menu(window);
+                window.invalidate_all();
+                return;
+            }
+            if self.menu_opens < 3 {
+                assert!(
+                    self.frames < limit + 300,
+                    "self-test: the tall menu never opened"
+                );
+                window.invalidate_all();
+                return;
+            }
             // Tooltip lifecycle: hover the greet button (its 450 ms dwell is
             // ~28 frames), confirm the popup shows, move away and confirm it
             // hides.
@@ -439,7 +485,7 @@ impl Host for App {
                     "self-test: the tooltip did not hide"
                 );
                 eprintln!(
-                    "linux self-test: painted {} frames (menu + edit menu + dialog + tooltip lifecycle ok)",
+                    "linux self-test: painted {} frames (menu + edit menu + tall menu + dialog + tooltip lifecycle ok)",
                     self.frames
                 );
                 window.request_close();

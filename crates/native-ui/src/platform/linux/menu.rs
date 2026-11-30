@@ -46,6 +46,10 @@ const ROW_PAD_Y: f32 = 5.0;
 const SEPARATOR_H: f32 = 9.0;
 const HIGHLIGHT_INSET: f32 = 2.0;
 const PANEL_OVERLAP: i32 = 2;
+/// Free space kept above and below a scrolled panel inside the work area.
+const VIEWPORT_EDGE: i32 = 4;
+/// Height of the scroll-indicator band at a truncated panel's top/bottom.
+const ARROW_BAND: f32 = 13.0;
 
 /// A menu the application asked to open. Anchors are client DIPs; the host
 /// converts them to screen pixels when the popup opens.
@@ -202,6 +206,97 @@ fn row_at(layout: &PanelLayout, point: Point) -> Option<usize> {
         .rows
         .iter()
         .position(|row| row.rect.contains_point(point))
+}
+
+/// Prefix typed while a menu is open; the buffer expires after 700 ms.
+#[derive(Default)]
+struct TypeAhead {
+    text: String,
+    at: Option<Instant>,
+}
+
+impl TypeAhead {
+    fn push(&mut self, ch: char) -> &str {
+        let now = Instant::now();
+        match self.at {
+            Some(at) if now.duration_since(at) < Duration::from_millis(700) => self.text.push(ch),
+            _ => {
+                self.text.clear();
+                self.text.push(ch);
+            }
+        }
+        self.at = Some(now);
+        &self.text
+    }
+
+    fn reset(&mut self) {
+        self.text.clear();
+        self.at = None;
+    }
+}
+
+/// The next enabled row whose visible label starts with `text` (case
+/// insensitive), cycling forward from `from`.
+fn type_ahead(
+    menu: &Menu,
+    layout: &PanelLayout,
+    from: Option<usize>,
+    text: &str,
+) -> Option<usize> {
+    let needle = text.to_lowercase();
+    if needle.is_empty() || layout.rows.is_empty() {
+        return None;
+    }
+    let count = layout.rows.len();
+    let start = from.map(|row| row + 1).unwrap_or(0);
+    for step in 0..count {
+        let row = (start + step) % count;
+        if !enabled_row(menu, layout, row) {
+            continue;
+        }
+        let label = match &menu.entries()[layout.rows[row].entry] {
+            MenuEntry::Item(item) => item.label(),
+            MenuEntry::Submenu(submenu) => submenu.label(),
+            MenuEntry::Separator => continue,
+        };
+        if display_label(label).to_lowercase().starts_with(&needle) {
+            return Some(row);
+        }
+    }
+    // A single character also matches the item's `&` access key, the way
+    // pressing an access key in a native menu moves to its item.
+    let mut wanted = needle.chars();
+    if wanted.next().is_none() || wanted.next().is_some() {
+        return None;
+    }
+    let access = needle.chars().next()?;
+    for step in 0..count {
+        let row = (start + step) % count;
+        if !enabled_row(menu, layout, row) {
+            continue;
+        }
+        let label = match &menu.entries()[layout.rows[row].entry] {
+            MenuEntry::Item(item) => item.label(),
+            MenuEntry::Submenu(submenu) => submenu.label(),
+            MenuEntry::Separator => continue,
+        };
+        if mnemonic(label).map(|key| key.to_ascii_lowercase()) == Some(access) {
+            return Some(row);
+        }
+    }
+    None
+}
+
+/// The scroll offset that makes `row_top..row_bottom` visible inside a
+/// `viewport` scrolled by `scroll` (unchanged when it already is).
+fn scroll_target(row_top: f32, row_bottom: f32, scroll: f32, viewport: f32) -> f32 {
+    if row_top < scroll {
+        row_top
+    } else if row_bottom > scroll + viewport {
+        row_bottom - viewport
+    } else {
+        scroll
+    }
 }
 
 /// The first row a keyboard or a freshly opened submenu can highlight: skip
@@ -398,9 +493,11 @@ pub(crate) fn paint_panel(
     menu: &Menu,
     layout: &PanelLayout,
     highlighted: Option<usize>,
+    scroll: f32,
+    viewport: f32,
 ) {
     let palette = painter.palette();
-    let full = Rect::from_size(layout.size);
+    let full = Rect::from_xywh(0.0, 0.0, layout.size.width, viewport);
     canvas.fill_rect(full, palette.card);
     // A one-DIP border keeps the panel readable over any page content.
     canvas.fill_rect(Rect::new(0.0, 0.0, full.right, 1.0), palette.divider);
@@ -415,7 +512,30 @@ pub(crate) fn paint_panel(
     );
 
     for (row_index, _) in layout.rows.iter().enumerate() {
-        paint_row(canvas, painter, menu, layout, row_index, highlighted);
+        paint_row(
+            canvas,
+            painter,
+            menu,
+            layout,
+            row_index,
+            highlighted,
+            scroll,
+            viewport,
+        );
+    }
+    // A menu taller than the work area scrolls: show which direction has
+    // more content (the wheel and the keyboard both scroll).
+    let body = painter.body().clone();
+    let scroll_max = (layout.size.height - viewport).max(0.0);
+    if scroll > 0.5 {
+        let band = Rect::new(0.0, 1.0, full.right, ARROW_BAND);
+        canvas.fill_rect(band, palette.card);
+        canvas.text(band, "▴", &body, TextAlign::Center, palette.muted);
+    }
+    if scroll < scroll_max - 0.5 {
+        let band = Rect::new(0.0, full.bottom - ARROW_BAND, full.right, full.bottom - 1.0);
+        canvas.fill_rect(band, palette.card);
+        canvas.text(band, "▾", &body, TextAlign::Center, palette.muted);
     }
 }
 
@@ -430,26 +550,37 @@ pub(crate) fn paint_row(
     layout: &PanelLayout,
     row_index: usize,
     highlighted: Option<usize>,
+    scroll: f32,
+    viewport: f32,
 ) {
     let palette = painter.palette();
     let body = painter.body().clone();
     let small = painter.small().clone();
-    let full = Rect::from_size(layout.size);
+    let width = layout.size.width;
     let Some(row) = layout.rows.get(row_index) else {
         return;
     };
+    let rect = Rect::new(
+        row.rect.left,
+        row.rect.top - scroll,
+        row.rect.right,
+        row.rect.bottom - scroll,
+    );
+    if rect.bottom <= 0.0 || rect.top >= viewport {
+        return;
+    }
     let entry = &menu.entries()[row.entry];
-    canvas.fill_rect(row.rect, palette.card);
+    canvas.fill_rect(rect, palette.card);
     if matches!(entry, MenuEntry::Separator) {
-        let y = (row.rect.top + row.rect.bottom) / 2.0;
+        let y = (rect.top + rect.bottom) / 2.0;
         canvas.fill_rect(
-            Rect::new(PAD_X, y, full.right - PAD_X, y + 1.0),
+            Rect::new(PAD_X, y, width - PAD_X, y + 1.0),
             palette.divider,
         );
         return;
     }
     if highlighted == Some(row_index) {
-        canvas.fill_rect(row.rect, palette.row_hover);
+        canvas.fill_rect(rect, palette.row_hover);
     }
     let text_color = match entry {
         MenuEntry::Item(item) if item.is_disabled() => palette.text_disabled,
@@ -469,7 +600,7 @@ pub(crate) fn paint_row(
     };
     if checked {
         canvas.text(
-            Rect::new(PAD_X, row.rect.top, PAD_X + CHECK_W, row.rect.bottom),
+            Rect::new(PAD_X, rect.top, PAD_X + CHECK_W, rect.bottom),
             "✓",
             &body,
             TextAlign::Center,
@@ -477,9 +608,9 @@ pub(crate) fn paint_row(
         );
     }
     if let Some(icon) = icon {
-        let side = (row.rect.height() - 8.0).clamp(8.0, 18.0);
+        let side = (rect.height() - 8.0).clamp(8.0, 18.0);
         let x = PAD_X + (CHECK_W - side) / 2.0;
-        let y = row.rect.top + (row.rect.height() - side) / 2.0;
+        let y = rect.top + (rect.height() - side) / 2.0;
         canvas.image(
             Rect::from_xywh(x, y, side, side),
             false,
@@ -496,10 +627,10 @@ pub(crate) fn paint_row(
     } else if shortcut.is_some() {
         layout.shortcut_left - 8.0
     } else {
-        full.right - PAD_X
+        width - PAD_X
     };
     canvas.text(
-        Rect::new(layout.label_x, row.rect.top, label_right, row.rect.bottom),
+        Rect::new(layout.label_x, rect.top, label_right, rect.bottom),
         &display_label(label),
         &body,
         TextAlign::Left,
@@ -509,9 +640,9 @@ pub(crate) fn paint_row(
         canvas.text(
             Rect::new(
                 layout.shortcut_left,
-                row.rect.top,
+                rect.top,
                 layout.shortcut_right,
-                row.rect.bottom,
+                rect.bottom,
             ),
             shortcut,
             &small,
@@ -523,9 +654,9 @@ pub(crate) fn paint_row(
         canvas.text(
             Rect::new(
                 layout.arrow_x,
-                row.rect.top,
-                full.right - PAD_X + 6.0,
-                row.rect.bottom,
+                rect.top,
+                width - PAD_X + 6.0,
+                rect.bottom,
             ),
             "▸",
             &body,
@@ -563,6 +694,10 @@ struct Popup {
     /// Entry indices from the root menu to this panel's menu.
     path: Vec<usize>,
     highlighted: Option<usize>,
+    /// Visible height in DIPs; a menu taller than the work area scrolls.
+    viewport: f32,
+    /// Scroll offset in DIPs (0 when the whole menu fits).
+    scroll: f32,
 }
 
 impl Popup {
@@ -579,6 +714,22 @@ impl Popup {
             (y - self.origin.1) as f32 / scale,
         )
     }
+
+    /// The largest scroll offset (0 when the menu fits).
+    fn scroll_max(&self) -> f32 {
+        (self.layout.size.height - self.viewport).max(0.0)
+    }
+
+    /// A point in the panel's window mapped into the unscrolled layout.
+    fn layout_point(&self, x: i32, y: i32, scale: f32) -> Point {
+        let local = self.local(x, y, scale);
+        Point::new(local.x, local.y + self.scroll)
+    }
+}
+
+/// The tallest viewport the work area allows, in DIPs.
+fn max_viewport(bounds: (i32, i32, i32, i32), scale: f32) -> f32 {
+    ((bounds.3 - VIEWPORT_EDGE * 2).max(ROW_MIN_H as i32) as f32) / scale
 }
 
 /// What a key press does to the popup.
@@ -633,6 +784,8 @@ impl<'a> Scene<'a> {
                 menu,
                 &popup.layout,
                 popup.highlighted,
+                popup.scroll,
+                popup.viewport,
             );
         }
         let popup = &mut self.popups[index];
@@ -666,8 +819,9 @@ impl<'a> Scene<'a> {
         layout: PanelLayout,
     ) -> Option<usize> {
         let window = self.conn.generate_id().ok()?;
+        let viewport = layout.size.height.min(max_viewport(self.bounds, self.scale));
         let px_w = pixels(layout.size.width, self.scale).clamp(1, u16::MAX as i32) as u16;
-        let px_h = pixels(layout.size.height, self.scale).clamp(1, u16::MAX as i32) as u16;
+        let px_h = pixels(viewport, self.scale).clamp(1, u16::MAX as i32) as u16;
         let background = self.painter.palette().card;
         let pixel =
             (background.r as u32) << 16 | (background.g as u32) << 8 | background.b as u32;
@@ -718,6 +872,8 @@ impl<'a> Scene<'a> {
             layout,
             path,
             highlighted: None,
+            viewport,
+            scroll: 0.0,
         });
         let menu = self.panel_menu(index)?;
         if let Some(row) = first_enabled_row(menu, &self.popups[index].layout) {
@@ -745,6 +901,14 @@ impl<'a> Scene<'a> {
             return;
         }
         popup.highlighted = row;
+        // A keyboard/type-ahead move can land outside the viewport: scroll it
+        // in and repaint the whole panel instead of two bands.
+        if let Some(row) = row
+            && self.ensure_visible(panel, row)
+        {
+            self.repaint(panel);
+            return;
+        }
         // Only the old and the new band change: repainting the whole panel (and
         // re-uploading it) on every hover is wasted work.
         let mut rows = Vec::with_capacity(2);
@@ -755,6 +919,47 @@ impl<'a> Scene<'a> {
             rows.push(row);
         }
         self.repaint_rows(panel, &rows);
+    }
+
+    /// Scroll `panel` the least distance that shows `row`; true when it moved.
+    fn ensure_visible(&mut self, panel: usize, row: usize) -> bool {
+        let Some(popup) = self.popups.get_mut(panel) else {
+            return false;
+        };
+        let Some(entry) = popup.layout.rows.get(row) else {
+            return false;
+        };
+        let scroll = scroll_target(
+            entry.rect.top,
+            entry.rect.bottom,
+            popup.scroll,
+            popup.viewport,
+        )
+        .clamp(0.0, popup.scroll_max());
+        let changed = (scroll - popup.scroll).abs() > 0.5;
+        popup.scroll = scroll;
+        changed
+    }
+
+    /// Wheel over a panel: `notches` positive scrolls down.
+    fn scroll_by(&mut self, panel: usize, notches: f32) {
+        let Some(popup) = self.popups.get_mut(panel) else {
+            return;
+        };
+        let step = popup
+            .layout
+            .rows
+            .first()
+            .map(|row| row.rect.height())
+            .unwrap_or(ROW_MIN_H)
+            * 3.0;
+        let max = popup.scroll_max();
+        let next = (popup.scroll + notches * step).clamp(0.0, max);
+        if (next - popup.scroll).abs() < 0.5 {
+            return;
+        }
+        popup.scroll = next;
+        self.repaint(panel);
     }
 
     /// Repaint and re-upload only the given row bands of a panel.
@@ -790,8 +995,16 @@ impl<'a> Scene<'a> {
                     &popup.layout,
                     row,
                     popup.highlighted,
+                    popup.scroll,
+                    popup.viewport,
                 );
-                let px = rect.to_px(self.scale);
+                let px = Rect::new(
+                    rect.left,
+                    rect.top - popup.scroll,
+                    rect.right,
+                    rect.bottom - popup.scroll,
+                )
+                .to_px(self.scale);
                 let top = px.top.clamp(0, popup.px_h as i32) as i16;
                 let bottom = px.bottom.clamp(0, popup.px_h as i32) as i16;
                 if bottom > top {
@@ -844,10 +1057,8 @@ impl<'a> Scene<'a> {
             return;
         };
         let layout = self.measure(submenu_menu);
-        let size = (
-            pixels(layout.size.width, self.scale),
-            pixels(layout.size.height, self.scale),
-        );
+        let viewport = layout.size.height.min(max_viewport(self.bounds, self.scale));
+        let size = (pixels(layout.size.width, self.scale), pixels(viewport, self.scale));
         let (parent_origin, parent_w, parent_h, row_top) = {
             let parent = &self.popups[panel];
             (
@@ -855,7 +1066,8 @@ impl<'a> Scene<'a> {
                 parent.px_w as i32,
                 parent.px_h as i32,
                 parent.origin.1
-                    + (parent.layout.rows[row].rect.top * self.scale).round() as i32,
+                    + ((parent.layout.rows[row].rect.top - parent.scroll) * self.scale).round()
+                        as i32,
             )
         };
         let origin = place_submenu(
@@ -871,8 +1083,8 @@ impl<'a> Scene<'a> {
         let mut target = None;
         for (index, popup) in self.popups.iter().enumerate() {
             if popup.contains(x, y) {
-                let local = popup.local(x, y, self.scale);
-                target = Some((index, row_at(&popup.layout, local)));
+                let point = popup.layout_point(x, y, self.scale);
+                target = Some((index, row_at(&popup.layout, point)));
             }
         }
         let Some((panel, row)) = target else {
@@ -925,7 +1137,7 @@ impl<'a> Scene<'a> {
         }
     }
 
-    fn key(&mut self, keycode: u8, state: KeyButMask) -> Outcome {
+    fn key(&mut self, keycode: u8, state: KeyButMask, typing: &mut TypeAhead) -> Outcome {
         let shift = state.contains(KeyButMask::SHIFT);
         let caps = state.contains(KeyButMask::LOCK);
         let keysym = self.keymap.keysym(keycode, shift, caps);
@@ -933,6 +1145,13 @@ impl<'a> Scene<'a> {
         let Some(menu) = self.panel_menu(depth) else {
             return Outcome::Close(None);
         };
+        // Navigation keys end a typed prefix; printable keys extend it.
+        if matches!(
+            keysym,
+            0xff1b | 0xff52 | 0xff54 | 0xff50 | 0xff57 | 0xff51 | 0xff53 | 0xff0d | 0xff8d | 0x20
+        ) {
+            typing.reset();
+        }
         match keysym {
             0xff1b => Outcome::Close(None), // Escape
             0xff52 | 0xff54 => {
@@ -991,34 +1210,21 @@ impl<'a> Scene<'a> {
                 }
             }
             _ => {
+                // Type-ahead: printable characters extend a 700 ms prefix and
+                // move the highlight to the next matching label. Enter/Space
+                // then activates it (native menus behave the same).
                 let Some(ch) = super::keysym_char(keysym) else {
                     return Outcome::Continue;
                 };
-                let wanted = ch.to_ascii_lowercase();
-                let found = self.popups[depth]
-                    .layout
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .find_map(|(row, entry_row)| {
-                        let entry = &menu.entries()[entry_row.entry];
-                        let label = match entry {
-                            MenuEntry::Item(item) => item.label(),
-                            MenuEntry::Submenu(submenu) => submenu.label(),
-                            MenuEntry::Separator => return None,
-                        };
-                        let key = mnemonic(label)?.to_ascii_lowercase();
-                        (key == wanted && enabled_row(menu, &self.popups[depth].layout, row))
-                            .then_some(row)
-                    });
-                let Some(row) = found else {
+                if ch.is_control() {
                     return Outcome::Continue;
-                };
-                self.highlight(depth, Some(row));
-                match self.activate(depth, row) {
-                    Some(command) => Outcome::Close(Some(command)),
-                    None => Outcome::Continue,
                 }
+                let text = typing.push(ch).to_lowercase();
+                let from = self.popups[depth].highlighted;
+                if let Some(row) = type_ahead(menu, &self.popups[depth].layout, from, &text) {
+                    self.highlight(depth, Some(row));
+                }
+                Outcome::Continue
             }
         }
     }
@@ -1121,10 +1327,8 @@ pub(crate) fn show(
         popups: Vec::new(),
     };
     let layout = scene.measure(menu);
-    let size = (
-        pixels(layout.size.width, scale),
-        pixels(layout.size.height, scale),
-    );
+    let viewport = layout.size.height.min(max_viewport(bounds, scale));
+    let size = (pixels(layout.size.width, scale), pixels(viewport, scale));
     let (x, y) = place_root(anchor_screen, size, avoid_screen, bounds);
     scene.create_panel(Vec::new(), (x, y), layout)?;
     let root_window = scene.popups[0].window;
@@ -1167,6 +1371,7 @@ pub(crate) fn show(
         .and_then(|millis| millis.parse::<u64>().ok())
         .map(|millis| Instant::now() + Duration::from_millis(millis));
     let mut pressed: Option<(usize, usize)> = None;
+    let mut typing = TypeAhead::default();
     let result = loop {
         if *dismiss {
             break None;
@@ -1194,11 +1399,19 @@ pub(crate) fn show(
             }
             Event::ButtonPress(press) => {
                 let (x, y) = (press.root_x as i32, press.root_y as i32);
+                // Wheel notches scroll a panel taller than the work area.
+                if press.detail == 4 || press.detail == 5 {
+                    if let Some(index) = scene.popups.iter().position(|popup| popup.contains(x, y))
+                    {
+                        scene.scroll_by(index, if press.detail == 4 { -1.0 } else { 1.0 });
+                    }
+                    continue;
+                }
                 match scene.popups.iter().position(|popup| popup.contains(x, y)) {
                     Some(index) => {
-                        let local = scene.popups[index].local(x, y, scale);
+                        let point = scene.popups[index].layout_point(x, y, scale);
                         pressed =
-                            row_at(&scene.popups[index].layout, local).map(|row| (index, row));
+                            row_at(&scene.popups[index].layout, point).map(|row| (index, row));
                     }
                     None => break None,
                 }
@@ -1212,7 +1425,7 @@ pub(crate) fn show(
                         .popups
                         .get(panel)
                         .filter(|popup| popup.contains(x, y))
-                        .and_then(|popup| row_at(&popup.layout, popup.local(x, y, scale)));
+                        .and_then(|popup| row_at(&popup.layout, popup.layout_point(x, y, scale)));
                     if over == Some(row)
                         && let Some(menu) = scene.panel_menu(panel)
                         && !row_is_separator(menu, &scene.popups[panel].layout, row)
@@ -1222,7 +1435,7 @@ pub(crate) fn show(
                     }
                 }
             }
-            Event::KeyPress(key) => match scene.key(key.detail, key.state) {
+            Event::KeyPress(key) => match scene.key(key.detail, key.state, &mut typing) {
                 Outcome::Continue => {}
                 Outcome::Close(command) => break command,
             },
@@ -1361,6 +1574,46 @@ mod tests {
     }
 
     #[test]
+    fn type_ahead_matches_prefixes_and_cycles() {
+        let menu = Menu::new()
+            .item(1, "Save")
+            .item(2, "Stop")
+            .item(3, "Open");
+        let painter = Painter::new();
+        let layout = measure(&menu, &painter);
+        assert_eq!(type_ahead(&menu, &layout, None, "s"), Some(0));
+        assert_eq!(type_ahead(&menu, &layout, Some(0), "s"), Some(1));
+        assert_eq!(type_ahead(&menu, &layout, Some(1), "s"), Some(0));
+        assert_eq!(type_ahead(&menu, &layout, Some(0), "st"), Some(1));
+        assert_eq!(type_ahead(&menu, &layout, None, "o"), Some(2));
+        assert_eq!(type_ahead(&menu, &layout, None, "zz"), None);
+        // Disabled rows are skipped.
+        let menu = Menu::new()
+            .disabled_item(1, "Save")
+            .item(2, "Stop");
+        let layout = measure(&menu, &painter);
+        assert_eq!(type_ahead(&menu, &layout, None, "s"), Some(1));
+        // A single character falls back to an `&` access key when no label
+        // starts with it.
+        let menu = Menu::new().item(1, "Make &New").item(2, "Close");
+        let layout = measure(&menu, &painter);
+        assert_eq!(type_ahead(&menu, &layout, None, "n"), Some(0));
+        assert_eq!(type_ahead(&menu, &layout, None, "cl"), Some(1));
+    }
+
+    #[test]
+    fn scroll_target_keeps_the_highlight_in_view() {
+        // Fully visible: unchanged.
+        assert_eq!(scroll_target(50.0, 80.0, 0.0, 100.0), 0.0);
+        // Above the viewport: scroll up to its top.
+        assert_eq!(scroll_target(10.0, 40.0, 30.0, 100.0), 10.0);
+        // Below: scroll down the least distance.
+        assert_eq!(scroll_target(140.0, 170.0, 0.0, 100.0), 70.0);
+        // A viewport taller than the menu never scrolls.
+        assert_eq!(scroll_target(0.0, 40.0, 0.0, 500.0), 0.0);
+    }
+
+    #[test]
     fn a_row_band_uploads_its_own_rows() {
         // 2px wide, 3 rows, each row a distinct value.
         let mut buffer = Vec::new();
@@ -1391,7 +1644,15 @@ mod tests {
         let mut buffer = vec![0u8; w * h * 4];
         {
             let mut canvas = SoftwareCanvas::new(&mut buffer, w, h, 1.0, 96.0, &mut resources);
-            paint_panel(&mut canvas, &painter, &menu, &layout, Some(1));
+            paint_panel(
+                &mut canvas,
+                &painter,
+                &menu,
+                &layout,
+                Some(1),
+                0.0,
+                layout.size.height,
+            );
         }
         let palette = painter.palette();
         let pixel = |x: usize, y: usize| {
@@ -1426,7 +1687,15 @@ mod tests {
         let mut buffer = vec![0u8; w * h * 4];
         {
             let mut canvas = SoftwareCanvas::new(&mut buffer, w, h, 1.0, 96.0, &mut resources);
-            paint_panel(&mut canvas, &painter, &menu, &layout, None);
+            paint_panel(
+                &mut canvas,
+                &painter,
+                &menu,
+                &layout,
+                None,
+                0.0,
+                layout.size.height,
+            );
         }
         let card = painter.palette().card;
         let ink = buffer

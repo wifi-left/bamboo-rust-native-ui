@@ -30,7 +30,7 @@ calls remain neutral stubs so a cross-platform application compiles without
 | Painted text editors | opt-in | default | `TextEdit`/`TextArea`/`PasswordBox` default to `.painted()` off Windows. |
 | Native text editors (`EDIT`) | yes | no | Windows-only; Linux uses the painted editor. |
 | Window menu bar | yes | no (model stored) | No top-level non-client bar on Linux; applications use the `MenuBar` widget, whose drop-downs open through the popup menu path. |
-| Context/popup menus | yes | yes (self-painted) | `open_menu`/`menu_click`/`dismiss_menu` and the `MenuBar`/`MenuButton`/`SplitButton` drop-downs open override-redirect X11 popups painted with the theme (`MenuEvent` lifecycle and `Host::menu_command` replay unchanged). |
+| Context/popup menus | yes | yes (self-painted) | `open_menu`/`menu_click`/`dismiss_menu` and the `MenuBar`/`MenuButton`/`SplitButton` drop-downs open override-redirect X11 popups painted with the theme (`MenuEvent` lifecycle and `Host::menu_command` replay unchanged). A menu taller than the work area scrolls (wheel, keyboard and ▴/▾ indicators), and printable characters highlight the next prefix match (`&` access keys still match too). |
 | Tooltips | yes | yes (self-painted popup) | The `Ui` reports the hover/focus target; the host owns the 450 ms dwell, the 5 s auto-hide and an override-redirect window painted with the small font. A tip takes no input, so moving onto it dismisses it (the X11 equivalent of the Windows click-through popup). `tooltip_visible()` is real. |
 | System dialogs + color window | yes | yes (themed windows, files via XDG portal) | `show_dialog`/`show_color_window` run on a worker thread and report `Host::dialog_finished`. Files/folders go through `org.freedesktop.portal.FileChooser` (multiple selection, directory mode, filters, `x11:<xid>` parent); without a portal the picker reports a cancellation. Messages, fonts and colors are framework-painted owned windows; a modal one sets `WM_TRANSIENT_FOR` + `_NET_WM_STATE_MODAL` and the host drops the owner's input until it closes. |
 | Tray icon (notification area) | yes | yes (StatusNotifier) | Icons, tooltip, click/middle/right actions, and the `TrayIcon` menu as DBusMenu (items, separators, checkmarks, submenus); selections arrive as `TrayEvent::Command`. |
@@ -173,7 +173,10 @@ surface is either a D-Bus protocol or painted by the framework itself:
   surface-independent module that the later Wayland host reuses through
   `xdg_popup`. Tooltips reuse the painted popup (no grabs); the top-level
   `set_menu_bar` model stays Windows-only (a Linux application uses the
-  `MenuBar` widget).
+  `MenuBar` widget). A menu taller than the work area is clamped and scrolls
+  (wheel, keyboard, ▴/▾ bands); printable characters extend a 700 ms prefix and
+  highlight the next matching label, with `&` access keys as the single-key
+  fallback.
 - **Dialogs** — done: files and folders through the XDG Desktop Portal
   (`org.freedesktop.portal.FileChooser` over D-Bus, with multiple selection,
   directory mode, filters, `x11:<xid>` parent and a request subscribed before
