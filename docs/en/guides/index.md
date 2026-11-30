@@ -18,6 +18,7 @@ API contracts live in [api](../api/theme-and-palette.md).
 | [Debugging](debugging.md) | A layout is rejected, a widget does not paint, UIA looks wrong, or you want the debug snapshot. | A diagnosed failure with a file/line/code, or a working `--a11y-dump`. |
 | [Testing](testing.md) | You are adding a widget, changing the parser, or wiring CI around the workspace test matrix. | A passing feature matrix and a unit test that needs no window. |
 | [Feature flags](feature-flags.md) | You are choosing between the default build, `layout-xml`, `layout-compiled`, `theme-xml` and `debug-form`. | A dependency line and a build command for each mode. |
+| [Platform support](platform-support.md) | You target Linux/X11, or a Windows-only API must stay optional. | A capability matrix, the Linux stub returns, and a build/CI recipe for both platforms. |
 | [Custom GPU backends](custom-backend.md) | You want to present the framework's pixels with wgpu or Vulkan, or draw with your own GPU canvas. | A `CustomBackend` installed with `WindowBuilder::custom_backend`, with GPU upload/present or a custom `Canvas`. |
 | [Accessibility](accessibility.md) | You are authoring `A11yInfo`/`Narration`, wiring UIA, or checking the tree with `--a11y-dump`. | Widgets with roles and names, a host that answers UIA, and a verified tree. |
 | [FAQ](faq.md) | You want the short answer on egui, DPI, fonts, Chinese text, images, hot reload or licensing. | The decision, with a link to the detailed page. |

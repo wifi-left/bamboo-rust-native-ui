@@ -26,6 +26,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::core::PCWSTR;
 
+use crate::backend::common::coverage::{shape_coverage, CoverageShape};
 use crate::backend::{
     BufferInfo, PixelFormat, composite_round_rect, composite_round_stroke, Canvas, FontFace,
     ImageData, ImageId, TextAlign, TextStyle, TextOverflow,
@@ -530,110 +531,12 @@ struct MaskKey {
     fill: Option<u32>,
 }
 
-/// The geometry a coverage map describes. The mask cache is keyed by it, so a
-/// spinner's dot costs one coverage map per pixel size, not one per frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum CoverageShape {
-    /// Rounded rectangle with `[top-left, top-right, bottom-right, bottom-left]`
-    /// radii in pixels.
-    Corners([i32; 4]),
-    /// A rounded outline: uniformly rounded rect minus its inset.
-    Ring { radius: i32, thickness: i32 },
-    /// A rounded outline with independent corner radii.
-    RingCorners { corners: [i32; 4], thickness: i32 },
-    /// The inset rounded rectangle used as a frame's inner coverage.
-    CornersInset { corners: [i32; 4], inset: i32 },
-    /// A rounded frame: the outer coverage is used for the mask alpha, the
-    /// inner rounded coverage separates the border color from the fill color
-    /// (the two colors are baked into one mask, see `round_mask`).
-    Frame { corners: [i32; 4], thickness: i32 },
-    /// The circle inscribed in the bitmap.
-    Circle,
-}
-
 /// Geometry (no color) of a cached coverage map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CoverageKey {
     width: usize,
     height: usize,
     shape: CoverageShape,
-}
-
-fn shape_coverage(
-    width: usize,
-    height: usize,
-    shape: CoverageShape,
-    samples: usize,
-) -> Vec<u8> {
-    match shape {
-        CoverageShape::Corners(corners) => corners_coverage(
-            width,
-            height,
-            [
-                corners[0] as f32,
-                corners[1] as f32,
-                corners[2] as f32,
-                corners[3] as f32,
-            ],
-            samples,
-        ),
-        CoverageShape::Circle => circle_coverage(width, height, samples),
-        CoverageShape::Ring { radius, thickness } => ring_coverage(
-            width,
-            height,
-            radius as f32,
-            thickness as f32,
-            samples,
-        ),
-        CoverageShape::RingCorners { corners, thickness } => ring_corners_coverage(
-            width,
-            height,
-            [
-                corners[0] as f32,
-                corners[1] as f32,
-                corners[2] as f32,
-                corners[3] as f32,
-            ],
-            thickness as f32,
-            samples,
-        ),
-        // The outer shape's coverage: the frame mask keeps the inner coverage
-        // separately for the fill color.
-        CoverageShape::Frame { corners, thickness: _ } => corners_coverage(
-            width,
-            height,
-            [
-                corners[0] as f32,
-                corners[1] as f32,
-                corners[2] as f32,
-                corners[3] as f32,
-            ],
-            samples,
-        ),
-        CoverageShape::CornersInset { corners, inset } => {
-            let inset = inset.max(0) as f32;
-            let inner_width = (width as f32 - inset * 2.0).max(0.0);
-            let inner_height = (height as f32 - inset * 2.0).max(0.0);
-            let corners = [
-                corners[0] as f32,
-                corners[1] as f32,
-                corners[2] as f32,
-                corners[3] as f32,
-            ];
-            supersampled(width, height, samples, |x, y| {
-                if inner_width <= 0.0 || inner_height <= 0.0 {
-                    return false;
-                }
-                rounded_contains_corners(
-                    x - inset,
-                    y - inset,
-                    inner_width,
-                    inner_height,
-                    corners,
-                )
-            })
-        }
-    }
 }
 
 /// One premultiplied BGRA rounded-rectangle mask plus the DC that owns it.
@@ -650,164 +553,7 @@ struct CachedMask {
 /// tests use; the painter goes through [`shape_coverage`].
 #[cfg(test)]
 fn rounded_coverage(width: usize, height: usize, radius: f32, samples: usize) -> Vec<u8> {
-    corners_coverage(width, height, [radius; 4], samples)
-}
-
-/// Coverage of a rounded rectangle with independent corner radii
-/// (`[top-left, top-right, bottom-right, bottom-left]`). A convex shape is
-/// fully covered wherever its four pixel corners agree, so only the arcs are
-/// supersampled.
-fn corners_coverage(width: usize, height: usize, corners: [f32; 4], samples: usize) -> Vec<u8> {
-    let width_f = width as f32;
-    let height_f = height as f32;
-    let limit = (width_f.min(height_f) / 2.0).max(0.0);
-    let corners = corners.map(|radius| radius.clamp(0.0, limit));
-    supersampled(width, height, samples, |x, y| {
-        rounded_contains_corners(x, y, width_f, height_f, corners)
-    })
-}
-
-/// Anti-aliased coverage of the circle inscribed in the bitmap.
-fn circle_coverage(width: usize, height: usize, samples: usize) -> Vec<u8> {
-    let width_f = width as f32;
-    let height_f = height as f32;
-    let radius = width_f.min(height_f) / 2.0;
-    let cx = width_f / 2.0;
-    let cy = height_f / 2.0;
-    supersampled(width, height, samples, |x, y| {
-        let dx = x - cx;
-        let dy = y - cy;
-        dx * dx + dy * dy <= radius * radius
-    })
-}
-
-/// Anti-aliased coverage of a rounded outline: `thickness` DIPs of the border
-/// are opaque, the inset area is clear.
-fn ring_coverage(
-    width: usize,
-    height: usize,
-    radius: f32,
-    thickness: f32,
-    samples: usize,
-) -> Vec<u8> {
-    let width_f = width as f32;
-    let height_f = height as f32;
-    let thickness = thickness.max(0.0);
-    let radius = radius.max(0.0).min(width_f.min(height_f) / 2.0);
-    let inner_width = (width_f - thickness * 2.0).max(0.0);
-    let inner_height = (height_f - thickness * 2.0).max(0.0);
-    let inner_radius = (radius - thickness).max(0.0);
-    supersampled(width, height, samples, |x, y| {
-        if !rounded_contains_corners(x, y, width_f, height_f, [radius; 4]) {
-            return false;
-        }
-        if inner_width <= 0.0 || inner_height <= 0.0 {
-            return true;
-        }
-        !rounded_contains_corners(
-            x - thickness,
-            y - thickness,
-            inner_width,
-            inner_height,
-            [inner_radius; 4],
-        )
-    })
-}
-
-/// Anti-aliased coverage of a rounded outline with independent corner radii.
-fn ring_corners_coverage(
-    width: usize,
-    height: usize,
-    corners: [f32; 4],
-    thickness: f32,
-    samples: usize,
-) -> Vec<u8> {
-    let width_f = width as f32;
-    let height_f = height as f32;
-    let thickness = thickness.max(0.0);
-    let limit = width_f.min(height_f) / 2.0;
-    let corners = corners.map(|radius| radius.clamp(0.0, limit));
-    let inner_width = (width_f - thickness * 2.0).max(0.0);
-    let inner_height = (height_f - thickness * 2.0).max(0.0);
-    let inner_corners = corners.map(|radius| (radius - thickness).max(0.0));
-    supersampled(width, height, samples, |x, y| {
-        if !rounded_contains_corners(x, y, width_f, height_f, corners) {
-            return false;
-        }
-        if inner_width <= 0.0 || inner_height <= 0.0 {
-            return true;
-        }
-        !rounded_contains_corners(
-            x - thickness,
-            y - thickness,
-            inner_width,
-            inner_height,
-            inner_corners,
-        )
-    })
-}
-
-/// Rasterize a coverage predicate with the convex fast path and `samples²`
-/// supersampling on edge pixels.
-fn supersampled(
-    width: usize,
-    height: usize,
-    samples: usize,
-    contains: impl Fn(f32, f32) -> bool,
-) -> Vec<u8> {
-    let mut coverage = vec![0u8; width * height];
-    if width == 0 || height == 0 {
-        return coverage;
-    }
-    let samples = samples.max(1);
-    let total = (samples * samples) as f32;
-    let step = 1.0 / samples as f32;
-    for y in 0..height {
-        let y0 = y as f32;
-        let y1 = y0 + 1.0;
-        for x in 0..width {
-            let x0 = x as f32;
-            let x1 = x0 + 1.0;
-            if contains(x0, y0) && contains(x1, y0) && contains(x0, y1) && contains(x1, y1) {
-                coverage[y * width + x] = 255;
-                continue;
-            }
-            let mut inside = 0u32;
-            for sy in 0..samples {
-                for sx in 0..samples {
-                    let px = x as f32 + (sx as f32 + 0.5) * step;
-                    let py = y as f32 + (sy as f32 + 0.5) * step;
-                    if contains(px, py) {
-                        inside += 1;
-                    }
-                }
-            }
-            coverage[y * width + x] = ((inside as f32 / total) * 255.0).round() as u8;
-        }
-    }
-    coverage
-}
-
-fn rounded_contains_corners(x: f32, y: f32, width: f32, height: f32, r: [f32; 4]) -> bool {
-    if x < 0.0 || y < 0.0 || x > width || y > height {
-        return false;
-    }
-    let [tl, tr, br, bl] = r;
-    if x < tl && y < tl {
-        return (x - tl) * (x - tl) + (y - tl) * (y - tl) <= tl * tl;
-    }
-    if x > width - tr && y < tr {
-        return (x - (width - tr)) * (x - (width - tr)) + (y - tr) * (y - tr) <= tr * tr;
-    }
-    if x > width - br && y > height - br {
-        return (x - (width - br)) * (x - (width - br))
-            + (y - (height - br)) * (y - (height - br))
-            <= br * br;
-    }
-    if x < bl && y > height - bl {
-        return (x - bl) * (x - bl) + (y - (height - bl)) * (y - (height - bl)) <= bl * bl;
-    }
-    true
+    crate::backend::common::coverage::corners_coverage(width, height, [radius; 4], samples)
 }
 
 fn hash_str(value: &str) -> u64 {
@@ -1992,6 +1738,7 @@ mod tests {
 #[cfg(test)]
 mod round_mask_tests {
     use super::*;
+    use crate::backend::common::coverage::corners_coverage;
 
     #[test]
     fn rounded_coverage_is_opaque_inside_and_clear_at_the_corners() {
@@ -2105,6 +1852,7 @@ mod alpha_bench {
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
+    use crate::backend::common::coverage::corners_coverage;
 
     #[test]
     fn per_corner_radii_round_only_their_corners() {
@@ -2119,7 +1867,7 @@ mod coverage_tests {
 
     #[test]
     fn circle_coverage_is_round_and_anti_aliased() {
-        let mask = circle_coverage(16, 16, 4);
+        let mask = shape_coverage(16, 16, CoverageShape::Circle, 4);
         let alpha = |x: usize, y: usize| mask[y * 16 + x];
         assert_eq!(alpha(8, 8), 255, "the centre is opaque");
         assert_eq!(alpha(0, 0), 0, "the box corner is outside the circle");
@@ -2135,7 +1883,15 @@ mod coverage_tests {
 
     #[test]
     fn ring_coverage_has_an_opaque_edge_and_a_clear_centre() {
-        let mask = ring_coverage(20, 20, 9.0, 2.0, 4);
+        let mask = shape_coverage(
+            20,
+            20,
+            CoverageShape::Ring {
+                radius: 9,
+                thickness: 2,
+            },
+            4,
+        );
         let alpha = |x: usize, y: usize| mask[y * 20 + x];
         assert_eq!(alpha(10, 10), 0, "the hole is clear");
         assert!(alpha(10, 1) > 200, "inside the two-pixel top band");
@@ -2149,7 +1905,15 @@ mod coverage_tests {
 
     #[test]
     fn per_corner_ring_follows_its_own_radii() {
-        let mask = ring_corners_coverage(20, 20, [8.0, 0.0, 0.0, 8.0], 2.0, 4);
+        let mask = shape_coverage(
+            20,
+            20,
+            CoverageShape::RingCorners {
+                corners: [8, 0, 0, 8],
+                thickness: 2,
+            },
+            4,
+        );
         let alpha = |x: usize, y: usize| mask[y * 20 + x];
         assert_eq!(alpha(10, 10), 0, "the hole is clear");
         assert!(alpha(10, 1) > 200, "top band");

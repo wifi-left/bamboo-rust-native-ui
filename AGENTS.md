@@ -10,6 +10,7 @@
 - `docs/HANDOFF.md`, `TODO.md` and `docs/archive/` are **local, untracked
   notes** (see `.gitignore`). Update them on disk for the next session, but do
   not expect them in the commit. The documentation lives in `docs/en/`.
-- Before committing, verify: `cargo build` (0 warnings), `cargo test`,
-  `showcase --self-test` and `showcase --a11y-dump` (commands in
-  `docs/HANDOFF.md`).
+- Before committing, verify: `cargo build` (0 warnings), `cargo test`, and a
+  plain startup smoke of the showcase on Windows (open the window, confirm it
+  stays up, close it). Do **not** run `showcase --self-test` or
+  `showcase --a11y-dump` on Windows (user decision 2026-11-30).

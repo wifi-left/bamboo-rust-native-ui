@@ -131,6 +131,7 @@ and the exact XML definition rules.
 - [Debugging](guides/debugging.md)
 - [Testing](guides/testing.md)
 - [Feature flags](guides/feature-flags.md)
+- [Platform support](guides/platform-support.md)
 - [Accessibility](guides/accessibility.md)
 - [FAQ](guides/faq.md)
 - [Palette tokens](reference/palette-tokens.md)

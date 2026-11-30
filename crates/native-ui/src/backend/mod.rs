@@ -22,8 +22,9 @@ pub mod windows;
 #[cfg(all(windows, feature = "gdi"))]
 pub use windows::{d2d, gdi};
 
-/// Portable coverage math for the Linux software canvas.
-#[cfg(target_os = "linux")]
+/// Portable coverage math shared by the GDI mask cache and the Linux software
+/// canvas (M8 P4 dedup).
+#[cfg(any(all(windows, feature = "gdi"), target_os = "linux"))]
 pub(crate) mod common;
 
 /// Linux software canvas and X11 presenter.

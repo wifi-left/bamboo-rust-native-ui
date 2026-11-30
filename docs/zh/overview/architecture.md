@@ -8,7 +8,7 @@
 
 | crate | 包 | 作用 |
 |---|---|---|
-| `crates/native-ui` | `bamboo-native-ui` | 框架：控件、`Ui<M>` 容器、绘制器与后端 trait，以及 Windows 宿主（`WindowBuilder`、`WindowHandle`）。 |
+| `crates/native-ui` | `bamboo-native-ui` | 框架：控件、`Ui<M>` 容器、绘制器与后端 trait，以及平台宿主（`WindowBuilder`、`WindowHandle`，Windows 与 Linux/X11）。 |
 | `crates/layout-core` | `bamboo-native-ui-layout-core` | 平台中立的 `.buixml` / `.buitheme` 模型、值类型、规范写入器和生成哈希。XML 读取器位于其 `parse` 特性之后。 |
 | `crates/layout-codegen` | `bamboo-native-ui-layout-codegen` | 库加 CLI，将 `.buixml` 文档转换为普通 Rust 模块（一个 `CompiledLayout` 静态量和 `install` 函数）。 |
 | `crates/layout-macros` | `bamboo-native-ui-layout-macros` | `layout_xml!` 过程宏：在编译期展开代码生成输出，无需单独的生成步骤。 |
@@ -21,10 +21,10 @@
 ## 运行时层次
 
 ```
-  WM_* messages, WM_PAINT
+  WM_* messages / X11 events
             │
   ┌─────────▼──────────────────────────┐
-  │ WindowBuilder / WindowHandle       │  platform/window.rs  (Windows only)
+  │ WindowBuilder / WindowHandle       │  platform/windows/, platform/linux/
   │ message loop, DPI, timers,         │  normalizes input, owns one back
   │ dirty-rect merge, back-buffer blit │  buffer and the native surfaces
   └───────┬──────────────────▲─────────┘
@@ -48,8 +48,9 @@
   └───────┬──────────────────▲─────────┘
           │                  │
   ┌───────▼──────────────────┴─────────┐
-  │ GDI / Direct2D backend             │  #[cfg(windows)]  backend/gdi.rs,
-  │ cached brushes, fonts, masks       │  backend/d2d.rs
+  │ GDI / Direct2D (Windows)           │  backend/windows/gdi.rs,
+  │ SoftwareCanvas (Linux/X11)         │  backend/windows/d2d.rs,
+  │ cached brushes, fonts, masks       │  backend/linux/software.rs
   └────────────────────────────────────┘
 ```
 
@@ -58,7 +59,8 @@
 `Host`/`WindowHandle` 接口。`windows` 与 X11 crate 都是按目标引入的依赖；
 `Painter`/`Canvas` 之上的内容保持可移植，这正是控件测试可以在没有窗口的
 情况下运行的原因。原生菜单、对话框、托盘、UI Automation 与 IME 仍仅限
-Windows。
+Windows；在 Linux 上对应的 `WindowHandle` 方法是有文档的空桩（见
+[平台支持](../guides/platform-support.md)）。
 
 ## 消息流程
 

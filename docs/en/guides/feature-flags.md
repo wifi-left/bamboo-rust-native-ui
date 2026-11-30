@@ -155,6 +155,7 @@ cargo run -p bamboo-native-ui-showcase --no-default-features -- --self-test
 ## See also
 
 - [Crates and features](../overview/architecture.md)
+- [Platform support](platform-support.md)
 - [06 — Compiled XML](../quickstart/06-xml-compiled.md)
 - [XML layout authoring](xml-layout-authoring.md)
 - [Theming](theming.md)

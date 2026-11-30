@@ -17,7 +17,7 @@ provider) needs the showcase-style probes.
 | Parser and model | `bamboo-native-ui-layout-core` unit tests |
 | Dynamic apply | `Ui::apply_layout` with a `TestHost` sink |
 | Compiled apply | Checked-in generated module plus the same `TestHost` |
-| Host, UIA, IME | Showcase `--self-test` and `--a11y-dump` |
+| Host, UIA, IME | A startup smoke of the showcase; `--self-test` and `--a11y-dump` as diagnostics |
 
 ## Steps
 
@@ -222,9 +222,13 @@ that to keep a document atomic.
 ### 6. Run the host probes
 
 The portable tests cannot cover the window procedure, native edit controls,
-IME, menus, tray or UIA. That is what the showcase probes are for:
+IME, menus, tray or UIA. The per-change Windows gate is a plain **startup
+smoke**: build, run the showcase, confirm the window opens and stays up, then
+close it. The integrated probes are diagnostics you can run when the host
+layer changed:
 
 ```powershell
+cargo run -p bamboo-native-ui-showcase            # startup smoke (the gate)
 cargo run -p bamboo-native-ui-showcase -- --self-test
 cargo run -p bamboo-native-ui-showcase -- --a11y-dump
 cargo run -p bamboo-native-ui-showcase --no-default-features -- --self-test
@@ -233,8 +237,8 @@ cargo run -p bamboo-native-ui-showcase --no-default-features -- --a11y-dump
 
 `--self-test` paints the showcase, drives a native edit session and exits 0 on
 success. `--a11y-dump` attaches a real UIA client and prints the tree; a
-non-zero exit means the probe failed. Run both before a release and after a
-platform-layer change. For a startup crash, add `BAMBOO_UI_DEBUG=1` (see
+non-zero exit means the probe failed. Run the probes before a release and after
+a platform-layer change. For a startup crash, add `BAMBOO_UI_DEBUG=1` (see
 [Debugging](debugging.md)).
 
 ### 7. Add a test where the bug is

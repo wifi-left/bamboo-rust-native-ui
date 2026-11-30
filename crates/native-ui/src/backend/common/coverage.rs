@@ -4,8 +4,9 @@
 //! Portable anti-aliased coverage maps.
 //!
 //! The geometry is pure math: a shape predicate is rasterized with a convex
-//! fast path and `samples × samples` supersampling on edge pixels. GDI caches
-//! the maps; the Linux software canvas blends them directly.
+//! fast path and `samples × samples` supersampling on edge pixels. Both
+//! backends share it: GDI caches the maps, the Linux software canvas blends
+//! them directly.
 
 /// Geometry (no color) of a coverage map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -17,9 +18,19 @@ pub(crate) enum CoverageShape {
     Ring { radius: i32, thickness: i32 },
     /// A rounded outline with independent corner radii.
     RingCorners { corners: [i32; 4], thickness: i32 },
+    /// A rounded rectangle inset by `inset` pixels: the inner fill of a frame,
+    /// rasterized on its own so a backend can bake two colours into one mask.
+    #[cfg(windows)]
+    CornersInset { corners: [i32; 4], inset: i32 },
+    /// A rounded frame. The coverage is the outer rounded rectangle; the inset
+    /// inner shape is requested separately (as [`CoverageShape::CornersInset`])
+    /// by the backend that bakes the border and fill into one mask.
+    #[cfg(windows)]
+    Frame { corners: [i32; 4], thickness: i32 },
     /// The circle inscribed in the bitmap.
     Circle,
     /// The ellipse inscribed in the bitmap (an oval for a non-square bitmap).
+    #[cfg(target_os = "linux")]
     Ellipse,
 }
 
@@ -42,6 +53,7 @@ pub(crate) fn shape_coverage(
             samples,
         ),
         CoverageShape::Circle => circle_coverage(width, height, samples),
+        #[cfg(target_os = "linux")]
         CoverageShape::Ellipse => ellipse_coverage(width, height, samples),
         CoverageShape::Ring { radius, thickness } => ring_coverage(
             width,
@@ -62,6 +74,45 @@ pub(crate) fn shape_coverage(
             thickness as f32,
             samples,
         ),
+        #[cfg(windows)]
+        CoverageShape::Frame {
+            corners,
+            thickness: _,
+        } => corners_coverage(
+            width,
+            height,
+            [
+                corners[0] as f32,
+                corners[1] as f32,
+                corners[2] as f32,
+                corners[3] as f32,
+            ],
+            samples,
+        ),
+        #[cfg(windows)]
+        CoverageShape::CornersInset { corners, inset } => {
+            let inset = inset.max(0) as f32;
+            let inner_width = (width as f32 - inset * 2.0).max(0.0);
+            let inner_height = (height as f32 - inset * 2.0).max(0.0);
+            let corners = [
+                corners[0] as f32,
+                corners[1] as f32,
+                corners[2] as f32,
+                corners[3] as f32,
+            ];
+            supersampled(width, height, samples, |x, y| {
+                if inner_width <= 0.0 || inner_height <= 0.0 {
+                    return false;
+                }
+                rounded_contains_corners(
+                    x - inset,
+                    y - inset,
+                    inner_width,
+                    inner_height,
+                    corners,
+                )
+            })
+        }
     }
 }
 
@@ -69,7 +120,12 @@ pub(crate) fn shape_coverage(
 /// (`[top-left, top-right, bottom-right, bottom-left]`). A convex shape is
 /// fully covered wherever its four pixel corners agree, so only the arcs are
 /// supersampled.
-fn corners_coverage(width: usize, height: usize, corners: [f32; 4], samples: usize) -> Vec<u8> {
+pub(crate) fn corners_coverage(
+    width: usize,
+    height: usize,
+    corners: [f32; 4],
+    samples: usize,
+) -> Vec<u8> {
     let width_f = width as f32;
     let height_f = height as f32;
     let limit = (width_f.min(height_f) / 2.0).max(0.0);
@@ -94,6 +150,7 @@ fn circle_coverage(width: usize, height: usize, samples: usize) -> Vec<u8> {
 }
 
 /// Coverage of the ellipse inscribed in the bitmap.
+#[cfg(target_os = "linux")]
 fn ellipse_coverage(width: usize, height: usize, samples: usize) -> Vec<u8> {
     let width_f = width as f32;
     let height_f = height as f32;

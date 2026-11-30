@@ -17,7 +17,7 @@ provider）需要 showcase 风格的探针。
 | 解析器和模型 | `bamboo-native-ui-layout-core` 单元测试 |
 | 动态应用 | 用 `TestHost` 接收端调用 `Ui::apply_layout` |
 | 编译应用 | 检入的生成模块加上同一个 `TestHost` |
-| 宿主、UIA、IME | showcase 的 `--self-test` 和 `--a11y-dump` |
+| 宿主、UIA、IME | showcase 正常启动冒烟；`--self-test` 与 `--a11y-dump` 作为诊断 |
 
 ## 步骤
 
@@ -221,9 +221,12 @@ fn a_skin_attribute_reaches_the_widget() {
 ### 6. 运行宿主探针
 
 可移植测试无法覆盖窗口过程、原生编辑控件、
-IME、菜单、托盘或 UIA。这正是 showcase 探针的用途：
+IME、菜单、托盘或 UIA。每次改动的 Windows 门槛是一次普通的**启动冒烟**：
+构建、运行 showcase、确认窗口打开并保持运行，然后关闭。集成的探针是诊断
+工具，在平台层改动后可以运行：
 
 ```powershell
+cargo run -p bamboo-native-ui-showcase            # 启动冒烟（门槛）
 cargo run -p bamboo-native-ui-showcase -- --self-test
 cargo run -p bamboo-native-ui-showcase -- --a11y-dump
 cargo run -p bamboo-native-ui-showcase --no-default-features -- --self-test
@@ -233,7 +236,7 @@ cargo run -p bamboo-native-ui-showcase --no-default-features -- --a11y-dump
 `--self-test` 绘制 showcase、驱动一次原生编辑会话，并在
 成功时以 0 退出。`--a11y-dump` 附加一个真实的 UIA 客户端并打印树；
 非零退出意味着探针失败。在发布前以及
-平台层更改之后都要运行两者。对于启动崩溃，添加 `BAMBOO_UI_DEBUG=1`（参见
+平台层更改之后运行探针。对于启动崩溃，添加 `BAMBOO_UI_DEBUG=1`（参见
 [调试](debugging.md)）。
 
 ### 7. 在 bug 所在之处添加测试

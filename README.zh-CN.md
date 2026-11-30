@@ -21,7 +21,9 @@ Music Player 构建。Windows 使用 GDI + 脏矩形渲染，Linux 使用便携�
   窗口的整个生命周期内缓存。
 - 公共类型是平台中立的。Windows 用 GDI/Direct2D 绘制；Linux/X11 宿主使用
   便携的 BGRA 软件画板与 cosmic-text。原生菜单、对话框、托盘、UI
-  Automation 与 IME 仍仅限 Windows。
+  Automation 与 IME 仍仅限 Windows；在 Linux 上同名 `WindowHandle` 方法是
+  有文档的空桩，跨平台代码无需写 `cfg`。见
+  [平台支持](docs/zh/guides/platform-support.md)。
 
 ## 特性
 
@@ -46,10 +48,11 @@ Music Player 构建。Windows 使用 GDI + 脏矩形渲染，Linux 使用便携�
 
 ```powershell
 cargo test
-cargo run -p bamboo-native-ui-showcase
+cargo run -p bamboo-native-ui-showcase                  # 打开组件目录
+cargo run -p bamboo-native-ui-showcase -- --light
+# 诊断工具（不属于每次改动的门槛）：
 cargo run -p bamboo-native-ui-showcase -- --self-test   # 绘制一次，退出 0
 cargo run -p bamboo-native-ui-showcase -- --a11y-dump   # UIA 客户端检查 + 树
-cargo run -p bamboo-native-ui-showcase -- --light
 ```
 
 从另一个 crate 使用它。先克隆仓库：
@@ -107,6 +110,7 @@ fn main() -> windows::core::Result<()> {
 | [中文文档](docs/zh/index.md) | 完整中文文档；英文文档是完整来源，`zh/` 树与之镜像对应。 |
 | [llms.txt](docs/llms.txt) | 面向 AI 的索引，遵循 llmstxt.org 约定；中文版见 [llms.zh.txt](docs/llms.zh.txt)。 |
 | [AI reference](docs/en/ai/reference.md) | 一个自包含的上下文文件：crate 地图、特性、签名、控件目录、XML/主题语法；中文 AI 索引入口见 [llms.zh.txt](docs/llms.zh.txt)。 |
+| [平台支持](docs/zh/guides/platform-support.md) | Windows/Linux 能力矩阵、Linux 空桩行为，以及两个平台的构建/CI 方案。 |
 | 本地设计记录 | `docs/archive/`（未跟踪）：`API.md`、`DECISIONS.md`、`M7-XML.md`、`CUSTOM-WIDGETS.md`。 |
 
 使用 [Zensical](https://zensical.org/) 构建 HTML 站点（它读取 MkDocs 兼容的

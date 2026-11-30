@@ -124,6 +124,7 @@ XML 与工具：[布局文档](api/layout-documents.md)、
 - [调试](guides/debugging.md)
 - [测试](guides/testing.md)
 - [特性开关](guides/feature-flags.md)
+- [平台支持](guides/platform-support.md)
 - [无障碍](guides/accessibility.md)
 - [常见问题](guides/faq.md)
 - [调色板令牌](reference/palette-tokens.md)

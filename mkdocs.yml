@@ -177,6 +177,7 @@ nav:
       - Debugging: guides/debugging.md
       - Testing: guides/testing.md
       - Feature flags: guides/feature-flags.md
+      - Platform support: guides/platform-support.md
       - Custom GPU backends (wgpu): guides/custom-backend.md
       - Accessibility: guides/accessibility.md
       - FAQ: guides/faq.md

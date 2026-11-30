@@ -8,7 +8,11 @@
 - 框架（`Ui<M>`）持有保留式控件树、命中测试、焦点、悬停/按下状态以及脏区追踪。它只绘制脏矩形。
 - 每个窗口一个持久的后台缓冲；只块传送脏包围盒。**空闲即零绘制。** 没有定时器就不进行周期性重绘。
 - 绘制路径上禁止分配：借用文本/脏矩形，按窗口生命周期缓存字体、画刷和转换后的图像。
-- 公开类型与平台无关。Win32/GDI/D2D 宿主位于 `#[cfg(windows)]` 之后。框架在宿主边界上是**仅限 Windows** 的。
+- 公开类型与平台无关。宿主边界按目标拆分：`platform/windows`（Win32/GDI/D2D）
+  与 `platform/linux`（`x11rb`、软件画板、cosmic-text）实现同一套
+  `WindowBuilder`/`WindowHandle` 接口。原生菜单、对话框、托盘、通知、热键、
+  UI Automation 与 IME 仅限 Windows；在 Linux 上同名 `WindowHandle` 方法是有
+  文档的空桩（中性返回值、无效果）。Linux 目前也没有 AT-SPI 与输入法。
 - 消息：控件从 `input` 返回 `Option<M>`，其中 `M` 是应用的消息枚举。`ui.drain_messages()` 产出 `Vec<M>`。
 
 ## Crate 与依赖
@@ -446,7 +450,9 @@ ui.set_widget_registry(registry);
 7. 动态 XML 路径拒绝 `rust:` 值；编译模式接受它们。
 8. `clear_layout` 不会恢复矩形、滚动视口或内容。
 9. 滚动是由 `Ui` 管理的 `ScrollView`，而非一个控件。
-10. 宿主/平台层仅限 Windows；中性类型可在其他平台编译。
+10. Windows-only 方法在 Linux 上以空桩存在（例如 `register_hotkey` 返回
+    `false`、`show_dialog` 返回 `DialogId(0)`）；不要把中性返回值当作成功。
+    见 `docs/en/guides/platform-support.md`。
 
 ## 接下来看哪里
 
@@ -455,5 +461,6 @@ ui.set_widget_registry(registry);
 - `docs/en/widgets/` — 每个控件一页（用法、属性、事件、XML）。
 - `docs/en/api/` — 每个 API 领域一页。
 - `docs/en/guides/xml-layout-authoring.md` — 实用的 `.buixml` 指南。
+- `docs/en/guides/platform-support.md` — Windows/Linux 能力矩阵。
 - `docs/en/reference/xml-elements.md` — 每个 XML 属性/子元素。
 - `docs/archive/` — 设计记录与里程碑契约。

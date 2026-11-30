@@ -152,6 +152,7 @@ cargo run -p bamboo-native-ui-showcase --no-default-features -- --self-test
 ## 另请参阅
 
 - [Crate 与特性](../overview/architecture.md)
+- [平台支持](platform-support.md)
 - [06 — 编译期 XML](../quickstart/06-xml-compiled.md)
 - [XML 布局编写](xml-layout-authoring.md)
 - [主题](theming.md)

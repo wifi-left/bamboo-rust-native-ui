@@ -16,24 +16,31 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateGCAux, CreateWindowAux,
-    EventMask, Gcontext, ImageFormat, KeyButMask, PropMode, SelectionNotifyEvent,
-    SelectionRequestEvent, Window, WindowClass,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _,
+    CreateGCAux, CreateWindowAux, EventMask, Gcontext, ImageFormat, KeyButMask, PropMode,
+    SelectionNotifyEvent, SelectionRequestEvent, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use crate::a11y::AnnouncementPriority;
 use crate::backend::linux::software::{SoftwareCanvas, SoftwareResources};
 use crate::backend::Renderer;
+use crate::color::Rgba;
+use crate::dialog::{Dialog, DialogId, MessageIcon};
 use crate::event::{
     Cursor, Event as UiEvent, KeyCode, KeyEvent, MouseButton, PointerModifiers,
 };
 use crate::geometry::{Point, Rect, Size};
 use crate::host::{CloseReason, Host, PaintCtx, WindowVisualState};
-use crate::menu::MenuBarModel;
+use crate::hotkey::Hotkey;
+use crate::menu::{Menu, MenuBarModel, MenuSource};
+use crate::notification::{Notification, NotificationResult};
 use crate::theme::{Palette, ThemeSettings};
+use crate::tray::TrayIcon;
 use crate::ui::UiHost;
+use crate::WidgetId;
 
 use super::RunResult;
 
@@ -231,6 +238,8 @@ struct WindowState {
     selection_property: Atom,
     selection_owned: bool,
     last_click: Option<(Instant, Point, MouseButton)>,
+    invalidation_count: u64,
+    menu_bar: Option<MenuBarModel>,
     title: String,
     theme: ThemeSettings,
     dark: bool,
@@ -249,6 +258,7 @@ impl WindowState {
         if let Some(rect) = rect.intersect(self.full()) {
             if !rect.is_empty() {
                 self.dirty.push(rect);
+                self.invalidation_count = self.invalidation_count.saturating_add(1);
             }
         }
     }
@@ -806,6 +816,270 @@ impl WindowHandle<'_> {
         self.state.set_cursor(cursor);
     }
 
+    // -----------------------------------------------------------------------
+    // Windows-only surface, stubbed so cross-platform applications compile
+    // without `cfg`. These are documented as Windows only; Linux parity
+    // (menus/dialogs via GTK/XDG portal, trays, hotkeys, AT-SPI) is P5.
+    // -----------------------------------------------------------------------
+
+    /// Windows only: always `false` on Linux (no tooltip host).
+    pub fn tooltip_visible(&self) -> bool {
+        false
+    }
+
+    /// Windows only: always `false` on Linux (no native popup menu).
+    pub fn menu_active(&self) -> bool {
+        false
+    }
+
+    /// Alias for [`WindowHandle::menu_active`].
+    pub fn is_menu_open(&self) -> bool {
+        false
+    }
+
+    /// Windows only: always `None` on Linux.
+    pub fn active_menu_widget(&self) -> Option<WidgetId> {
+        None
+    }
+
+    /// Windows only: always `None` on Linux.
+    pub fn active_menu_source(&self) -> Option<MenuSource> {
+        None
+    }
+
+    /// Windows only: no popup is shown on Linux.
+    pub fn open_menu(
+        &mut self,
+        _widget: WidgetId,
+        _menu: Menu,
+        _anchor: Point,
+        _avoid: Option<Rect>,
+    ) {
+    }
+
+    /// Windows only: `false` on Linux (nothing was queued).
+    pub fn menu_click(&mut self, _widget: WidgetId, _command: u32) -> bool {
+        false
+    }
+
+    /// Windows only: the model is kept for [`WindowHandle::menu_bar`] but no
+    /// native bar is drawn (GTK menus are P5).
+    pub fn set_menu_bar(&mut self, menu_bar: Option<MenuBarModel>) {
+        self.state.menu_bar = menu_bar;
+    }
+
+    /// The menu bar model passed to [`WindowBuilder::menu_bar`] or
+    /// [`WindowHandle::set_menu_bar`]; no native bar is drawn on Linux.
+    pub fn menu_bar(&self) -> Option<&MenuBarModel> {
+        self.state.menu_bar.as_ref()
+    }
+
+    /// Windows only: always `false` on Linux (no native menu bar).
+    pub fn menu_bar_installed(&self) -> bool {
+        false
+    }
+
+    /// Edit the stored model; returns whether it changed. No native redraw
+    /// follows on Linux (menus are Windows only).
+    pub fn edit_menu_bar(&mut self, edit: impl FnOnce(&mut MenuBarModel) -> bool) -> bool {
+        let Some(model) = self.state.menu_bar.as_mut() else {
+            return false;
+        };
+        edit(model)
+    }
+
+    /// Windows only: no-op on Linux.
+    pub fn dismiss_menu(&mut self) {}
+
+    /// Windows only: always `false` on Linux.
+    pub fn edit_open_menu(&mut self, _edit: impl FnOnce(&mut Menu)) -> bool {
+        false
+    }
+
+    /// Alias for [`WindowHandle::dismiss_menu`].
+    pub fn dismiss_context_menu(&mut self) {}
+
+    /// Windows only: no dialog is shown; `DialogId(0)` is returned and no
+    /// [`crate::Host::dialog_finished`] follows (GTK/XDG portal is P5).
+    pub fn show_color_window(&mut self, _initial: Rgba, _allow_alpha: bool) -> DialogId {
+        DialogId(0)
+    }
+
+    /// Windows only: no dialog is shown; see
+    /// [`WindowHandle::show_color_window`].
+    pub fn show_dialog(&mut self, dialog: impl Into<Dialog>) -> DialogId {
+        let _ = dialog.into();
+        DialogId(0)
+    }
+
+    /// Windows only: no-op on Linux.
+    pub fn set_tray_icon(&mut self, _tray: Option<TrayIcon>) {}
+
+    /// Windows only: always `false` on Linux.
+    pub fn set_tray_icon_at(&mut self, _id: u32, _tray: Option<TrayIcon>) -> bool {
+        false
+    }
+
+    /// Windows only: always `false` on Linux.
+    pub fn tray_icon_visible(&self) -> bool {
+        false
+    }
+
+    /// Windows only: always `false` on Linux.
+    pub fn register_notification_shortcut(&self, _display_name: &str) -> bool {
+        false
+    }
+
+    /// Windows only: reports [`NotificationResult::Failed`] on Linux.
+    pub fn notify(&mut self, _notification: &Notification) -> NotificationResult {
+        NotificationResult::Failed
+    }
+
+    /// Windows only: always `false` on Linux.
+    pub fn show_tray_balloon(&mut self, _title: &str, _text: &str, _icon: MessageIcon) -> bool {
+        false
+    }
+
+    /// Windows only: always `false` on Linux.
+    pub fn show_tray_balloon_on(
+        &mut self,
+        _id: u32,
+        _title: &str,
+        _text: &str,
+        _icon: MessageIcon,
+    ) -> bool {
+        false
+    }
+
+    /// Windows only: always `false` on Linux (`XGrabKey` is P5).
+    pub fn register_hotkey(&mut self, _hotkey: Hotkey) -> bool {
+        false
+    }
+
+    /// Windows only: always empty on Linux.
+    pub fn registered_hotkeys(&self) -> Vec<Hotkey> {
+        Vec::new()
+    }
+
+    /// Windows only: always empty on Linux.
+    pub fn registered_window_hotkeys(&self) -> &[(Hotkey, u32)] {
+        &[]
+    }
+
+    /// Windows only: always `false` on Linux.
+    pub fn unregister_hotkey(&mut self, _hotkey: Hotkey) -> bool {
+        false
+    }
+
+    /// Windows only: always `false` on Linux.
+    pub fn register_window_hotkey(&mut self, _hotkey: Hotkey, _command: u32) -> bool {
+        false
+    }
+
+    /// Windows only: always `false` on Linux.
+    pub fn unregister_window_hotkey(&mut self, _hotkey: Hotkey) -> bool {
+        false
+    }
+
+    /// Windows only: no-op on Linux.
+    pub fn clear_window_hotkeys(&mut self) {}
+
+    /// Windows only: always empty on Linux.
+    pub fn window_hotkeys(&self) -> Vec<(Hotkey, u32)> {
+        Vec::new()
+    }
+
+    /// Windows only: always empty on Linux.
+    pub fn menu_hotkeys(&self) -> Vec<(Hotkey, u32)> {
+        Vec::new()
+    }
+
+    /// Windows only: no-op on Linux.
+    pub fn begin_hotkey_capture(&mut self) {}
+
+    /// Windows only: no-op on Linux.
+    pub fn cancel_hotkey_capture(&mut self) {}
+
+    /// Windows only: always `false` on Linux.
+    pub fn hotkey_capture_active(&self) -> bool {
+        false
+    }
+
+    /// Always `false` on Linux: non-Windows editors are painted, not native.
+    pub fn edit_active(&self) -> bool {
+        false
+    }
+
+    /// No-op on Linux: there is no native editor to commit.
+    pub fn end_edit(&mut self) {}
+
+    /// No-op on Linux: the UI Automation tree is Windows only (AT-SPI is P5).
+    pub fn a11y_refresh(&mut self) {}
+
+    /// No-op on Linux (AT-SPI is P5).
+    pub fn a11y_focus(&mut self, _id: Option<WidgetId>) {}
+
+    /// No-op on Linux (AT-SPI is P5).
+    pub fn a11y_announce(&mut self, _text: impl Into<String>) {}
+
+    /// No-op on Linux (AT-SPI is P5).
+    pub fn a11y_announce_with(
+        &mut self,
+        _text: impl Into<String>,
+        _priority: AnnouncementPriority,
+    ) {
+    }
+
+    /// Put `text` on the X11 clipboard (ICCCM `CLIPBOARD`, `UTF8_STRING`).
+    /// Always succeeds: the selection is owned until another client replaces
+    /// it, so `true` mirrors the Windows contract.
+    pub fn copy_text(&mut self, text: &str) -> bool {
+        self.state.clipboard = text.to_string();
+        self.state.selection_owned = true;
+        let _ = self
+            .state
+            .conn
+            .set_selection_owner(self.state.win, self.state.clipboard_atom, 0u32);
+        let _ = self.state.conn.flush();
+        true
+    }
+
+    /// Cumulative rectangle invalidations (diagnostics and benchmarks).
+    pub fn invalidations(&self) -> u64 {
+        self.state.invalidation_count
+    }
+
+    /// No-op on Linux: the event loop paints after every callback batch, so a
+    /// request from a callback is already satisfied without re-entering the
+    /// host.
+    pub fn flush(&mut self) {}
+
+    /// No-op on Linux: the portable painter composites overlays directly, so
+    /// there is no cached page to resynchronise.
+    pub fn resync_overlay(&mut self) {}
+
+    /// Raise the window above its siblings without activating it, then repaint.
+    pub fn raise(&mut self) {
+        let _ = self.state.conn.configure_window(
+            self.state.win,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        );
+        let _ = self.state.conn.flush();
+        self.state.invalidate_all();
+    }
+
+    /// Whether the window is mapped (Linux has no occlusion query, so this is
+    /// the visibility flag the host tracks).
+    pub fn exposed(&self) -> bool {
+        self.state.visible
+    }
+
+    /// Number of exposed client pieces: `1` when the window is mapped, `0`
+    /// otherwise (no per-rectangle exposure tracking on X11).
+    pub fn visible_pieces(&self) -> usize {
+        usize::from(self.state.visible)
+    }
+
     pub fn request_close(&mut self) {
         self.state.running = false;
     }
@@ -1156,12 +1430,13 @@ impl WindowBuilder {
             selection_property,
             selection_owned: false,
             last_click: None,
+            invalidation_count: 0,
+            menu_bar: self.menu_bar,
             title: self.title,
             theme: self.theme,
             dark: self.dark,
         };
         let mut state = state;
-        let _ = self.menu_bar;
         let _ = self.window_hotkeys;
         let _ = self.owner;
         let _ = self.app_id;

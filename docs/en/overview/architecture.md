@@ -9,7 +9,7 @@ The repository is a Cargo workspace with five members.
 
 | Crate | Package | Role |
 |---|---|---|
-| `crates/native-ui` | `bamboo-native-ui` | The framework: widgets, the `Ui<M>` container, the painter and backend traits, and the Windows host (`WindowBuilder`, `WindowHandle`). |
+| `crates/native-ui` | `bamboo-native-ui` | The framework: widgets, the `Ui<M>` container, the painter and backend traits, and the platform host (`WindowBuilder`, `WindowHandle` — Windows and Linux/X11). |
 | `crates/layout-core` | `bamboo-native-ui-layout-core` | The platform-neutral `.buixml` / `.buitheme` model, value types, canonical writer and generation hash. The XML reader is behind its `parse` feature. |
 | `crates/layout-codegen` | `bamboo-native-ui-layout-codegen` | Library plus CLI that turns a `.buixml` document into an ordinary Rust module (a `CompiledLayout` static and an `install` function). |
 | `crates/layout-macros` | `bamboo-native-ui-layout-macros` | The `layout_xml!` proc macro: expands the codegen output at compile time, with no separate generation step. |
@@ -23,10 +23,10 @@ used from a build script or a tool.
 ## Runtime layers
 
 ```
-  WM_* messages, WM_PAINT
+  WM_* messages / X11 events
             │
   ┌─────────▼──────────────────────────┐
-  │ WindowBuilder / WindowHandle       │  platform/window.rs  (Windows only)
+  │ WindowBuilder / WindowHandle       │  platform/windows/, platform/linux/
   │ message loop, DPI, timers,         │  normalizes input, owns one back
   │ dirty-rect merge, back-buffer blit │  buffer and the native surfaces
   └───────┬──────────────────▲─────────┘
@@ -61,7 +61,9 @@ and `platform/linux` (`x11rb`, the software canvas and cosmic-text) implement
 the same `Host`/`WindowHandle` surface. The `windows` and X11 crates are
 target-specific dependencies; everything above `Painter`/`Canvas` stays
 portable, which is what lets the widget tests run without a window. Native
-menus, dialogs, tray, UI Automation and IME are still Windows-only.
+menus, dialogs, tray, UI Automation and IME are still Windows-only; on Linux
+the matching `WindowHandle` methods are documented stubs (see
+[Platform support](../guides/platform-support.md)).
 
 ## Message flow
 

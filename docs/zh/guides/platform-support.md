@@ -1,0 +1,132 @@
+# 平台支持
+
+> 哪些操作系统运行框架的哪些部分、Linux/X11 宿主今天支持什么，以及
+> Windows-only API 在 Linux 上调用时的行为。
+
+Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容器、控件、
+绘制器与软件画布都可用；需要桌面外壳的平台集成能力——原生菜单、对话框、
+托盘、UI Automation、输入法——仅限 Windows，并在 Linux 上提供空桩，使跨平台
+应用无需到处写 `#[cfg]`。
+
+## 一览
+
+| 领域 | Windows | Linux/X11 | 说明 |
+|---|---|---|---|
+| 窗口宿主 | GDI 宿主（`Win32`） | `x11rb` 宿主 | 同一套 `WindowBuilder`/`WindowHandle`。 |
+| 渲染 | GDI（默认）、Direct2D 软件/硬件 | `SoftwareCanvas`（BGRA CPU） | Linux 的 `renderer()` 返回 `Renderer::Software`。 |
+| 脏区呈现 | GDI 脏区包围盒；D2D 同理 | MIT-SHM 上传，`PutImage` 回退 | `invalidate`/`invalidate_all`/`flush` 语义不变。 |
+| 文本 | GDI/DirectWrite | `cosmic-text` 整形 | 两端都支持回退字体、省略号与 CJK。 |
+| DPI | 逐显示器 DPI | `Xft.dpi` 与 `BAMBOO_UI_DPI` | `dpi`/`scale` 契约一致。 |
+| 鼠标、滚轮、双击 | 是 | 是 | 同一 `Event` 流。 |
+| 键盘 | VK 映射 | X11 keysym 映射 | `KeyCode` 与修饰键不变。 |
+| 光标 | 是 | 是 | 控件行为决定光标。 |
+| 剪贴板 | 是 | ICCCM `CLIPBOARD`/`UTF8_STRING` | 双向；绘制编辑器可复制/粘贴。 |
+| 控件、`Ui<M>`、布局辅助 | 是 | 是 | 平台无关；所有控件两端都能绘制。 |
+| `.buixml`/`.buitheme` 文档 | 是 | 是 | 由特性开关控制，不按平台编译。 |
+| 绘制文本编辑器 | 可选 | 默认 | 非 Windows 上 `TextEdit`/`TextArea`/`PasswordBox` 默认 `.painted()`。 |
+| 原生文本编辑器（`EDIT`） | 是 | 否 | 仅 Windows；Linux 使用绘制编辑器。 |
+| 窗口菜单栏 | 是 | 否（保存模型） | 命令与加速键仅 Windows。 |
+| 上下文/弹出菜单 | 是 | 否 | `open_menu`、`menu_click`、`dismiss_menu` 为空桩。 |
+| 工具提示 | 是 | 否 | `tooltip_visible()` 返回 `false`。 |
+| 系统对话框与取色窗口 | 是 | 否 | `show_dialog` 返回 `DialogId(0)`，不触发回调。 |
+| 托盘图标、气泡、通知 | 是 | 否 | `set_tray_icon_at`、`notify`、`show_tray_balloon*` 为空桩。 |
+| 全局热键（`RegisterHotKey`） | 是 | 否 | `register_hotkey` 返回 `false`。 |
+| 窗口快捷键 | 是 | 否 | `register_window_hotkey` 返回 `false`。 |
+| UI Automation | 是 | 否 | 树构建共享；提供者仅 Windows。 |
+| AT-SPI | 否 | 否 | 计划中（P5）。 |
+| 输入法组合输入 | 是 | 否 | Linux 计划用 IBus/GTK IM module（P5）。 |
+| OLE 拖放 | 是 | 否 | `start_drag` 返回 `false`；`files_dropped` 不会触发。 |
+| 手柄（XInput） | 是 | 否 | 非 Windows 的 `read_gamepad` 返回 `None`。 |
+| `CustomBackend`（GPU 呈现） | 是 | 否 | 两端都暴露句柄；只有 Windows 呈现。 |
+| `--self-test` | 完整目录（诊断） | 4 帧冒烟 | Linux 冒烟是 Linux 的 CI 门槛；Windows CI 只做正常启动。 |
+| `--a11y-dump` / `--bench` | 是（诊断） | 未实现 | 不属于 Windows CI 门槛。 |
+
+## Linux 上的 Windows-only API
+
+两个目标的 `WindowHandle` 公开接口完全一致。在 Linux 上，Windows-only 调用是
+安全的空桩而不是编译错误：接入了菜单、托盘或热键的应用仍能构建并运行
+（只是不产生效果）。返回值被设计为可预测、无副作用：
+
+| 方法 | Linux 返回值 |
+|---|---|
+| `tooltip_visible`、`menu_active`、`is_menu_open`、`menu_bar_installed`、`tray_icon_visible`、`hotkey_capture_active`、`edit_active` | `false` |
+| `active_menu_widget`、`active_menu_source` | `None` |
+| `menu_click`、`set_tray_icon_at`、`register_notification_shortcut`、`register_hotkey`、`unregister_hotkey`、`register_window_hotkey`、`unregister_window_hotkey`、`show_tray_balloon`、`show_tray_balloon_on`、`edit_open_menu` | `false` |
+| `registered_hotkeys`、`registered_window_hotkeys`、`window_hotkeys`、`menu_hotkeys` | 空 |
+| `show_dialog`、`show_color_window` | `DialogId(0)`；不会触发 `Host::dialog_finished` |
+| `notify` | `NotificationResult::Failed` |
+| `set_menu_bar`、`edit_menu_bar` | 保存模型，`menu_bar()` 可读回；不绘制原生菜单栏 |
+| `open_menu`、`dismiss_menu`、`dismiss_context_menu`、`clear_window_hotkeys`、`begin_hotkey_capture`、`cancel_hotkey_capture`、`end_edit`、`a11y_refresh`、`a11y_focus`、`a11y_announce*`、`flush`、`resync_overlay` | 无操作 |
+
+有两个调用在 Linux 上是真实实现：`copy_text` 写入 X11 剪贴板并返回 `true`，
+`raise` 把窗口提到同级之上。`invalidations()` 在两个平台都统计脏区。
+
+如果应用依赖某个 Windows-only 能力的**结果**，请用 `cfg!(windows)` 之类的
+目标判断包住该功能，而不是依赖空桩的中性返回值。
+
+## 选择平台
+
+目标决定宿主：`platform/mod.rs` 编译 `platform/windows` 或 `platform/linux`；
+`lib.rs` 从活动平台重导出 `WindowBuilder`、`WindowHandle` 与 `RunResult`。
+`RunResult` 在 Windows 是 `windows::core::Result`，在 Linux 是
+`std::io::Result`。
+
+只编译目标平台的 crate：`windows`/`windows-core` 位于 `cfg(windows)` 下，
+`x11rb`/`cosmic-text`/`libc` 位于 `cfg(target_os = "linux")` 下。可这样确认：
+
+```console
+$ cargo tree --target x86_64-unknown-linux-gnu    # 无 windows crate
+$ cargo tree | grep -E 'wgpu|ash'                 # 任何模式下都没有
+```
+
+`gdi` 是唯一的默认特性，在 Linux 上不生效；Linux 宿主始终存在，因此默认
+`cargo build` 就能开窗。`Renderer` 的 `Gdi`/`D2dSoftware`/`D2dHardware`
+名称在两端都能解析，但只有 Windows 会切换画板；Linux 用软件画布绘制。
+
+## 构建与测试
+
+Windows（PowerShell）：
+
+```powershell
+cargo build                                       # 0 warning
+cargo test
+cargo run -p bamboo-native-ui-showcase            # 正常启动：开窗、查看、关闭
+```
+
+Windows 的门槛是正常启动冒烟：showcase 打开窗口并保持运行。`--self-test`
+与 `--a11y-dump` 仍作为诊断工具存在，但不属于每次改动的门槛。
+
+Linux（Ubuntu 24.04；参考环境是 WSL）：
+
+```bash
+sudo apt-get install -y build-essential pkg-config xvfb fonts-noto-cjk
+cargo build
+cargo test
+bash scripts/linux-smoke.sh      # 启动 TCP Xvfb 并运行 --self-test
+```
+
+冒烟脚本显式指定显示号（默认 `98`），并通过 `DISPLAY=127.0.0.1:98` 连接：
+`x11rb` 不会连接某些 `xvfb-run` 版本创建的抽象本地 socket。若要手动查看，
+可直接在 WSLg 下运行 showcase（`DISPLAY=:0`）。
+
+`.github/workflows/ci.yml` 运行两个任务：`windows-latest` 构建、测试并正常启动
+showcase（启动冒烟）；`ubuntu-latest` 构建、测试并运行 TCP-Xvfb 冒烟。
+M8 不跑 GPU 测试。
+
+## 后续计划
+
+Linux 对等能力属于后续里程碑（P5），每一项都是明确的决策，而不是与 Win32
+逐条对齐的承诺：
+
+- 通过 **IBus/GTK IM module** 支持输入法。
+- 通过 **GTK / XDG portal** 支持原生菜单与对话框。
+- 托盘/通知、`XGrabKey` 热键、XDND 拖放、AT-SPI、evdev 手柄与 Wayland 宿主。
+- 内置 Vulkan 呈现只在应用明确提出时重新评估；当前的 GPU 方案是
+  [`CustomBackend`](custom-backend.md) 接口。
+
+## 参见
+
+- [架构](../overview/architecture.md) —— 平台/后端拆分。
+- [特性开关](feature-flags.md) —— 构建组合。
+- [自定义 GPU 后端](custom-backend.md) —— 自行呈现像素。
+- [测试](testing.md) —— 测试矩阵。

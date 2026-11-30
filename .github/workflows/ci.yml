@@ -1,0 +1,72 @@
+# Windows + Linux build/test/smoke gate (M8 P4).
+#
+# Windows exercises the GDI/Direct2D host and the full showcase self-test and
+# accessibility dump. Linux builds the portable X11 host and runs the headless
+# smoke test on Xvfb over TCP (`scripts/linux-smoke.sh`): x11rb does not connect
+# to the abstract Unix socket that `xvfb-run` creates on some runners. M8 has no
+# GPU tests; the software/Direct2D paths are covered by the unit suites.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  windows:
+    name: Windows (GDI/D2D)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+      - name: Build (0 warnings)
+        run: cargo build --workspace
+      - name: Test
+        run: cargo test --workspace
+      # No --self-test / --a11y-dump: the Windows gate is a plain startup
+      # smoke (user decision 2026-11-30). The window must open and stay up
+      # for a few seconds instead of exiting early.
+      - name: Startup smoke
+        shell: pwsh
+        run: |
+          $exe = "target\debug\showcase.exe"
+          $process = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 4
+          if ($process.HasExited) {
+            throw "showcase exited early with code $($process.ExitCode)"
+          }
+          $null = $process.CloseMainWindow()
+          if (-not $process.WaitForExit(5000)) {
+            $process.Kill()
+          }
+          "startup smoke: window opened and stayed up"
+
+  linux:
+    name: Linux (X11 + software)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux
+      - name: Install X11 test tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config xvfb fonts-noto-cjk
+      - name: Build (0 warnings)
+        run: cargo build --workspace
+      - name: Build without default features
+        run: cargo build -p bamboo-native-ui --no-default-features
+      - name: Test
+        run: cargo test --workspace
+      - name: Headless smoke (TCP Xvfb)
+        run: scripts/linux-smoke.sh
