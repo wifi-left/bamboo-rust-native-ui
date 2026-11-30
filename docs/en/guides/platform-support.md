@@ -32,13 +32,13 @@ cross-platform application compiles without `#[cfg]`.
 | Tooltips | yes | no | `tooltip_visible()` returns `false`. |
 | System dialogs + color window | yes | no | `show_dialog` returns `DialogId(0)`; no callback. |
 | Tray icon, balloons, notifications | yes | no | `set_tray_icon_at`, `notify`, `show_tray_balloon*` are stubs. |
-| Global hotkeys (`RegisterHotKey`) | yes | no | `register_hotkey` returns `false`. |
-| Window shortcuts | yes | no | `register_window_hotkey` returns `false`. |
+| Global hotkeys | yes (`RegisterHotKey`) | yes (`XGrabKey`) | `register_hotkey` returns `false` when the chord has no keycode or another client owns it. |
+| Window shortcuts | yes | yes | Same chord matching and `menu_bar_command` routing. |
 | UI Automation | yes | no | Tree building is shared; the provider is Windows only. |
 | AT-SPI | no | no | Planned (P5). |
 | IME composition | yes | no | Linux IME is planned via IBus/GTK IM module (P5). |
-| OLE drag and drop | yes | no | `start_drag` returns `false`; `files_dropped` never fires. |
-| Gamepad (XInput) | yes | no | `read_gamepad` returns `None` off Windows. |
+| Drag and drop | yes (OLE) | drop target (XDND) | Linux accepts files/text dropped in; starting a drag from the window is not implemented. |
+| Gamepad (XInput) | yes | yes (evdev) | Linux reads `/dev/input/event*`; needs the `input` group. |
 | `CustomBackend` (GPU present) | yes | no | Handles are exposed on both; only Windows presents. |
 | `--self-test` | full catalog (diagnostic) | 4-frame smoke | The Linux smoke is the Linux CI gate; Windows CI opens and closes normally. |
 | `--a11y-dump` / `--bench` | yes (diagnostics) | not implemented | Not part of the Windows CI gate. |
@@ -47,23 +47,27 @@ cross-platform application compiles without `#[cfg]`.
 
 The `WindowHandle` surface is identical on both targets. On Linux a
 Windows-only call is a safe stub rather than a compile error, so application
-code that wires menus, a tray icon or a hotkey still builds and runs (it just
+code that wires menus, a tray icon or a dialog still builds and runs (it just
 does nothing). The behavior is chosen to be harmless and predictable:
 
 | Method | Returns on Linux |
 |---|---|
-| `tooltip_visible`, `menu_active`, `is_menu_open`, `menu_bar_installed`, `tray_icon_visible`, `hotkey_capture_active`, `edit_active` | `false` |
+| `tooltip_visible`, `menu_active`, `is_menu_open`, `menu_bar_installed`, `tray_icon_visible`, `edit_active` | `false` |
 | `active_menu_widget`, `active_menu_source` | `None` |
-| `menu_click`, `set_tray_icon_at`, `register_notification_shortcut`, `register_hotkey`, `unregister_hotkey`, `register_window_hotkey`, `unregister_window_hotkey`, `show_tray_balloon`, `show_tray_balloon_on`, `edit_open_menu` | `false` |
-| `registered_hotkeys`, `registered_window_hotkeys`, `window_hotkeys`, `menu_hotkeys` | empty |
+| `menu_click`, `set_tray_icon_at`, `register_notification_shortcut`, `show_tray_balloon`, `show_tray_balloon_on`, `edit_open_menu` | `false` |
 | `show_dialog`, `show_color_window` | `DialogId(0)`; no `Host::dialog_finished` follows |
 | `notify` | `NotificationResult::Failed` |
 | `set_menu_bar`, `edit_menu_bar` | the model is stored and read back by `menu_bar()`; no native bar is drawn |
-| `open_menu`, `dismiss_menu`, `dismiss_context_menu`, `clear_window_hotkeys`, `begin_hotkey_capture`, `cancel_hotkey_capture`, `end_edit`, `a11y_refresh`, `a11y_focus`, `a11y_announce*`, `flush`, `resync_overlay` | no-op |
+| `open_menu`, `dismiss_menu`, `dismiss_context_menu`, `end_edit`, `a11y_refresh`, `a11y_focus`, `a11y_announce*`, `flush`, `resync_overlay` | no-op |
 
-Two calls are real on Linux: `copy_text` writes the X11 clipboard (and returns
-`true`), and `raise` restacks the window above its siblings. `invalidations()`
-counts damage on both targets.
+Real on Linux as well: `copy_text` (X11 clipboard) and `raise` (restack); the
+whole hotkey API (window shortcuts, `XGrabKey` globals, capture); the XDND drop
+target (`drag_enter`/`drag_over`/`drag_drop`/`drag_leave` and `files_dropped`);
+`read_gamepad`; and `invalidations()`, which counts damage on both targets.
+
+XDND delivers the payload only at drop time, so `drag_enter`/`drag_over` see an
+empty `DragData` of the offered kind (`Files` for `text/uri-list`, `Text`
+otherwise); `drag_drop` receives the decoded files/text.
 
 An application that needs the *result* of a Windows-only feature should gate
 that feature on the target, for example with `cfg!(windows)` around a tray
@@ -124,13 +128,14 @@ TCP-Xvfb smoke. There are no GPU tests in M8.
 
 ## What is planned
 
-Linux parity is a later milestone (P5), and each item is a decision, not a
-promise of parity with Win32:
+Linux parity continues in later milestones (P5), and each item is a decision,
+not a promise of parity with Win32:
 
 - IME via the **IBus/GTK IM module**.
 - Native menus and dialogs via **GTK / XDG portal**.
-- Tray/notifications, `XGrabKey` hotkeys, XDND drag and drop, AT-SPI, evdev
-  gamepads, and a Wayland host.
+- Tray/notifications (StatusNotifier), AT-SPI, and a Wayland host.
+- Starting a drag *from* a window (the XDND source half) and richer drag
+  payloads.
 - A built-in Vulkan presenter is re-evaluated only if an application asks; the
   current GPU story is the [`CustomBackend`](custom-backend.md) seam.
 

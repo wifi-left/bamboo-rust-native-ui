@@ -11,14 +11,16 @@
 use std::collections::HashSet;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _,
-    CreateGCAux, CreateWindowAux, EventMask, Gcontext, ImageFormat, KeyButMask, PropMode,
-    SelectionNotifyEvent, SelectionRequestEvent, StackMode, Window, WindowClass,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
+    ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
+    GrabMode, ImageFormat, KeyButMask, ModMask, PropMode, SelectionNotifyEvent,
+    SelectionRequestEvent, StackMode, Window, WindowClass, CLIENT_MESSAGE_EVENT,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -29,13 +31,14 @@ use crate::backend::linux::software::{SoftwareCanvas, SoftwareResources};
 use crate::backend::Renderer;
 use crate::color::Rgba;
 use crate::dialog::{Dialog, DialogId, MessageIcon};
+use crate::drag::{DragData, DropEffect};
 use crate::event::{
     Cursor, Event as UiEvent, KeyCode, KeyEvent, MouseButton, PointerModifiers,
 };
 use crate::geometry::{Point, Rect, Size};
 use crate::host::{CloseReason, Host, PaintCtx, WindowVisualState};
-use crate::hotkey::Hotkey;
-use crate::menu::{Menu, MenuBarModel, MenuSource};
+use crate::hotkey::{Hotkey, HotkeyModifiers};
+use crate::menu::{Menu, MenuBarModel, MenuDecision, MenuEvent, MenuSource};
 use crate::notification::{Notification, NotificationResult};
 use crate::theme::{Palette, ThemeSettings};
 use crate::tray::TrayIcon;
@@ -99,6 +102,23 @@ impl KeyMap {
             .copied()
             .unwrap_or(0)
     }
+
+    /// Every keycode whose unshifted keysym maps to `vk`. Global hotkeys grab
+    /// keycodes, so a chord is translated from the platform-neutral virtual-key
+    /// code through the live keyboard map.
+    fn keycodes_for_vk(&self, vk: u16) -> Vec<u8> {
+        if self.per == 0 {
+            return Vec::new();
+        }
+        let count = self.keysyms.len() / self.per;
+        (0..count)
+            .map(|index| (self.min as usize + index).min(u8::MAX as usize) as u8)
+            .filter(|&keycode| {
+                keysym_key(self.keysym(keycode, false, false)).and_then(KeyCode::to_vk)
+                    == Some(vk)
+            })
+            .collect()
+    }
 }
 
 fn keysym_char(keysym: u32) -> Option<char> {
@@ -139,6 +159,181 @@ fn keysym_key(keysym: u32) -> Option<KeyCode> {
         }
     };
     Some(code)
+}
+
+/// X11 modifier state as the platform-neutral [`HotkeyModifiers`]. Super
+/// (`Mod4`) maps to the Win key of the shared `Hotkey` type.
+fn hotkey_modifiers(state: KeyButMask) -> HotkeyModifiers {
+    HotkeyModifiers {
+        ctrl: state.contains(KeyButMask::CONTROL),
+        shift: state.contains(KeyButMask::SHIFT),
+        alt: state.contains(KeyButMask::MOD1),
+        win: state.contains(KeyButMask::MOD4),
+    }
+}
+
+/// The `ModMask` bits for a chord (used by `XGrabKey`). Caps Lock and Num Lock
+/// are added by the grab itself, not here.
+fn hotkey_grab_mask(modifiers: HotkeyModifiers) -> u16 {
+    let mut mask = 0u16;
+    if modifiers.shift {
+        mask |= u16::from(ModMask::SHIFT);
+    }
+    if modifiers.ctrl {
+        mask |= u16::from(ModMask::CONTROL);
+    }
+    if modifiers.alt {
+        mask |= u16::from(ModMask::M1);
+    }
+    if modifiers.win {
+        mask |= u16::from(ModMask::M4);
+    }
+    mask
+}
+
+/// Whether a keysym is a bare modifier key (Shift/Control/Alt/Super/...).
+/// Shortcut capture keeps waiting when one is pressed.
+fn is_modifier_keysym(keysym: u32) -> bool {
+    matches!(
+        keysym,
+        0xffe1..=0xffee // Shift_L .. Hyper_R
+            | 0xff7e // Mode_switch
+            | 0xfe03 // ISO_Level3_Shift
+            | 0xfe08 // ISO_Next_Group
+            | 0xfe0a // ISO_Prev_Group
+    )
+}
+
+/// First command whose chord matches `vk` and the exact modifier state. The
+/// same rule the Windows host applies to its two shortcut tables.
+fn hotkey_command(
+    hotkeys: &[(Hotkey, u32)],
+    vk: u16,
+    modifiers: HotkeyModifiers,
+) -> Option<u32> {
+    hotkeys
+        .iter()
+        .find(|(hotkey, _)| hotkey.vk == vk && hotkey.modifiers == modifiers)
+        .map(|(_, command)| *command)
+}
+
+// ---------------------------------------------------------------------------
+// XDND (drop target)
+// ---------------------------------------------------------------------------
+
+/// Atoms used by the XDND drop-target protocol (the receiving half; starting
+/// a drag from this window is not implemented yet).
+struct XdndAtoms {
+    aware: Atom,
+    enter: Atom,
+    position: Atom,
+    status: Atom,
+    leave: Atom,
+    drop: Atom,
+    finished: Atom,
+    selection: Atom,
+    action_copy: Atom,
+    action_move: Atom,
+    action_link: Atom,
+    type_list: Atom,
+    uri_list: Atom,
+    text_plain: Atom,
+    utf8_plain: Atom,
+}
+
+impl XdndAtoms {
+    fn new(conn: &RustConnection) -> io::Result<Self> {
+        Ok(Self {
+            aware: intern(conn, b"XdndAware")?,
+            enter: intern(conn, b"XdndEnter")?,
+            position: intern(conn, b"XdndPosition")?,
+            status: intern(conn, b"XdndStatus")?,
+            leave: intern(conn, b"XdndLeave")?,
+            drop: intern(conn, b"XdndDrop")?,
+            finished: intern(conn, b"XdndFinished")?,
+            selection: intern(conn, b"XdndSelection")?,
+            action_copy: intern(conn, b"XdndActionCopy")?,
+            action_move: intern(conn, b"XdndActionMove")?,
+            action_link: intern(conn, b"XdndActionLink")?,
+            type_list: intern(conn, b"XdndTypeList")?,
+            uri_list: intern(conn, b"text/uri-list")?,
+            text_plain: intern(conn, b"text/plain")?,
+            utf8_plain: intern(conn, b"text/plain;charset=utf-8")?,
+        })
+    }
+}
+
+/// Decode `%XX` escapes in a URI path (UTF-8). Invalid escapes are kept
+/// literally.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(value) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                out.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The local path of a `file:` URI, or `None` for another scheme.
+fn file_uri_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file:")?;
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let path = if rest.starts_with('/') {
+        rest
+    } else {
+        &rest[rest.find('/')?..]
+    };
+    Some(PathBuf::from(percent_decode(path)))
+}
+
+/// Turn an XDND `text/uri-list` payload into file paths, or a `text/plain`
+/// payload into text. Lines starting with `#` are comments; non-`file:` URIs
+/// are kept as text.
+fn parse_drop_text(text: &str, prefer_files: bool) -> DragData {
+    let mut files = Vec::new();
+    let mut other = String::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match file_uri_path(line) {
+            Some(path) => files.push(path),
+            None => {
+                if !other.is_empty() {
+                    other.push('\n');
+                }
+                other.push_str(line);
+            }
+        }
+    }
+    if prefer_files && !files.is_empty() {
+        DragData::Files(files)
+    } else if !other.is_empty() {
+        DragData::Text(other)
+    } else {
+        DragData::Files(files)
+    }
+}
+
+/// XDND packs a point into one 32-bit word: x in the high half, y in the low.
+fn unpack_coords(packed: u32) -> (i16, i16) {
+    ((packed >> 16) as u16 as i16, (packed & 0xffff) as u16 as i16)
+}
+
+fn pack_coords(x: i16, y: i16) -> u32 {
+    ((x as u16 as u32) << 16) | (y as u16 as u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +401,7 @@ impl Drop for ShmBuffer {
 struct WindowState {
     conn: RustConnection,
     win: Window,
+    root: Window,
     gc: Gcontext,
     depth: u8,
     wm_delete: Atom,
@@ -240,6 +436,20 @@ struct WindowState {
     last_click: Option<(Instant, Point, MouseButton)>,
     invalidation_count: u64,
     menu_bar: Option<MenuBarModel>,
+    window_hotkeys: Vec<(Hotkey, u32)>,
+    menu_hotkeys: Vec<(Hotkey, u32)>,
+    /// Global registrations and the (keycode, modifier mask) pairs grabbed.
+    hotkeys: Vec<(Hotkey, Vec<(u8, u16)>)>,
+    hotkey_capture: bool,
+    /// Keycodes whose `KeyPress` was consumed by a hotkey or capture, so the
+    /// matching `KeyRelease` is not forwarded to the page.
+    consumed_keys: HashSet<u8>,
+    xdnd: XdndAtoms,
+    xdnd_source: Option<Window>,
+    xdnd_accepted: bool,
+    xdnd_uri: bool,
+    xdnd_over: bool,
+    xdnd_pos: Point,
     title: String,
     theme: ThemeSettings,
     dark: bool,
@@ -317,6 +527,385 @@ impl WindowState {
                 self.caret_next = Some(now + CARET_BLINK);
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Hotkeys (window shortcuts, XGrabKey globals, capture)
+    // -----------------------------------------------------------------------
+
+    /// Command of the first registered chord matching this key press. The
+    /// application's window shortcuts win over the menu bar's accelerators.
+    fn window_hotkey_command(&self, vk: u16, modifiers: HotkeyModifiers) -> Option<u32> {
+        hotkey_command(&self.window_hotkeys, vk, modifiers)
+            .or_else(|| hotkey_command(&self.menu_hotkeys, vk, modifiers))
+    }
+
+    /// The global registration matching this chord, if any.
+    fn global_hotkey(&self, vk: u16, modifiers: HotkeyModifiers) -> Option<Hotkey> {
+        self.hotkeys
+            .iter()
+            .find(|(hotkey, _)| hotkey.vk == vk && hotkey.modifiers == modifiers)
+            .map(|(hotkey, _)| *hotkey)
+    }
+
+    fn dispatch_hotkey(&mut self, hotkey: Hotkey) {
+        let _ = self.with_host(|host, window| host.hotkey(hotkey, window));
+    }
+
+    fn dispatch_menu_bar_command(&mut self, command: u32) {
+        if command == 0 {
+            return;
+        }
+        let mut command = command;
+        let handled = self.with_host(|host, window| {
+            matches!(
+                host.menu_event(
+                    &mut MenuEvent::Selected {
+                        widget: None,
+                        source: MenuSource::MenuBar,
+                        command: &mut command,
+                    },
+                    window,
+                ),
+                MenuDecision::Handled
+            )
+        });
+        if handled == Some(true) {
+            return;
+        }
+        let _ = self.with_host(|host, window| host.menu_bar_command(command, window));
+    }
+
+    fn begin_hotkey_capture(&mut self) {
+        self.hotkey_capture = true;
+    }
+
+    fn cancel_hotkey_capture(&mut self) {
+        if self.hotkey_capture {
+            self.finish_hotkey_capture(None);
+        }
+    }
+
+    fn capture_hotkey(&mut self, keysym: u32, vk: u16, modifiers: HotkeyModifiers) {
+        if is_modifier_keysym(keysym) {
+            // Keep waiting for the actual key.
+            return;
+        }
+        if vk == 0x1B {
+            self.finish_hotkey_capture(None);
+            return;
+        }
+        let hotkey = Hotkey::from_vk(modifiers, vk);
+        if hotkey.is_global_safe() {
+            self.finish_hotkey_capture(Some(hotkey));
+        }
+        // A bare printable key is not a valid shortcut; keep capturing.
+    }
+
+    fn finish_hotkey_capture(&mut self, hotkey: Option<Hotkey>) {
+        self.hotkey_capture = false;
+        let _ = self.with_host(|host, window| host.hotkey_captured(hotkey, window));
+    }
+
+    /// Register a system-wide grab. `false` when the key has no keycode in the
+    /// current map or another client already owns the chord (`BadAccess`).
+    fn grab_hotkey(&mut self, hotkey: Hotkey) -> bool {
+        if self.hotkeys.iter().any(|(registered, _)| *registered == hotkey) {
+            return true;
+        }
+        let keycodes = self.keymap.keycodes_for_vk(hotkey.vk);
+        if keycodes.is_empty() {
+            return false;
+        }
+        let base = hotkey_grab_mask(hotkey.modifiers);
+        let lock = u16::from(ModMask::LOCK);
+        let num = u16::from(ModMask::M2);
+        let mut grabbed = Vec::new();
+        for keycode in keycodes {
+            for extra in [0u16, lock, num, lock | num] {
+                let mask = base | extra;
+                let result = self
+                    .conn
+                    .grab_key(
+                        false,
+                        self.win,
+                        ModMask::from(mask),
+                        keycode,
+                        GrabMode::ASYNC,
+                        GrabMode::ASYNC,
+                    )
+                    .map(|cookie| cookie.check());
+                match result {
+                    Ok(Ok(())) => grabbed.push((keycode, mask)),
+                    _ => {
+                        for (code, mask) in grabbed.drain(..) {
+                            let _ = self.conn.ungrab_key(
+                                code,
+                                self.win,
+                                ModMask::from(mask),
+                            );
+                        }
+                        let _ = self.conn.flush();
+                        return false;
+                    }
+                }
+            }
+        }
+        let _ = self.conn.flush();
+        self.hotkeys.push((hotkey, grabbed));
+        true
+    }
+
+    fn ungrab_hotkey(&mut self, hotkey: Hotkey) -> bool {
+        let Some(position) = self
+            .hotkeys
+            .iter()
+            .position(|(registered, _)| *registered == hotkey)
+        else {
+            return false;
+        };
+        let (_, grabs) = self.hotkeys.remove(position);
+        for (code, mask) in grabs {
+            let _ = self
+                .conn
+                .ungrab_key(code, self.win, ModMask::from(mask));
+        }
+        let _ = self.conn.flush();
+        true
+    }
+
+    /// Re-grab every global hotkey after a keyboard remap (the keycodes are
+    /// live indices into the new map).
+    fn refresh_hotkeys(&mut self) {
+        let old = std::mem::take(&mut self.hotkeys);
+        for (_, grabs) in &old {
+            for &(code, mask) in grabs {
+                let _ = self.conn.ungrab_key(code, self.win, ModMask::from(mask));
+            }
+        }
+        for (hotkey, _) in old {
+            let _ = self.grab_hotkey(hotkey);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // XDND drop target
+    // -----------------------------------------------------------------------
+
+    fn client_message(&mut self, message: ClientMessageEvent) {
+        if message.format != 32 {
+            return;
+        }
+        let data = message.data.as_data32();
+        if message.type_ == self.xdnd.enter {
+            self.xdnd_enter(data);
+            return;
+        }
+        if message.type_ == self.xdnd.position {
+            self.xdnd_position(data);
+            return;
+        }
+        if message.type_ == self.xdnd.leave {
+            self.xdnd_leave(data);
+            return;
+        }
+        if message.type_ == self.xdnd.drop {
+            self.xdnd_drop(data);
+            return;
+        }
+        if data[0] == self.wm_delete {
+            let close = self
+                .with_host(|host, window| host.close_requested(CloseReason::User, window))
+                .unwrap_or(true);
+            if close {
+                self.running = false;
+            }
+        }
+    }
+
+    fn xdnd_types(&self, source: Window, data: [u32; 5]) -> Vec<Atom> {
+        if data[1] & 1 == 0 {
+            return data[2..5].iter().copied().filter(|atom| *atom != 0).collect();
+        }
+        self.conn
+            .get_property(
+                true,
+                source,
+                self.xdnd.type_list,
+                AtomEnum::ATOM,
+                0,
+                32,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| reply.value32().map(|values| values.collect()))
+            .unwrap_or_default()
+    }
+
+    fn xdnd_enter(&mut self, data: [u32; 5]) {
+        let source = data[0] as Window;
+        let types = self.xdnd_types(source, data);
+        let uri = types.contains(&self.xdnd.uri_list);
+        let text = types
+            .iter()
+            .any(|atom| *atom == self.xdnd.text_plain || *atom == self.xdnd.utf8_plain);
+        self.xdnd_source = Some(source);
+        self.xdnd_accepted = uri || text;
+        self.xdnd_uri = uri;
+        self.xdnd_over = false;
+        self.send_xdnd_status(source, self.xdnd_accepted, None, DropEffect::Copy);
+    }
+
+    fn xdnd_position(&mut self, data: [u32; 5]) {
+        let source = data[0] as Window;
+        if self.xdnd_source != Some(source) || !self.xdnd_accepted {
+            self.send_xdnd_status(source, false, None, DropEffect::None);
+            return;
+        }
+        let (root_x, root_y) = unpack_coords(data[2]);
+        let pos = self.client_point(root_x, root_y);
+        self.xdnd_pos = pos;
+        let payload = self.xdnd_payload_hint();
+        let effect = if self.xdnd_over {
+            self.with_host(|host, window| host.drag_over(&payload, pos, window))
+        } else {
+            self.xdnd_over = true;
+            self.with_host(|host, window| host.drag_enter(&payload, pos, window))
+        }
+        .unwrap_or(DropEffect::None);
+        let effect = if effect.accepted() {
+            effect
+        } else {
+            DropEffect::Copy
+        };
+        self.send_xdnd_status(source, true, Some((root_x, root_y)), effect);
+    }
+
+    fn xdnd_leave(&mut self, data: [u32; 5]) {
+        if self.xdnd_source == Some(data[0] as Window) {
+            let _ = self.with_host(|host, window| host.drag_leave(window));
+            self.reset_xdnd();
+        }
+    }
+
+    fn xdnd_drop(&mut self, data: [u32; 5]) {
+        let source = data[0] as Window;
+        let time = data[2];
+        if self.xdnd_source != Some(source) || !self.xdnd_accepted {
+            self.send_xdnd_finished(source, false, DropEffect::None);
+            self.reset_xdnd();
+            return;
+        }
+        let target = if self.xdnd_uri {
+            self.xdnd.uri_list
+        } else {
+            self.xdnd.utf8_plain
+        };
+        let payload = match self.convert_selection(self.xdnd.selection, target, time) {
+            Some(text) => parse_drop_text(&text, self.xdnd_uri),
+            None => self.xdnd_payload_hint(),
+        };
+        let pos = self.xdnd_pos;
+        let mut effect = self
+            .with_host(|host, window| host.drag_drop(payload.clone(), pos, window))
+            .unwrap_or(DropEffect::None);
+        // A drop on the page background that no widget claimed still reports
+        // its files, mirroring `WM_DROPFILES` on Windows.
+        if !effect.accepted() {
+            if let DragData::Files(paths) = &payload {
+                if !paths.is_empty() {
+                    let paths: Vec<String> = paths
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect();
+                    let _ =
+                        self.with_host(|host, window| host.files_dropped(paths, window));
+                    effect = DropEffect::Copy;
+                }
+            }
+        }
+        self.send_xdnd_finished(source, true, effect);
+        self.reset_xdnd();
+    }
+
+    fn xdnd_payload_hint(&self) -> DragData {
+        if self.xdnd_uri {
+            DragData::Files(Vec::new())
+        } else {
+            DragData::Text(String::new())
+        }
+    }
+
+    fn reset_xdnd(&mut self) {
+        self.xdnd_source = None;
+        self.xdnd_accepted = false;
+        self.xdnd_uri = false;
+        self.xdnd_over = false;
+    }
+
+    fn client_point(&self, root_x: i16, root_y: i16) -> Point {
+        let origin = self
+            .conn
+            .translate_coordinates(self.win, self.root, 0, 0)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| (reply.dst_x, reply.dst_y))
+            .unwrap_or((0, 0));
+        let scale = self.scale();
+        Point::new(
+            (root_x - origin.0) as f32 / scale,
+            (root_y - origin.1) as f32 / scale,
+        )
+    }
+
+    fn send_xdnd_status(
+        &self,
+        source: Window,
+        accepted: bool,
+        root: Option<(i16, i16)>,
+        effect: DropEffect,
+    ) {
+        let mut data = [0u32; 5];
+        data[0] = self.win;
+        data[1] = u32::from(accepted) | if root.is_some() { 2 } else { 0 };
+        if let Some((x, y)) = root {
+            data[2] = pack_coords(x, y);
+            data[3] = pack_coords(1, 1);
+        }
+        data[4] = u32::from(self.action_atom(effect));
+        self.send_client_message(source, self.xdnd.status, data);
+    }
+
+    fn send_xdnd_finished(&self, source: Window, accepted: bool, effect: DropEffect) {
+        let mut data = [0u32; 5];
+        data[0] = self.win;
+        data[1] = u32::from(accepted);
+        data[2] = u32::from(self.action_atom(effect));
+        self.send_client_message(source, self.xdnd.finished, data);
+    }
+
+    fn action_atom(&self, effect: DropEffect) -> Atom {
+        match effect {
+            DropEffect::Copy => self.xdnd.action_copy,
+            DropEffect::Move => self.xdnd.action_move,
+            DropEffect::Link => self.xdnd.action_link,
+            DropEffect::None => Atom::from(0u32),
+        }
+    }
+
+    fn send_client_message(&self, destination: Window, kind: Atom, data: [u32; 5]) {
+        let event = ClientMessageEvent {
+            response_type: CLIENT_MESSAGE_EVENT,
+            format: 32,
+            sequence: 0,
+            window: self.win,
+            type_: kind,
+            data: ClientMessageData::from(data),
+        };
+        let _ = self
+            .conn
+            .send_event(false, destination, EventMask::NO_EVENT, event);
+        let _ = self.conn.flush();
     }
 
     fn paint(&mut self) -> io::Result<()> {
@@ -463,18 +1052,7 @@ impl WindowState {
                     self.resize(configure.width, configure.height);
                 }
             }
-            Event::ClientMessage(message) => {
-                if message.format == 32
-                    && message.data.as_data32()[0] == self.wm_delete
-                {
-                    let close = self
-                        .with_host(|host, window| host.close_requested(CloseReason::User, window))
-                        .unwrap_or(true);
-                    if close {
-                        self.running = false;
-                    }
-                }
-            }
+            Event::ClientMessage(message) => self.client_message(message),
             Event::DestroyNotify(_) => self.running = false,
             Event::ButtonPress(button) => self.button_press(button),
             Event::ButtonRelease(button) => self.button_release(button),
@@ -502,9 +1080,15 @@ impl WindowState {
             }
             Event::FocusOut(_) => {
                 self.active = false;
+                if self.hotkey_capture {
+                    self.finish_hotkey_capture(None);
+                }
                 let _ = self.with_host(|host, window| host.activated(false, window));
             }
-            Event::MappingNotify(_) => self.keymap.refresh(&self.conn),
+            Event::MappingNotify(_) => {
+                self.keymap.refresh(&self.conn);
+                self.refresh_hotkeys();
+            }
             Event::SelectionRequest(request) => self.selection_request(request),
             _ => {}
         }
@@ -598,9 +1182,35 @@ impl WindowState {
         let keysym = self.keymap.keysym(event.detail, shift, caps);
         let repeat = !self.pressed.insert(event.detail);
         let code = keysym_key(keysym).unwrap_or(KeyCode::Other(keysym as u16));
+        let vk = code.to_vk().unwrap_or(0);
+        // Hotkeys are physical keys: match the virtual-key code of the
+        // unshifted level so `Ctrl+Shift+1` still means VK_1.
+        let level0 = self.keymap.keysym(event.detail, false, false);
+        let match_vk = keysym_key(level0).and_then(KeyCode::to_vk).unwrap_or(vk);
+        let modifiers = hotkey_modifiers(event.state);
+        self.consumed_keys.remove(&event.detail);
+        if self.hotkey_capture {
+            if !repeat {
+                self.capture_hotkey(keysym, match_vk, modifiers);
+            }
+            self.consumed_keys.insert(event.detail);
+            return;
+        }
+        if !repeat {
+            if let Some(hotkey) = self.global_hotkey(match_vk, modifiers) {
+                self.dispatch_hotkey(hotkey);
+                self.consumed_keys.insert(event.detail);
+                return;
+            }
+            if let Some(command) = self.window_hotkey_command(match_vk, modifiers) {
+                self.dispatch_menu_bar_command(command);
+                self.consumed_keys.insert(event.detail);
+                return;
+            }
+        }
         let key = KeyEvent {
             code,
-            vk: code.to_vk().unwrap_or(0),
+            vk,
             ctrl,
             shift,
             alt,
@@ -618,6 +1228,9 @@ impl WindowState {
 
     fn key_release(&mut self, event: x11rb::protocol::xproto::KeyReleaseEvent) {
         self.pressed.remove(&event.detail);
+        if self.consumed_keys.remove(&event.detail) {
+            return;
+        }
         let shift = event.state.contains(KeyButMask::SHIFT);
         let caps = event.state.contains(KeyButMask::LOCK);
         let ctrl = event.state.contains(KeyButMask::CONTROL);
@@ -674,12 +1287,19 @@ impl WindowState {
     }
 
     fn paste(&mut self) -> Option<String> {
+        self.convert_selection(self.clipboard_atom, self.utf8_atom, 0)
+    }
+
+    /// Wait for a selection conversion and return the property bytes as text.
+    /// Used by the clipboard (`CLIPBOARD`/`UTF8_STRING`) and by an XDND drop
+    /// (`XdndSelection`/`text/uri-list`).
+    fn convert_selection(&mut self, selection: Atom, target: Atom, time: u32) -> Option<String> {
         let _ = self.conn.convert_selection(
             self.win,
-            self.clipboard_atom,
-            self.utf8_atom,
+            selection,
+            target,
             self.selection_property,
-            0u32,
+            time,
         );
         let _ = self.conn.flush();
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -706,6 +1326,8 @@ impl WindowState {
                         return Some(String::from_utf8_lossy(&reply.value).into_owned());
                     }
                     Event::SelectionRequest(request) => self.selection_request(request),
+                    // A drop negotiation may still be in flight; keep the drag
+                    // state authoritative and ignore the rest of the queue.
                     _ => {}
                 }
             }
@@ -782,6 +1404,10 @@ impl WindowHandle<'_> {
         self.state.size
     }
 
+    /// Not implemented on Linux yet: dropping files/folders *onto* the window
+    /// works through XDND (see [`crate::Host::drag_drop`] and
+    /// [`crate::Host::files_dropped`]), but starting a drag from this window
+    /// is not wired. Always `false`.
     pub fn start_drag(&mut self, _data: crate::drag::DragData) -> bool {
         false
     }
@@ -951,58 +1577,105 @@ impl WindowHandle<'_> {
         false
     }
 
-    /// Windows only: always `false` on Linux (`XGrabKey` is P5).
-    pub fn register_hotkey(&mut self, _hotkey: Hotkey) -> bool {
-        false
+    /// Register a system-wide hotkey with `XGrabKey`. `false` means the chord
+    /// has no keycode in the current map or another client already owns it.
+    /// Registering the same hotkey again is a no-op returning `true`; the key
+    /// arrives as [`crate::Host::hotkey`] and registrations are released when
+    /// the window is destroyed.
+    pub fn register_hotkey(&mut self, hotkey: Hotkey) -> bool {
+        self.state.grab_hotkey(hotkey)
     }
 
-    /// Windows only: always empty on Linux.
+    /// Every global hotkey currently registered, in registration order.
     pub fn registered_hotkeys(&self) -> Vec<Hotkey> {
-        Vec::new()
+        self.state
+            .hotkeys
+            .iter()
+            .map(|(hotkey, _)| *hotkey)
+            .collect()
     }
 
-    /// Windows only: always empty on Linux.
+    /// Application window shortcuts (`register_window_hotkey`) only; the menu
+    /// bar's accelerators are derived and absent on Linux (no native bar).
     pub fn registered_window_hotkeys(&self) -> &[(Hotkey, u32)] {
-        &[]
+        &self.state.window_hotkeys
     }
 
-    /// Windows only: always `false` on Linux.
-    pub fn unregister_hotkey(&mut self, _hotkey: Hotkey) -> bool {
-        false
+    /// Remove a registration installed with [`WindowHandle::register_hotkey`].
+    /// `false` when it was not registered.
+    pub fn unregister_hotkey(&mut self, hotkey: Hotkey) -> bool {
+        self.state.ungrab_hotkey(hotkey)
     }
 
-    /// Windows only: always `false` on Linux.
-    pub fn register_window_hotkey(&mut self, _hotkey: Hotkey, _command: u32) -> bool {
-        false
+    /// Register a window shortcut: while this window receives the key,
+    /// `hotkey` fires [`crate::Host::menu_bar_command`] with `command` (after
+    /// the [`crate::menu::MenuEvent`] hook) and the page never sees the chord.
+    /// `false` when `command` is 0, the chord has no modifier and is not a
+    /// function key, or the chord is already registered here.
+    pub fn register_window_hotkey(&mut self, hotkey: Hotkey, command: u32) -> bool {
+        if command == 0 || !hotkey.is_global_safe() {
+            return false;
+        }
+        if self
+            .state
+            .window_hotkeys
+            .iter()
+            .any(|(chord, _)| *chord == hotkey)
+        {
+            return false;
+        }
+        self.state.window_hotkeys.push((hotkey, command));
+        true
     }
 
-    /// Windows only: always `false` on Linux.
-    pub fn unregister_window_hotkey(&mut self, _hotkey: Hotkey) -> bool {
-        false
+    /// Remove a window shortcut installed with
+    /// [`WindowHandle::register_window_hotkey`].
+    pub fn unregister_window_hotkey(&mut self, hotkey: Hotkey) -> bool {
+        let before = self.state.window_hotkeys.len();
+        self.state
+            .window_hotkeys
+            .retain(|(chord, _)| *chord != hotkey);
+        self.state.window_hotkeys.len() != before
     }
 
-    /// Windows only: no-op on Linux.
-    pub fn clear_window_hotkeys(&mut self) {}
+    /// Remove every application window shortcut.
+    pub fn clear_window_hotkeys(&mut self) {
+        self.state.window_hotkeys.clear();
+    }
 
-    /// Windows only: always empty on Linux.
+    /// Active window shortcuts: application registrations first, then menu
+    /// accelerators (empty on Linux, which has no native menu bar).
     pub fn window_hotkeys(&self) -> Vec<(Hotkey, u32)> {
-        Vec::new()
+        let mut all = self.state.window_hotkeys.clone();
+        for entry in &self.state.menu_hotkeys {
+            if !all.iter().any(|(chord, _)| *chord == entry.0) {
+                all.push(*entry);
+            }
+        }
+        all
     }
 
-    /// Windows only: always empty on Linux.
+    /// Accelerators derived from an installed menu bar (always empty on Linux).
     pub fn menu_hotkeys(&self) -> Vec<(Hotkey, u32)> {
-        Vec::new()
+        self.state.menu_hotkeys.clone()
     }
 
-    /// Windows only: no-op on Linux.
-    pub fn begin_hotkey_capture(&mut self) {}
+    /// Capture the next chord for a shortcut editor. Until it finishes, key
+    /// presses are consumed before the application sees them (including their
+    /// translated character); modifier-only presses keep waiting. The result
+    /// arrives as [`crate::Host::hotkey_captured`].
+    pub fn begin_hotkey_capture(&mut self) {
+        self.state.begin_hotkey_capture();
+    }
 
-    /// Windows only: no-op on Linux.
-    pub fn cancel_hotkey_capture(&mut self) {}
+    /// Abort an active capture, reporting `None`.
+    pub fn cancel_hotkey_capture(&mut self) {
+        self.state.cancel_hotkey_capture();
+    }
 
-    /// Windows only: always `false` on Linux.
+    /// Whether a shortcut capture is in progress (diagnostics and tests).
     pub fn hotkey_capture_active(&self) -> bool {
-        false
+        self.state.hotkey_capture
     }
 
     /// Always `false` on Linux: non-Windows editors are painted, not native.
@@ -1321,6 +1994,7 @@ impl WindowBuilder {
         let selection_property = intern(&conn, b"BAMBOO_SELECTION")?;
         let wm_protocols = intern(&conn, b"WM_PROTOCOLS")?;
         let net_wm_name = intern(&conn, b"_NET_WM_NAME")?;
+        let xdnd = XdndAtoms::new(&conn)?;
         let cursors = create_cursors(&conn)?;
         let mask = EventMask::EXPOSURE
             | EventMask::STRUCTURE_NOTIFY
@@ -1388,6 +2062,9 @@ impl WindowBuilder {
             &[wm_delete],
         )
         .map_err(io_other)?;
+        // Advertise XDND version 5 so file managers can drop files/folders.
+        conn.change_property32(PropMode::REPLACE, win, xdnd.aware, AtomEnum::ATOM, &[5])
+            .map_err(io_other)?;
         let gc = conn.generate_id().map_err(io_other)?;
         conn.create_gc(gc, win, &CreateGCAux::default())
             .map_err(io_other)?;
@@ -1398,6 +2075,7 @@ impl WindowBuilder {
         let state = WindowState {
             conn,
             win,
+            root: screen.root,
             gc,
             depth: screen.root_depth,
             wm_delete,
@@ -1432,12 +2110,22 @@ impl WindowBuilder {
             last_click: None,
             invalidation_count: 0,
             menu_bar: self.menu_bar,
+            window_hotkeys: self.window_hotkeys,
+            menu_hotkeys: Vec::new(),
+            hotkeys: Vec::new(),
+            hotkey_capture: false,
+            consumed_keys: HashSet::new(),
+            xdnd,
+            xdnd_source: None,
+            xdnd_accepted: false,
+            xdnd_uri: false,
+            xdnd_over: false,
+            xdnd_pos: Point::default(),
             title: self.title,
             theme: self.theme,
             dark: self.dark,
         };
         let mut state = state;
-        let _ = self.window_hotkeys;
         let _ = self.owner;
         let _ = self.app_id;
         let _ = self.min_size;
@@ -1602,3 +2290,87 @@ fn mouse_button(button: u8) -> Option<MouseButton> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chord(spec: &str) -> Hotkey {
+        Hotkey::parse(spec).expect("valid chord")
+    }
+
+    #[test]
+    fn window_shortcuts_match_the_exact_modifier_state() {
+        let table = [(chord("Ctrl+Alt+M"), 40u32)];
+        let ctrl_alt = hotkey_modifiers(KeyButMask::CONTROL | KeyButMask::MOD1);
+        assert_eq!(
+            hotkey_command(&table, 0x4D, ctrl_alt),
+            Some(40),
+            "the registered chord fires"
+        );
+        let ctrl = hotkey_modifiers(KeyButMask::CONTROL);
+        assert_eq!(
+            hotkey_command(&table, 0x4D, ctrl),
+            None,
+            "Ctrl+M is not Ctrl+Alt+M"
+        );
+        let ctrl_alt_shift =
+            hotkey_modifiers(KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::SHIFT);
+        assert_eq!(
+            hotkey_command(&table, 0x4D, ctrl_alt_shift),
+            None,
+            "an extra modifier does not match"
+        );
+    }
+
+    #[test]
+    fn grab_mask_maps_the_shared_modifiers() {
+        assert_eq!(hotkey_grab_mask(HotkeyModifiers::NONE), 0);
+        assert_eq!(
+            hotkey_grab_mask(hotkey_modifiers(KeyButMask::CONTROL | KeyButMask::MOD1)),
+            u16::from(ModMask::CONTROL) | u16::from(ModMask::M1)
+        );
+        assert_eq!(
+            hotkey_grab_mask(
+                chord("Super+F5").modifiers
+            ),
+            u16::from(ModMask::M4)
+        );
+    }
+
+    #[test]
+    fn modifier_keysyms_keep_shortcut_capture_waiting() {
+        for keysym in [0xffe1, 0xffe3, 0xffe9, 0xffeb, 0xfe03] {
+            assert!(is_modifier_keysym(keysym), "{keysym:#x} is a modifier");
+        }
+        for keysym in [0x0061, 0xffbe, 0xff1b] {
+            assert!(!is_modifier_keysym(keysym), "{keysym:#x} is a key");
+        }
+    }
+
+    #[test]
+    fn uri_lists_become_file_paths() {
+        let text = "# a comment\r\nfile:///home/me/a.mp3\r\nfile:///home/me/b%20c.flac\r\n";
+        let DragData::Files(paths) = parse_drop_text(text, true) else {
+            panic!("expected files");
+        };
+        assert_eq!(paths[0], PathBuf::from("/home/me/a.mp3"));
+        assert_eq!(paths[1], PathBuf::from("/home/me/b c.flac"));
+    }
+
+    #[test]
+    fn a_non_file_uri_stays_text() {
+        let data = parse_drop_text("https://example.com/a.mp3\r\n", true);
+        assert_eq!(data.as_text(), Some("https://example.com/a.mp3"));
+        let plain = parse_drop_text("just words", false);
+        assert_eq!(plain.as_text(), Some("just words"));
+    }
+
+    #[test]
+    fn xdnd_points_round_trip() {
+        for (x, y) in [(10i16, 20i16), (-5, 4000), (0, 0), (i16::MAX, i16::MIN)] {
+            assert_eq!(unpack_coords(pack_coords(x, y)), (x, y));
+        }
+    }
+}
+

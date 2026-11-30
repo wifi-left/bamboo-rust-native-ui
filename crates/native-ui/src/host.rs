@@ -167,7 +167,9 @@ pub trait Host {
         let _ = (position, window);
     }
 
-    /// Files/folders were dropped on the window from the shell (`WM_DROPFILES`).
+    /// Files/folders were dropped on the window from the shell (Windows
+    /// `WM_DROPFILES`; Linux XDND `text/uri-list` when no widget claims the
+    /// drop).
     fn files_dropped(&mut self, paths: Vec<String>, window: &mut WindowHandle<'_>) {
         let _ = (paths, window);
     }

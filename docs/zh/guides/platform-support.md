@@ -30,13 +30,13 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 | 工具提示 | 是 | 否 | `tooltip_visible()` 返回 `false`。 |
 | 系统对话框与取色窗口 | 是 | 否 | `show_dialog` 返回 `DialogId(0)`，不触发回调。 |
 | 托盘图标、气泡、通知 | 是 | 否 | `set_tray_icon_at`、`notify`、`show_tray_balloon*` 为空桩。 |
-| 全局热键（`RegisterHotKey`） | 是 | 否 | `register_hotkey` 返回 `false`。 |
-| 窗口快捷键 | 是 | 否 | `register_window_hotkey` 返回 `false`。 |
+| 全局热键 | 是（`RegisterHotKey`） | 是（`XGrabKey`） | 无对应 keycode 或已被其他客户端占用时 `register_hotkey` 返回 `false`。 |
+| 窗口快捷键 | 是 | 是 | 相同的按键匹配与 `menu_bar_command` 路由。 |
 | UI Automation | 是 | 否 | 树构建共享；提供者仅 Windows。 |
 | AT-SPI | 否 | 否 | 计划中（P5）。 |
 | 输入法组合输入 | 是 | 否 | Linux 计划用 IBus/GTK IM module（P5）。 |
-| OLE 拖放 | 是 | 否 | `start_drag` 返回 `false`；`files_dropped` 不会触发。 |
-| 手柄（XInput） | 是 | 否 | 非 Windows 的 `read_gamepad` 返回 `None`。 |
+| 拖放 | 是（OLE） | 拖入目标（XDND） | Linux 可接收拖入的文件/文本；从本窗口发起拖动尚未实现。 |
+| 手柄（XInput） | 是 | 是（evdev） | Linux 读取 `/dev/input/event*`，需要 `input` 组权限。 |
 | `CustomBackend`（GPU 呈现） | 是 | 否 | 两端都暴露句柄；只有 Windows 呈现。 |
 | `--self-test` | 完整目录（诊断） | 4 帧冒烟 | Linux 冒烟是 Linux 的 CI 门槛；Windows CI 只做正常启动。 |
 | `--a11y-dump` / `--bench` | 是（诊断） | 未实现 | 不属于 Windows CI 门槛。 |
@@ -44,22 +44,27 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 ## Linux 上的 Windows-only API
 
 两个目标的 `WindowHandle` 公开接口完全一致。在 Linux 上，Windows-only 调用是
-安全的空桩而不是编译错误：接入了菜单、托盘或热键的应用仍能构建并运行
+安全的空桩而不是编译错误：接入了菜单、托盘或对话框的应用仍能构建并运行
 （只是不产生效果）。返回值被设计为可预测、无副作用：
 
 | 方法 | Linux 返回值 |
 |---|---|
-| `tooltip_visible`、`menu_active`、`is_menu_open`、`menu_bar_installed`、`tray_icon_visible`、`hotkey_capture_active`、`edit_active` | `false` |
+| `tooltip_visible`、`menu_active`、`is_menu_open`、`menu_bar_installed`、`tray_icon_visible`、`edit_active` | `false` |
 | `active_menu_widget`、`active_menu_source` | `None` |
-| `menu_click`、`set_tray_icon_at`、`register_notification_shortcut`、`register_hotkey`、`unregister_hotkey`、`register_window_hotkey`、`unregister_window_hotkey`、`show_tray_balloon`、`show_tray_balloon_on`、`edit_open_menu` | `false` |
-| `registered_hotkeys`、`registered_window_hotkeys`、`window_hotkeys`、`menu_hotkeys` | 空 |
+| `menu_click`、`set_tray_icon_at`、`register_notification_shortcut`、`show_tray_balloon`、`show_tray_balloon_on`、`edit_open_menu` | `false` |
 | `show_dialog`、`show_color_window` | `DialogId(0)`；不会触发 `Host::dialog_finished` |
 | `notify` | `NotificationResult::Failed` |
 | `set_menu_bar`、`edit_menu_bar` | 保存模型，`menu_bar()` 可读回；不绘制原生菜单栏 |
-| `open_menu`、`dismiss_menu`、`dismiss_context_menu`、`clear_window_hotkeys`、`begin_hotkey_capture`、`cancel_hotkey_capture`、`end_edit`、`a11y_refresh`、`a11y_focus`、`a11y_announce*`、`flush`、`resync_overlay` | 无操作 |
+| `open_menu`、`dismiss_menu`、`dismiss_context_menu`、`end_edit`、`a11y_refresh`、`a11y_focus`、`a11y_announce*`、`flush`、`resync_overlay` | 无操作 |
 
-有两个调用在 Linux 上是真实实现：`copy_text` 写入 X11 剪贴板并返回 `true`，
-`raise` 把窗口提到同级之上。`invalidations()` 在两个平台都统计脏区。
+在 Linux 上同样是真实实现的：`copy_text`（X11 剪贴板）与 `raise`（置顶）；
+完整热键 API（窗口快捷键、`XGrabKey` 全局热键、捕获）；XDND 拖入目标
+（`drag_enter`/`drag_over`/`drag_drop`/`drag_leave` 与 `files_dropped`）；
+`read_gamepad`；以及 `invalidations()`（两端都统计脏区）。
+
+XDND 只在放下时才提供数据，因此 `drag_enter`/`drag_over` 看到的是对应类型的
+空 `DragData`（`text/uri-list` 为 `Files`，否则为 `Text`）；`drag_drop`
+收到解码后的文件/文本。
 
 如果应用依赖某个 Windows-only 能力的**结果**，请用 `cfg!(windows)` 之类的
 目标判断包住该功能，而不是依赖空桩的中性返回值。
@@ -115,12 +120,13 @@ M8 不跑 GPU 测试。
 
 ## 后续计划
 
-Linux 对等能力属于后续里程碑（P5），每一项都是明确的决策，而不是与 Win32
-逐条对齐的承诺：
+Linux 对等能力在后续里程碑（P5）继续推进，每一项都是明确的决策，而不是与
+Win32 逐条对齐的承诺：
 
 - 通过 **IBus/GTK IM module** 支持输入法。
 - 通过 **GTK / XDG portal** 支持原生菜单与对话框。
-- 托盘/通知、`XGrabKey` 热键、XDND 拖放、AT-SPI、evdev 手柄与 Wayland 宿主。
+- 托盘/通知（StatusNotifier）、AT-SPI 与 Wayland 宿主。
+- 从窗口**发起**拖动（XDND 的 source 半边）与更丰富的拖放负载。
 - 内置 Vulkan 呈现只在应用明确提出时重新评估；当前的 GPU 方案是
   [`CustomBackend`](custom-backend.md) 接口。
 

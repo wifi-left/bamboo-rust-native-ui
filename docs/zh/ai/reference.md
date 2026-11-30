@@ -10,9 +10,11 @@
 - 绘制路径上禁止分配：借用文本/脏矩形，按窗口生命周期缓存字体、画刷和转换后的图像。
 - 公开类型与平台无关。宿主边界按目标拆分：`platform/windows`（Win32/GDI/D2D）
   与 `platform/linux`（`x11rb`、软件画板、cosmic-text）实现同一套
-  `WindowBuilder`/`WindowHandle` 接口。原生菜单、对话框、托盘、通知、热键、
+  `WindowBuilder`/`WindowHandle` 接口。菜单、对话框、托盘、通知、
   UI Automation 与 IME 仅限 Windows；在 Linux 上同名 `WindowHandle` 方法是有
-  文档的空桩（中性返回值、无效果）。Linux 目前也没有 AT-SPI 与输入法。
+  文档的空桩（中性返回值、无效果）。Linux 已实现全局（`XGrabKey`）与窗口
+  热键、XDND 拖入目标（接收文件/文本；无拖动源）与 evdev 手柄；AT-SPI 与
+  输入法仍缺。
 - 消息：控件从 `input` 返回 `Option<M>`，其中 `M` 是应用的消息枚举。`ui.drain_messages()` 产出 `Vec<M>`。
 
 ## Crate 与依赖

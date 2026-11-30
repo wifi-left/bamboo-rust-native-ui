@@ -215,34 +215,360 @@ fn key(code: KeyCode, shift: bool) -> KeyEvent {
 }
 
 /// Read one pad slot. `None` means no controller is connected or readable.
-#[cfg(windows)]
+///
+/// Windows polls XInput; Linux reads the evdev `event*` nodes directly
+/// (`/dev/input` must be readable, which needs the `input` group on most
+/// distributions). Both report the same XInput-shaped [`PadState`].
+#[cfg(any(windows, target_os = "linux"))]
 pub fn read_state(slot: u32) -> Option<PadState> {
-    use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
-    let mut state = XINPUT_STATE::default();
-    // ERROR_SUCCESS is zero; anything else is "not connected".
-    if unsafe { XInputGetState(slot.min(3), &mut state) } != 0 {
-        return None;
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
+        let mut state = XINPUT_STATE::default();
+        // ERROR_SUCCESS is zero; anything else is "not connected".
+        if unsafe { XInputGetState(slot.min(3), &mut state) } != 0 {
+            return None;
+        }
+        let pad = state.Gamepad;
+        Some(PadState {
+            buttons: PadButtons(pad.wButtons.0),
+            left_stick: (
+                pad.sThumbLX as f32 / 32768.0,
+                pad.sThumbLY as f32 / 32768.0,
+            ),
+            right_stick: (
+                pad.sThumbRX as f32 / 32768.0,
+                pad.sThumbRY as f32 / 32768.0,
+            ),
+            left_trigger: pad.bLeftTrigger,
+            right_trigger: pad.bRightTrigger,
+        })
     }
-    let pad = state.Gamepad;
-    Some(PadState {
-        buttons: PadButtons(pad.wButtons.0),
-        left_stick: (
-            pad.sThumbLX as f32 / 32768.0,
-            pad.sThumbLY as f32 / 32768.0,
-        ),
-        right_stick: (
-            pad.sThumbRX as f32 / 32768.0,
-            pad.sThumbRY as f32 / 32768.0,
-        ),
-        left_trigger: pad.bLeftTrigger,
-        right_trigger: pad.bRightTrigger,
-    })
+    #[cfg(target_os = "linux")]
+    {
+        linux_pad::read_state(slot)
+    }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn read_state(_slot: u32) -> Option<PadState> {
     None
 }
+
+/// Linux evdev gamepad polling. A pad is any readable `/dev/input/event*`
+/// node that advertises the standard gamepad buttons; the nodes are sorted by
+/// name and `slot` picks one, so four pads map to four stable slots. Each slot
+/// keeps an open file descriptor and applies the queued `input_event`s to the
+/// previous snapshot; a device that disappears is dropped and re-scanned after
+/// a short backoff.
+#[cfg(target_os = "linux")]
+mod linux_pad {
+    use super::{PadButtons, PadState};
+    use std::fs::{File, OpenOptions};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const EV_KEY: u16 = 1;
+    const EV_ABS: u16 = 3;
+
+    const BTN_SOUTH: u16 = 0x130;
+    const BTN_EAST: u16 = 0x131;
+    const BTN_NORTH: u16 = 0x133;
+    const BTN_WEST: u16 = 0x134;
+    const BTN_TL: u16 = 0x136;
+    const BTN_TR: u16 = 0x137;
+    const BTN_SELECT: u16 = 0x13a;
+    const BTN_START: u16 = 0x13b;
+    const BTN_THUMBL: u16 = 0x13d;
+    const BTN_THUMBR: u16 = 0x13e;
+    const BTN_DPAD_UP: u16 = 0x220;
+    const BTN_DPAD_DOWN: u16 = 0x221;
+    const BTN_DPAD_LEFT: u16 = 0x222;
+    const BTN_DPAD_RIGHT: u16 = 0x223;
+
+    const ABS_X: u16 = 0x00;
+    const ABS_Y: u16 = 0x01;
+    const ABS_Z: u16 = 0x02;
+    const ABS_RX: u16 = 0x03;
+    const ABS_RY: u16 = 0x04;
+    const ABS_RZ: u16 = 0x05;
+    const ABS_GAS: u16 = 0x09;
+    const ABS_BRAKE: u16 = 0x0a;
+    const ABS_HAT0X: u16 = 0x10;
+    const ABS_HAT0Y: u16 = 0x11;
+
+    const IOC_READ: u32 = 2;
+
+    fn ioc(dir: u32, kind: u32, nr: u32, size: u32) -> libc::c_ulong {
+        ((dir as libc::c_ulong) << 30)
+            | ((size as libc::c_ulong) << 16)
+            | ((kind as libc::c_ulong) << 8)
+            | nr as libc::c_ulong
+    }
+
+    fn evio_cgbit(effect: u16) -> libc::c_ulong {
+        ioc(IOC_READ, b'E' as u32, 0x20 + effect as u32, 96)
+    }
+
+    fn evio_cgabs(abs: u16) -> libc::c_ulong {
+        ioc(
+            IOC_READ,
+            b'E' as u32,
+            0x40 + abs as u32,
+            std::mem::size_of::<libc::input_absinfo>() as u32,
+        )
+    }
+
+    fn abs_range(fd: i32, code: u16) -> (i32, i32) {
+        let mut info: libc::input_absinfo = unsafe { std::mem::zeroed() };
+        let result = unsafe { libc::ioctl(fd, evio_cgabs(code), &mut info) };
+        if result < 0 || info.maximum <= info.minimum {
+            (-32768, 32767)
+        } else {
+            (info.minimum, info.maximum)
+        }
+    }
+
+    fn supports_gamepad(fd: i32) -> bool {
+        let mut bits = [0u8; 96];
+        let result = unsafe { libc::ioctl(fd, evio_cgbit(EV_KEY), bits.as_mut_ptr()) };
+        if result < 0 {
+            return false;
+        }
+        let pressed = |code: u16| {
+            let byte = (code as usize) / 8;
+            byte < bits.len() && bits[byte] & (1 << (code % 8)) != 0
+        };
+        pressed(BTN_SOUTH) || pressed(BTN_EAST)
+    }
+
+    fn normalize(value: i32, (min, max): (i32, i32)) -> f32 {
+        let span = (max - min) as f32;
+        if span <= 0.0 {
+            return 0.0;
+        }
+        ((value - min) as f32 / span) * 2.0 - 1.0
+    }
+
+    fn trigger(value: i32, (min, max): (i32, i32)) -> u8 {
+        let span = (max - min) as f32;
+        if span <= 0.0 {
+            return 0;
+        }
+        (((value - min) as f32 / span) * 255.0).clamp(0.0, 255.0) as u8
+    }
+
+    struct Pad {
+        file: File,
+        state: PadState,
+        sticks: [(i32, i32); 4],
+        triggers: [(i32, i32); 2],
+    }
+
+    impl Pad {
+        fn open(path: &std::path::Path) -> Option<Self> {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .ok()?;
+            let fd = file.as_raw_fd();
+            if !supports_gamepad(fd) {
+                return None;
+            }
+            Some(Self {
+                file,
+                state: PadState::default(),
+                sticks: [
+                    abs_range(fd, ABS_X),
+                    abs_range(fd, ABS_Y),
+                    abs_range(fd, ABS_RX),
+                    abs_range(fd, ABS_RY),
+                ],
+                triggers: [abs_range(fd, ABS_Z), abs_range(fd, ABS_RZ)],
+            })
+        }
+
+        fn poll(&mut self) -> Option<PadState> {
+            let size = std::mem::size_of::<libc::input_event>();
+            let mut bytes = vec![0u8; size];
+            loop {
+                match self.file.read(&mut bytes) {
+                    Ok(n) if n == size => {
+                        let event = unsafe {
+                            std::ptr::read_unaligned(bytes.as_ptr() as *const libc::input_event)
+                        };
+                        self.apply(&event);
+                    }
+                    Ok(_) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => return None,
+                }
+            }
+            Some(self.state)
+        }
+
+        fn apply(&mut self, event: &libc::input_event) {
+            match event.type_ {
+                EV_KEY => self.key(event.code, event.value != 0),
+                EV_ABS => self.absolute(event.code, event.value),
+                _ => {}
+            }
+        }
+
+        fn key(&mut self, code: u16, pressed: bool) {
+            let bit = match code {
+                BTN_SOUTH => PadButtons::A,
+                BTN_EAST => PadButtons::B,
+                BTN_NORTH => PadButtons::Y,
+                BTN_WEST => PadButtons::X,
+                BTN_TL => PadButtons::LEFT_SHOULDER,
+                BTN_TR => PadButtons::RIGHT_SHOULDER,
+                BTN_SELECT => PadButtons::BACK,
+                BTN_START => PadButtons::START,
+                BTN_THUMBL => PadButtons::LEFT_THUMB,
+                BTN_THUMBR => PadButtons::RIGHT_THUMB,
+                BTN_DPAD_UP => PadButtons::DPAD_UP,
+                BTN_DPAD_DOWN => PadButtons::DPAD_DOWN,
+                BTN_DPAD_LEFT => PadButtons::DPAD_LEFT,
+                BTN_DPAD_RIGHT => PadButtons::DPAD_RIGHT,
+                _ => return,
+            };
+            if pressed {
+                self.state.buttons.0 |= bit;
+            } else {
+                self.state.buttons.0 &= !bit;
+            }
+        }
+
+        fn absolute(&mut self, code: u16, value: i32) {
+            match code {
+                ABS_X => self.state.left_stick.0 = normalize(value, self.sticks[0]).clamp(-1.0, 1.0),
+                // evdev y grows downward; `PadState` y grows upward.
+                ABS_Y => self.state.left_stick.1 = -normalize(value, self.sticks[1]).clamp(-1.0, 1.0),
+                ABS_RX => self.state.right_stick.0 = normalize(value, self.sticks[2]).clamp(-1.0, 1.0),
+                ABS_RY => self.state.right_stick.1 = -normalize(value, self.sticks[3]).clamp(-1.0, 1.0),
+                ABS_Z | ABS_GAS => {
+                    self.state.left_trigger = trigger(value, self.triggers[0])
+                }
+                ABS_RZ | ABS_BRAKE => {
+                    self.state.right_trigger = trigger(value, self.triggers[1])
+                }
+                ABS_HAT0X => {
+                    let (left, right) = (PadButtons::DPAD_LEFT, PadButtons::DPAD_RIGHT);
+                    self.hat(left, right, value);
+                }
+                ABS_HAT0Y => {
+                    let (up, down) = (PadButtons::DPAD_UP, PadButtons::DPAD_DOWN);
+                    self.hat(up, down, value);
+                }
+                _ => {}
+            }
+        }
+
+        fn hat(&mut self, negative: u16, positive: u16, value: i32) {
+            set_bit(&mut self.state.buttons, negative, value < 0);
+            set_bit(&mut self.state.buttons, positive, value > 0);
+        }
+    }
+
+    fn set_bit(buttons: &mut PadButtons, bit: u16, pressed: bool) {
+        if pressed {
+            buttons.0 |= bit;
+        } else {
+            buttons.0 &= !bit;
+        }
+    }
+
+    struct Cache {
+        slots: [Option<Pad>; 4],
+        retry_at: Instant,
+    }
+
+    static PADS: OnceLock<Mutex<Cache>> = OnceLock::new();
+
+    /// Scan `/dev/input/event*` sorted by name and open the `index`-th pad.
+    fn open_slot(index: usize) -> Option<Pad> {
+        let mut paths: Vec<_> = std::fs::read_dir("/dev/input")
+            .ok()?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("event"))
+            })
+            .collect();
+        paths.sort();
+        paths.into_iter().nth(index).and_then(|path| Pad::open(&path))
+    }
+
+    pub(super) fn read_state(slot: u32) -> Option<PadState> {
+        let cache = PADS.get_or_init(|| {
+            Mutex::new(Cache {
+                slots: [None, None, None, None],
+                retry_at: Instant::now(),
+            })
+        });
+        let mut cache = cache.lock().ok()?;
+        let index = slot.min(3) as usize;
+        if cache.slots[index].is_none() {
+            if Instant::now() < cache.retry_at {
+                return None;
+            }
+            cache.slots[index] = open_slot(index);
+            if cache.slots[index].is_none() {
+                cache.retry_at = Instant::now() + Duration::from_secs(2);
+                return None;
+            }
+        }
+        match cache.slots[index].as_mut()?.poll() {
+            Some(state) => Some(state),
+            None => {
+                // Unplugged or unreadable: drop it so the next call rescans.
+                cache.slots[index] = None;
+                cache.retry_at = Instant::now() + Duration::from_secs(2);
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sticks_map_their_range_to_minus_one_plus_one() {
+            assert!(normalize(0, (-32768, 32767)).abs() < 0.001);
+            assert!(normalize(-32768, (-32768, 32767)) <= -0.99);
+            assert!(normalize(32767, (-32768, 32767)) >= 0.99);
+            assert_eq!(normalize(5, (10, 10)), 0.0);
+        }
+
+        #[test]
+        fn triggers_map_to_a_byte() {
+            assert_eq!(trigger(0, (0, 255)), 0);
+            assert_eq!(trigger(255, (0, 255)), 255);
+            assert_eq!(trigger(128, (0, 255)), 128);
+            assert_eq!(trigger(50, (100, 0)), 0);
+        }
+
+        #[test]
+        fn hats_set_and_clear_directions() {
+            let mut buttons = PadButtons::default();
+            set_bit(&mut buttons, PadButtons::DPAD_UP, true);
+            set_bit(&mut buttons, PadButtons::DPAD_LEFT, true);
+            assert!(buttons.contains(PadButtons::DPAD_UP));
+            assert!(buttons.contains(PadButtons::DPAD_LEFT));
+            set_bit(&mut buttons, PadButtons::DPAD_UP, false);
+            assert!(!buttons.contains(PadButtons::DPAD_UP));
+            assert!(buttons.contains(PadButtons::DPAD_LEFT));
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
