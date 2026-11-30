@@ -5,10 +5,13 @@
 //!
 //! A window may install several icons: [`crate::WindowHandle::set_tray_icon`]
 //! manages the primary one (id 0) and
-//! [`crate::WindowHandle::set_tray_icon_at`] any further id. The host owns the
-//! `NOTIFYICONDATAW` registrations, the menu popups and the taskbar-restart
-//! re-add. Clicks and menu selections arrive as [`TrayEvent`] carrying the
-//! icon id, on the UI thread.
+//! [`crate::WindowHandle::set_tray_icon_at`] any further id. On Windows the
+//! host owns the `NOTIFYICONDATAW` registrations, the menu popups and the
+//! taskbar-restart re-add. On Linux each icon is a StatusNotifierItem served
+//! over D-Bus; its `menu` is not exposed through DBusMenu yet, so a right
+//! click arrives as [`TrayAction::RightClick`] for the application to handle.
+//! Clicks and menu selections arrive as [`TrayEvent`] carrying the icon id, on
+//! the UI thread.
 //!
 //! The tray menu reuses the same [`Menu`] model as widgets, so commands are
 //! the same nonzero application ids.
@@ -80,21 +83,23 @@ impl TrayIcon {
 pub enum TrayAction {
     /// Left button up (a single click).
     Click,
-    /// Left double click.
+    /// Left double click. Not produced on Linux (StatusNotifier has no double
+    /// click).
     DoubleClick,
-    /// Right button up. The icon's menu is still shown afterwards; the
-    /// notification lets the application update it first or react on its own.
+    /// Right button up. On Windows the icon's menu is still shown afterwards;
+    /// on Linux no menu is served, so the application shows its own.
     RightClick,
     /// Middle button up.
     MiddleClick,
     /// The icon was selected with the keyboard (Enter/Space, or a shell
-    /// accessibility action).
+    /// accessibility action). Not produced on Linux yet.
     KeySelect,
 }
 
 /// What happened to a tray icon. Every variant carries the icon's application
-/// id (0 is the primary icon). Both run on the UI thread, from the
-/// notification message, never while a `Host` callback is in progress.
+/// id (0 is the primary icon). Both run on the UI thread — from the Windows
+/// notification message or the Linux status-notifier queue — never while a
+/// `Host` callback is in progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
     /// A mouse or keyboard action on the icon.

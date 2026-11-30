@@ -40,8 +40,8 @@ Music Player 构建。Windows 使用 GDI + 脏矩形渲染，Linux 使用便携�
 - GDI 默认，Direct2D 软件/硬件后端。
 - Linux/X11 核心：窗口宿主、BGRA 软件画板 + cosmic-text、MIT-SHM 呈现
   （PutImage 回退）、剪贴板与框架绘制的文本编辑器、全局（`XGrabKey`）与窗口
-  热键、XDND 拖放、D-Bus 桌面通知、evdev 手柄。原生菜单/对话框/托盘/UIA/IME
-  仍仅限 Windows。
+  热键、XDND 拖放、D-Bus 通知与托盘图标（暂无托盘菜单）、evdev 手柄。原生
+  菜单/对话框/UIA/IME 仍仅限 Windows。
 - 通过 `custom-backend` 提供应用侧 GPU/Vulkan 呈现器（独立 wgpu 示例位于
   `examples/custom-backend-wgpu`；主 crate 永不依赖 wgpu）。
 

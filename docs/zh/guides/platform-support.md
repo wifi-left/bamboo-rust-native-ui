@@ -5,8 +5,9 @@
 
 Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容器、控件、
 绘制器与软件画布都可用；需要桌面外壳的平台集成能力——原生菜单、对话框、
-托盘、UI Automation、输入法——仅限 Windows，并在 Linux 上提供空桩，使跨平台
-应用无需到处写 `#[cfg]`。
+UI Automation、输入法——仅限 Windows，并在 Linux 上提供空桩，使跨平台应用
+无需到处写 `#[cfg]`。托盘图标与桌面通知在两个平台都可用（Linux 暂未提供
+托盘菜单）。
 
 ## 一览
 
@@ -29,7 +30,7 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 | 上下文/弹出菜单 | 是 | 否 | `open_menu`、`menu_click`、`dismiss_menu` 为空桩。 |
 | 工具提示 | 是 | 否 | `tooltip_visible()` 返回 `false`。 |
 | 系统对话框与取色窗口 | 是 | 否 | `show_dialog` 返回 `DialogId(0)`，不触发回调。 |
-| 托盘图标（通知区） | 是 | 否 | `set_tray_icon*`/`tray_icon_visible` 为空桩；StatusNotifier 图标计划在 P5c。 |
+| 托盘图标（通知区） | 是 | 是（StatusNotifier） | 图标、工具提示与单击/中键/右键动作。`TrayIcon` 的菜单暂未通过 DBusMenu 提供——请自行处理 `RightClick`。 |
 | 通知/气泡 | 是 | 是（freedesktop） | `notify`/`show_tray_balloon` 发送 `org.freedesktop.Notifications` 消息；需要会话总线与通知守护进程。 |
 | 全局热键 | 是（`RegisterHotKey`） | 是（`XGrabKey`） | 无对应 keycode 或已被其他客户端占用时 `register_hotkey` 返回 `false`。 |
 | 窗口快捷键 | 是 | 是 | 相同的按键匹配与 `menu_bar_command` 路由。 |
@@ -45,14 +46,14 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 ## Linux 上的 Windows-only API
 
 两个目标的 `WindowHandle` 公开接口完全一致。在 Linux 上，Windows-only 调用是
-安全的空桩而不是编译错误：接入了菜单、托盘或对话框的应用仍能构建并运行
+安全的空桩而不是编译错误：接入了菜单或对话框的应用仍能构建并运行
 （只是不产生效果）。返回值被设计为可预测、无副作用：
 
 | 方法 | Linux 返回值 |
 |---|---|
-| `tooltip_visible`、`menu_active`、`is_menu_open`、`menu_bar_installed`、`tray_icon_visible`、`edit_active` | `false` |
+| `tooltip_visible`、`menu_active`、`is_menu_open`、`menu_bar_installed`、`edit_active` | `false` |
 | `active_menu_widget`、`active_menu_source` | `None` |
-| `menu_click`、`set_tray_icon_at`、`register_notification_shortcut`、`edit_open_menu` | `false` |
+| `menu_click`、`register_notification_shortcut`、`edit_open_menu` | `false` |
 | `show_dialog`、`show_color_window` | `DialogId(0)`；不会触发 `Host::dialog_finished` |
 | `set_menu_bar`、`edit_menu_bar` | 保存模型，`menu_bar()` 可读回；不绘制原生菜单栏 |
 | `open_menu`、`dismiss_menu`、`dismiss_context_menu`、`end_edit`、`a11y_refresh`、`a11y_focus`、`a11y_announce*`、`flush`、`resync_overlay` | 无操作 |
@@ -60,11 +61,15 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 在 Linux 上同样是真实实现的：`copy_text`（X11 剪贴板）与 `raise`（置顶）；
 完整热键 API（窗口快捷键、`XGrabKey` 全局热键、捕获）；XDND 双向拖放
 （`start_drag` 作为源；`drag_enter`/`drag_over`/`drag_drop`/`drag_leave` 与
-`files_dropped` 作为目标）；桌面通知（`notify`/`show_tray_balloon*`，同一
-`group:tag` 会替换上一条通知）；`read_gamepad`；以及 `invalidations()`（两端
-都统计脏区）。通知需要 D-Bus 会话与通知守护进程；没有时 `notify` 报告
-`Failed`、气泡调用返回 `false`。`register_notification_shortcut` 仍是
-Windows 的 AppUserModelID 概念。
+`files_dropped` 作为目标）；托盘图标（`set_tray_icon*`/`tray_icon_visible`
+以 StatusNotifierItem 实现，`Activate`/`SecondaryActivate`/`ContextMenu`
+映射为 `TrayAction::Click`/`MiddleClick`/`RightClick`）；桌面通知
+（`notify`/`show_tray_balloon*`，同一 `group:tag` 会替换上一条通知）；
+`read_gamepad`；以及 `invalidations()`（两端都统计脏区）。通知与托盘图标
+需要 D-Bus 会话（托盘还需要 status-notifier watcher）；没有时 `notify`
+报告 `Failed`、`set_tray_icon_at` 返回 `false`、`tray_icon_visible` 为
+`false`。`register_notification_shortcut` 仍是 Windows 的 AppUserModelID
+概念。
 
 XDND 只在放下时才提供数据，因此 `drag_enter`/`drag_over` 看到的是对应类型的
 空 `DragData`（`text/uri-list` 为 `Files`，否则为 `Text`）；`drag_drop`
@@ -130,7 +135,8 @@ Win32 逐条对齐的承诺：
 
 - 通过 **IBus/GTK IM module** 支持输入法。
 - 通过 **GTK / XDG portal** 支持原生菜单与对话框。
-- 托盘图标（StatusNotifier）、AT-SPI 与 Wayland 宿主。
+- 为 `TrayIcon::menu` 提供 DBusMenu（右键目前会到达应用）、AT-SPI 与
+  Wayland 宿主。
 - 更丰富的拖放负载（XDND 的 `DragData` 只有文本或文件）。
 - 内置 Vulkan 呈现只在应用明确提出时重新评估；当前的 GPU 方案是
   [`CustomBackend`](custom-backend.md) 接口。

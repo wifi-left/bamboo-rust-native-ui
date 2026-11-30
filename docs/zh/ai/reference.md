@@ -13,8 +13,8 @@
   `WindowBuilder`/`WindowHandle` 接口。菜单、对话框、托盘、通知、
   UI Automation 与 IME 仅限 Windows；在 Linux 上同名 `WindowHandle` 方法是有
   文档的空桩（中性返回值、无效果）。Linux 已实现全局（`XGrabKey`）与窗口
-  热键、XDND 双向拖放、D-Bus 桌面通知与 evdev 手柄；AT-SPI、托盘图标与
-  输入法仍缺。
+  热键、XDND 双向拖放、托盘图标（StatusNotifier；暂不提供托盘的 `TrayIcon`
+  菜单）、D-Bus 桌面通知与 evdev 手柄；AT-SPI 与输入法仍缺。
 - 消息：控件从 `input` 返回 `Option<M>`，其中 `M` 是应用的消息枚举。`ui.drain_messages()` 产出 `Vec<M>`。
 
 ## Crate 与依赖

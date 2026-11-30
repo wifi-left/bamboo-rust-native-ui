@@ -7,8 +7,9 @@
 Windows is the complete target. Linux (Ubuntu 24.04, X11) is a working host
 for the container, the widgets, the painter and the software canvas; the
 platform-integrated surfaces that need a desktop shell — native menus, dialogs,
-tray, UI Automation, IME — are Windows only and stubbed on Linux so a
-cross-platform application compiles without `#[cfg]`.
+UI Automation, IME — are Windows only and stubbed on Linux so a
+cross-platform application compiles without `#[cfg]`. Tray icons and desktop
+notifications work on both (a tray menu is not served on Linux yet).
 
 ## At a glance
 
@@ -31,7 +32,7 @@ cross-platform application compiles without `#[cfg]`.
 | Context/popup menus | yes | no | `open_menu`, `menu_click`, `dismiss_menu` are stubs. |
 | Tooltips | yes | no | `tooltip_visible()` returns `false`. |
 | System dialogs + color window | yes | no | `show_dialog` returns `DialogId(0)`; no callback. |
-| Tray icon (notification area) | yes | no | `set_tray_icon*`/`tray_icon_visible` are stubs; a StatusNotifier icon is planned (P5c). |
+| Tray icon (notification area) | yes | yes (StatusNotifier) | Icons, tooltip and click/middle/right actions. The `TrayIcon` menu is not served through DBusMenu yet — handle `RightClick` yourself. |
 | Notifications / balloons | yes | yes (freedesktop) | `notify`/`show_tray_balloon` post an `org.freedesktop.Notifications` message; needs a session bus and a notification daemon. |
 | Global hotkeys | yes (`RegisterHotKey`) | yes (`XGrabKey`) | `register_hotkey` returns `false` when the chord has no keycode or another client owns it. |
 | Window shortcuts | yes | yes | Same chord matching and `menu_bar_command` routing. |
@@ -48,14 +49,14 @@ cross-platform application compiles without `#[cfg]`.
 
 The `WindowHandle` surface is identical on both targets. On Linux a
 Windows-only call is a safe stub rather than a compile error, so application
-code that wires menus, a tray icon or a dialog still builds and runs (it just
-does nothing). The behavior is chosen to be harmless and predictable:
+code that wires menus or a dialog still builds and runs (it just does
+nothing). The behavior is chosen to be harmless and predictable:
 
 | Method | Returns on Linux |
 |---|---|
-| `tooltip_visible`, `menu_active`, `is_menu_open`, `menu_bar_installed`, `tray_icon_visible`, `edit_active` | `false` |
+| `tooltip_visible`, `menu_active`, `is_menu_open`, `menu_bar_installed`, `edit_active` | `false` |
 | `active_menu_widget`, `active_menu_source` | `None` |
-| `menu_click`, `set_tray_icon_at`, `register_notification_shortcut`, `edit_open_menu` | `false` |
+| `menu_click`, `register_notification_shortcut`, `edit_open_menu` | `false` |
 | `show_dialog`, `show_color_window` | `DialogId(0)`; no `Host::dialog_finished` follows |
 | `set_menu_bar`, `edit_menu_bar` | the model is stored and read back by `menu_bar()`; no native bar is drawn |
 | `open_menu`, `dismiss_menu`, `dismiss_context_menu`, `end_edit`, `a11y_refresh`, `a11y_focus`, `a11y_announce*`, `flush`, `resync_overlay` | no-op |
@@ -63,13 +64,16 @@ does nothing). The behavior is chosen to be harmless and predictable:
 Real on Linux as well: `copy_text` (X11 clipboard) and `raise` (restack); the
 whole hotkey API (window shortcuts, `XGrabKey` globals, capture); XDND in both
 directions (`start_drag` as source, `drag_enter`/`drag_over`/`drag_drop`/
-`drag_leave` and `files_dropped` as target); desktop notifications
+`drag_leave` and `files_dropped` as target); tray icons
+(`set_tray_icon*`/`tray_icon_visible` as StatusNotifierItems, with
+`Activate`/`SecondaryActivate`/`ContextMenu` mapped to `TrayAction::Click`/
+`MiddleClick`/`RightClick`); desktop notifications
 (`notify`/`show_tray_balloon*`, a `group:tag` replaces the previous
 notification); `read_gamepad`; and `invalidations()`, which counts damage on
-both targets. Notifications need a D-Bus session and a notification daemon;
-without one `notify` reports `Failed` and the tray-balloon calls return
-`false`. `register_notification_shortcut` stays a Windows AppUserModelID
-concept.
+both targets. Notifications and tray icons need a D-Bus session (and a
+status-notifier watcher for the tray); without one `notify` reports `Failed`,
+`set_tray_icon_at` returns `false` and `tray_icon_visible` is `false`.
+`register_notification_shortcut` stays a Windows AppUserModelID concept.
 
 XDND delivers the payload only at drop time, so `drag_enter`/`drag_over` see an
 empty `DragData` of the offered kind (`Files` for `text/uri-list`, `Text`
@@ -141,7 +145,8 @@ not a promise of parity with Win32:
 
 - IME via the **IBus/GTK IM module**.
 - Native menus and dialogs via **GTK / XDG portal**.
-- Tray icon via StatusNotifier, AT-SPI, and a Wayland host.
+- A DBusMenu for `TrayIcon::menu` (right clicks already reach the app),
+  AT-SPI, and a Wayland host.
 - Richer drag payloads (XDND `DragData` carries text or files).
 - A built-in Vulkan presenter is re-evaluated only if an application asks; the
   current GPU story is the [`CustomBackend`](custom-backend.md) seam.

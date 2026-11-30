@@ -10,7 +10,9 @@
 
 use std::collections::HashSet;
 use std::io;
+use std::io::Read;
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -48,8 +50,10 @@ use crate::WidgetId;
 use super::RunResult;
 
 mod notifications;
+mod status_notifier;
 
 use notifications::{Notifications, Urgency};
+use status_notifier::StatusNotifier;
 
 /// Marker for "a notch scrolls a page" in [`wheel_lines`].
 pub const WHEEL_PAGE_LINES: f32 = 100.0;
@@ -512,6 +516,10 @@ struct WindowState {
     pending_drag: Option<DragData>,
     drag: Option<DragOut>,
     notifications: Notifications,
+    tray: StatusNotifier,
+    /// Read end of the self-pipe the D-Bus threads write when they queue an
+    /// event for the UI thread.
+    wake_read: UnixStream,
     app_id: Option<String>,
     title: String,
     theme: ThemeSettings,
@@ -589,6 +597,24 @@ impl WindowState {
                 }
                 self.caret_next = Some(now + CARET_BLINK);
             }
+        }
+    }
+
+    /// Drain the self-pipe the D-Bus threads write when they queue an event.
+    fn drain_wake(&mut self) {
+        let mut buffer = [0u8; 64];
+        while let Ok(read) = self.wake_read.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Deliver queued tray actions on the UI thread, outside every callback.
+    fn dispatch_tray_events(&mut self) {
+        self.drain_wake();
+        for event in self.tray.drain() {
+            let _ = self.with_host(|host, window| host.tray_event(event, window));
         }
     }
 
@@ -1980,17 +2006,34 @@ impl WindowHandle<'_> {
         DialogId(0)
     }
 
-    /// Windows only: no-op on Linux.
-    pub fn set_tray_icon(&mut self, _tray: Option<TrayIcon>) {}
-
-    /// Windows only: always `false` on Linux.
-    pub fn set_tray_icon_at(&mut self, _id: u32, _tray: Option<TrayIcon>) -> bool {
-        false
+    /// Install, update or remove the primary tray icon (id 0) as a
+    /// StatusNotifierItem. The icon's `Menu` is not served through DBusMenu
+    /// yet: a right click reports `TrayAction::RightClick` and the
+    /// application shows its own menu.
+    pub fn set_tray_icon(&mut self, tray: Option<TrayIcon>) {
+        let _ = self.update_tray(0, tray);
     }
 
-    /// Windows only: always `false` on Linux.
+    /// Install, update or remove one tray icon by application id. `false` when
+    /// the session bus or the status-notifier watcher is unavailable.
+    pub fn set_tray_icon_at(&mut self, id: u32, tray: Option<TrayIcon>) -> bool {
+        self.update_tray(id, tray)
+    }
+
+    /// Whether a status-notifier watcher accepted the primary tray icon.
     pub fn tray_icon_visible(&self) -> bool {
-        false
+        self.state.tray.visible()
+    }
+
+    fn update_tray(&mut self, id: u32, tray: Option<TrayIcon>) -> bool {
+        match tray {
+            Some(tray) => {
+                let app_id = self.state.app_id.clone().unwrap_or_default();
+                let window = self.state.win;
+                self.state.tray.set(id, &tray, window, &app_id)
+            }
+            None => self.state.tray.remove(id),
+        }
     }
 
     /// Windows only: always `false` on Linux.
@@ -2561,6 +2604,9 @@ impl WindowBuilder {
         let mut painter = crate::painter::Painter::new();
         painter.set_theme(&self.theme, self.dark);
         let shm = ShmBuffer::new(&conn, width, height);
+        let (wake_read, wake_write) = UnixStream::pair().map_err(io_other)?;
+        let _ = wake_read.set_nonblocking(true);
+        let _ = wake_write.set_nonblocking(true);
         let state = WindowState {
             conn,
             win,
@@ -2614,6 +2660,8 @@ impl WindowBuilder {
             pending_drag: None,
             drag: None,
             notifications: Notifications::default(),
+            tray: StatusNotifier::new(wake_write),
+            wake_read,
             app_id: self.app_id,
             title: self.title,
             theme: self.theme,
@@ -2640,6 +2688,7 @@ impl WindowBuilder {
             }
             state.fire_timers();
             state.run_pending_drag();
+            state.dispatch_tray_events();
             if !state.running {
                 break;
             }
@@ -2652,14 +2701,22 @@ impl WindowBuilder {
                 .map(|at| at.saturating_duration_since(Instant::now()))
                 .map(|d| d.as_millis().min(i32::MAX as u128) as i32)
                 .unwrap_or(-1);
-            let fd = state.conn.stream().as_raw_fd();
-            let mut poll = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
+            let x11 = state.conn.stream().as_raw_fd();
+            let wake = state.wake_read.as_raw_fd();
+            let mut fds = [
+                libc::pollfd {
+                    fd: x11,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
             unsafe {
-                libc::poll(&mut poll, 1, timeout);
+                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout);
             }
         }
         let _ = state.with_host(|host, window| host.destroying(window));

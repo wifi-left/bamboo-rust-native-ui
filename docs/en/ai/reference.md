@@ -20,8 +20,9 @@ and the source disagree, the source wins.
   Windows only; on Linux the same `WindowHandle` methods exist as documented
   stubs (neutral return values, no effect). Linux does implement global
   (`XGrabKey`) and window hotkeys, XDND drag and drop (source and target),
-  desktop notifications (freedesktop D-Bus), and evdev gamepads; AT-SPI, the
-  tray icon and IME are still missing.
+  tray icons (StatusNotifier; the `TrayIcon` menu is not served yet), desktop
+  notifications (freedesktop D-Bus), and evdev gamepads; AT-SPI and IME are
+  still missing.
 - Messages: widgets return `Option<M>` from `input`, where `M` is the
   application's message enum. `ui.drain_messages()` yields `Vec<M>`.
 
