@@ -29,7 +29,6 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::backend::linux::software::{SoftwareCanvas, SoftwareResources};
 use crate::backend::{Canvas, ImageData, ImageId, TextAlign};
-use crate::color::Color;
 use crate::geometry::{Point, Rect, Size};
 use crate::menu::{Menu, MenuEntry, MenuSource};
 use crate::painter::Painter;
@@ -46,7 +45,7 @@ const ROW_MIN_H: f32 = 22.0;
 const ROW_PAD_Y: f32 = 5.0;
 const SEPARATOR_H: f32 = 9.0;
 const HIGHLIGHT_INSET: f32 = 2.0;
-const PANEL_OVERLAP: i32 = 0;
+const PANEL_OVERLAP: i32 = 2;
 
 /// A menu the application asked to open. Anchors are client DIPs; the host
 /// converts them to screen pixels when the popup opens.
@@ -603,10 +602,6 @@ struct Scene<'a> {
     bounds: (i32, i32, i32, i32),
     atoms: PopupAtoms,
     popups: Vec<Popup>,
-    page: &'a [u8],
-    page_w: u16,
-    page_h: u16,
-    client_origin: (i32, i32),
 }
 
 impl<'a> Scene<'a> {
@@ -736,42 +731,9 @@ impl<'a> Scene<'a> {
 
     fn close_below(&mut self, depth: usize) {
         while self.popups.len() > depth + 1 {
-            let mut popup = self.popups.pop().expect("checked length");
-            self.retire(&mut popup);
+            let popup = self.popups.pop().expect("checked length");
+            let _ = self.conn.destroy_window(popup.window);
         }
-        let _ = self.conn.flush();
-    }
-
-    /// Close one panel. WSLg (1.0.73) delays removing a closed X11 window by
-    /// ~1 s, so the panel first gets the page pixels under it: the lingering
-    /// frame then shows the page instead of a stale menu.
-    fn retire(&mut self, popup: &mut Popup) {
-        paint_page_under(
-            &mut popup.buffer,
-            popup.px_w,
-            popup.px_h,
-            self.page,
-            self.page_w as usize,
-            self.page_h as usize,
-            popup.origin.0 - self.client_origin.0,
-            popup.origin.1 - self.client_origin.1,
-            self.painter.palette().background,
-        );
-        let _ = self.conn.put_image(
-            ImageFormat::Z_PIXMAP,
-            popup.window,
-            self.gc,
-            popup.px_w,
-            popup.px_h,
-            0,
-            0,
-            0,
-            self.depth,
-            &popup.buffer,
-        );
-        let _ = self.conn.unmap_window(popup.window);
-        let _ = self.conn.flush();
-        let _ = self.conn.destroy_window(popup.window);
     }
 
     fn highlight(&mut self, panel: usize, row: Option<usize>) {
@@ -1084,44 +1046,6 @@ fn band_slice(buffer: &[u8], width: u16, top: i16, height: u16) -> &[u8] {
     &buffer[start.min(buffer.len())..end.min(buffer.len())]
 }
 
-/// Copy the app's page pixels under a popup into its buffer, so a compositor
-/// that removes the window late (WSLg delays window teardown by ~1 s) shows
-/// the page instead of a stale menu. Areas outside the client area get the
-/// window background.
-fn paint_page_under(
-    buffer: &mut [u8],
-    width: u16,
-    height: u16,
-    page: &[u8],
-    page_w: usize,
-    page_h: usize,
-    cx: i32,
-    cy: i32,
-    background: Color,
-) {
-    let (b, g, r) = (background.b, background.g, background.r);
-    for pixel in buffer.chunks_exact_mut(4) {
-        pixel.copy_from_slice(&[b, g, r, 255]);
-    }
-    let w = width as i32;
-    let h = height as i32;
-    let source_left = cx.max(0);
-    let source_top = cy.max(0);
-    let source_right = (cx + w).min(page_w as i32);
-    let source_bottom = (cy + h).min(page_h as i32);
-    if source_right <= source_left || source_bottom <= source_top {
-        return;
-    }
-    for row in source_top..source_bottom {
-        let target_row = (row - cy) as usize;
-        let source_start = (row as usize * page_w + source_left as usize) * 4;
-        let source_end = (row as usize * page_w + source_right as usize) * 4;
-        let target_start = (target_row * width as usize + (source_left - cx) as usize) * 4;
-        let length = source_end - source_start;
-        buffer[target_start..target_start + length].copy_from_slice(&page[source_start..source_end]);
-    }
-}
-
 /// Wait for one X event, or return `None` after `timeout_ms`.
 fn wait_event(conn: &RustConnection, timeout_ms: i32) -> Option<Event> {
     if let Ok(Some(event)) = conn.poll_for_event() {
@@ -1164,9 +1088,6 @@ pub(crate) fn show(
     avoid: Option<Rect>,
     dismiss: &mut bool,
     deferred: &mut Vec<Event>,
-    page: &[u8],
-    page_w: u16,
-    page_h: u16,
 ) -> Option<u32> {
     let bounds = work_area(conn, root);
     let (origin_x, origin_y) = client_origin(conn, owner, root);
@@ -1198,10 +1119,6 @@ pub(crate) fn show(
         bounds,
         atoms,
         popups: Vec::new(),
-        page,
-        page_w,
-        page_h,
-        client_origin: (origin_x, origin_y),
     };
     let layout = scene.measure(menu);
     let size = (
@@ -1327,8 +1244,8 @@ pub(crate) fn show(
     *dismiss = false;
     let _ = conn.ungrab_keyboard(0u32);
     let _ = conn.ungrab_pointer(0u32);
-    while let Some(mut popup) = scene.popups.pop() {
-        scene.retire(&mut popup);
+    for popup in scene.popups.drain(..) {
+        let _ = conn.destroy_window(popup.window);
     }
     let _ = conn.flush();
     result
@@ -1435,13 +1352,11 @@ mod tests {
     fn submenus_flip_left_at_the_right_edge() {
         let bounds = (0, 0, 1920, 1040);
         let parent = (900, 300, 200, 400);
-        // The submenu starts at the parent's right edge (no overlap: a closed
-        // panel is repainted with the page and must not leave a stripe).
-        assert_eq!(place_submenu(parent, 320, (180, 240), bounds), (1100, 316));
+        assert_eq!(place_submenu(parent, 320, (180, 240), bounds), (1098, 316));
         let parent = (1740, 300, 200, 400);
         assert_eq!(
             place_submenu(parent, 320, (180, 240), bounds),
-            (1740 - 180, 316)
+            (1740 - 180 + 2, 316)
         );
     }
 
