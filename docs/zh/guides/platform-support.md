@@ -74,7 +74,9 @@ AT-SPI（`a11y_refresh`/`a11y_focus` 发布树并发出焦点/状态/属性事�
 invoke/toggle/select/focus/set-value）；弹出菜单；对话框
 （`show_dialog`/`show_color_window` 在 worker 线程上运行：文件/文件夹选择器走
 XDG Desktop Portal，消息/字体/取色是主题化 owned 窗口，模态对话框在返回结果
-前丢弃 owner 的输入）；`read_gamepad`；以及 `invalidations()`（两端都统计脏区）。
+前丢弃 owner 的输入）；与 Windows 相同的访问键策略（轻点 Alt 显示 `&` 下划线，
+下一个按键、点击或焦点变化即隐藏）；`read_gamepad`；以及
+`invalidations()`（两端都统计脏区）。
 `BAMBOO_UI_MENU_TIMEOUT_MS` 让下一个弹窗在指定毫秒后自行关闭，
 `BAMBOO_UI_DIALOG_TIMEOUT_MS` 让下一个消息框自行作答，Linux 冒烟测试用它们
 无人值守地走完菜单与对话框生命周期。文本编辑器会报告 `set_ime_active`，

@@ -606,6 +606,11 @@ struct WindowState {
     ibus_pending: VecDeque<PendingKey>,
     /// Hover/focus tooltip popup.
     tooltip: TooltipState,
+    /// Alt was pressed and no other key followed; its release turns the
+    /// access-key underlines on.
+    alt_tap_pending: bool,
+    /// The access-key underlines are showing (an Alt tap turned them on).
+    alt_underlines: bool,
 }
 
 impl WindowState {
@@ -2053,6 +2058,10 @@ impl WindowState {
             }
             Event::FocusOut(_) => {
                 self.active = false;
+                self.alt_tap_pending = false;
+                if std::mem::take(&mut self.alt_underlines) {
+                    self.dispatch(UiEvent::Alt(false));
+                }
                 self.hide_tooltip();
                 if self.ibus.focused() {
                     self.ibus.set_focused(false);
@@ -2093,6 +2102,10 @@ impl WindowState {
     }
 
     fn button_press(&mut self, event: x11rb::protocol::xproto::ButtonPressEvent) {
+        self.alt_tap_pending = false;
+        if std::mem::take(&mut self.alt_underlines) {
+            self.dispatch(UiEvent::Alt(false));
+        }
         let scale = self.scale();
         let pos = Point::new(event.event_x as f32 / scale, event.event_y as f32 / scale);
         match event.detail {
@@ -2187,6 +2200,19 @@ impl WindowState {
                 return;
             }
         }
+        // Alt tap bookkeeping (the Windows WM_SYSKEY* rule): a bare Alt press
+        // arms the underlines, any other key means it was a chord modifier and
+        // also ends the underline mode.
+        if keysym == 0xffe9 || keysym == 0xffea {
+            if !repeat {
+                self.alt_tap_pending = true;
+            }
+        } else {
+            self.alt_tap_pending = false;
+            if std::mem::take(&mut self.alt_underlines) {
+                self.dispatch(UiEvent::Alt(false));
+            }
+        }
         let key = KeyEvent {
             code,
             vk,
@@ -2227,6 +2253,16 @@ impl WindowState {
         self.pressed.remove(&event.detail);
         if self.consumed_keys.remove(&event.detail) {
             return;
+        }
+        // An Alt released without a chord shows the access-key underlines
+        // until the next key, pointer press or focus change.
+        let level0 = self.keymap.keysym(event.detail, false, false);
+        if (level0 == 0xffe9 || level0 == 0xffea) && self.alt_tap_pending {
+            self.alt_tap_pending = false;
+            if !self.alt_underlines {
+                self.alt_underlines = true;
+                self.dispatch(UiEvent::Alt(true));
+            }
         }
         let shift = event.state.contains(KeyButMask::SHIFT);
         let caps = event.state.contains(KeyButMask::LOCK);
@@ -3423,6 +3459,8 @@ impl WindowBuilder {
             ime_active: false,
             ibus_pending: VecDeque::new(),
             tooltip: TooltipState::default(),
+            alt_tap_pending: false,
+            alt_underlines: false,
         };
         let mut state = state;
         // An owned window (a dialog) stays above its owner; a modal one also

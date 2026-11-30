@@ -81,8 +81,10 @@ property events, `a11y_announce*` sends announcements, and
 menus; tooltips (dwell, auto-hide and the self-painted popup); dialogs
 (`show_dialog`/`show_color_window` run on a worker thread: file and folder
 pickers use the XDG Desktop Portal, message/font/color are themed owned
-windows, and a modal one drops the owner's input until it reports back);
-`read_gamepad`; and `invalidations()`, which counts damage on both targets.
+windows, and a modal one drops the owner's input until it reports back); the
+Windows access-key policy (an Alt tap shows `&` underlines until the next key,
+pointer press or focus change); `read_gamepad`; and `invalidations()`, which
+counts damage on both targets.
 `BAMBOO_UI_MENU_TIMEOUT_MS` makes the next popup close itself after that many
 milliseconds, and `BAMBOO_UI_DIALOG_TIMEOUT_MS` answers the next message box
 itself, which the Linux smoke test uses to exercise both lifecycles

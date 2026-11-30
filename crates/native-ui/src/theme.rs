@@ -48,7 +48,14 @@ impl Default for ThemeSettings {
     fn default() -> Self {
         Self {
             accent: ACCENT_PRESETS[0].1,
-            font_family: Some("Microsoft YaHei UI".to_string()),
+            // The Windows shell face; other targets leave it unset so the
+            // platform sans (cosmic-text's default) is used instead of a
+            // family that does not exist there.
+            font_family: if cfg!(windows) {
+                Some("Microsoft YaHei UI".to_string())
+            } else {
+                None
+            },
             font_size: 13.5,
             list_density: ListDensity::Comfortable,
         }
