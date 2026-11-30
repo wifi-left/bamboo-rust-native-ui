@@ -37,7 +37,7 @@ and a basic AT-SPI accessibility tree work on both.
 | Global hotkeys | yes (`RegisterHotKey`) | yes (`XGrabKey`) | `register_hotkey` returns `false` when the chord has no keycode or another client owns it. |
 | Window shortcuts | yes | yes | Same chord matching and `menu_bar_command` routing. |
 | UI Automation | yes | no | Windows provider; Linux exposes the same tree through AT-SPI. |
-| AT-SPI | no | yes (basic) | Root + node Accessible/Component/Action/Value served over the a11y bus; actions arrive as `Host::a11y_action`. No events, `Text` or cache interface yet. |
+| AT-SPI | no | yes (basic) | Root + node Accessible/Component/Action/Value served over the a11y bus; actions arrive as `Host::a11y_action`; refresh emits `StateChanged`/`PropertyChange` and `a11y_announce` sends `Announcement`. No `Text`, cache or relations yet. |
 | IME composition | yes | no | Linux IME is planned via IBus/GTK IM module (P5). |
 | Drag and drop | yes (OLE) | yes (XDND) | Both directions: `text/uri-list` files or plain text, with a modal drag loop. `set_system_drag_enabled(false)` keeps the in-window session. |
 | Gamepad (XInput) | yes | yes (evdev) | Linux reads `/dev/input/event*`; needs the `input` group. |
@@ -70,7 +70,8 @@ directions (`start_drag` as source, `drag_enter`/`drag_over`/`drag_drop`/
 `MiddleClick`/`RightClick`, and the icon menu served as a DBusMenu whose
 selections arrive as `TrayEvent::Command`); desktop notifications
 (`notify`/`show_tray_balloon*`, a `group:tag` replaces the previous
-notification); AT-SPI (`a11y_refresh`/`a11y_focus` publish the tree and
+notification); AT-SPI (`a11y_refresh`/`a11y_focus` publish the tree and emit focus/state/
+property events, `a11y_announce*` sends announcements, and
 `Host::a11y_action` receives invoke/toggle/select/focus/set-value); `read_gamepad`; and
 `invalidations()`, which counts damage on both targets. Notifications and tray
 icons need a D-Bus session (and a status-notifier watcher for the tray); AT-SPI
@@ -148,7 +149,7 @@ not a promise of parity with Win32:
 
 - IME via the **IBus/GTK IM module**.
 - Native menus and dialogs via **GTK / XDG portal**.
-- AT-SPI events, the `Text` and cache interfaces, and a Wayland host.
+- AT-SPI `Text`, cache and relations, and a Wayland host.
 - Richer drag payloads (XDND `DragData` carries text or files).
 - A built-in Vulkan presenter is re-evaluated only if an application asks; the
   current GPU story is the [`CustomBackend`](custom-backend.md) seam.

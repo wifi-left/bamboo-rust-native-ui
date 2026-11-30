@@ -35,7 +35,7 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 | 全局热键 | 是（`RegisterHotKey`） | 是（`XGrabKey`） | 无对应 keycode 或已被其他客户端占用时 `register_hotkey` 返回 `false`。 |
 | 窗口快捷键 | 是 | 是 | 相同的按键匹配与 `menu_bar_command` 路由。 |
 | UI Automation | 是 | 否 | Windows 提供者；Linux 通过 AT-SPI 暴露同一棵树。 |
-| AT-SPI | 否 | 是（基础） | 在无障碍总线上提供根/节点的 Accessible/Component/Action/Value；动作以 `Host::a11y_action` 到达。尚无事件、`Text` 与 cache 接口。 |
+| AT-SPI | 否 | 是（基础） | 在无障碍总线上提供根/节点的 Accessible/Component/Action/Value；动作以 `Host::a11y_action` 到达；刷新时发出 `StateChanged`/`PropertyChange`，`a11y_announce` 发送 `Announcement`。尚无 `Text`、cache 与关系。 |
 | 输入法组合输入 | 是 | 否 | Linux 计划用 IBus/GTK IM module（P5）。 |
 | 拖放 | 是（OLE） | 是（XDND） | 双向：`text/uri-list` 文件或纯文本，拖动期间运行模态循环；`set_system_drag_enabled(false)` 保留窗口内会话。 |
 | 手柄（XInput） | 是 | 是（evdev） | Linux 读取 `/dev/input/event*`，需要 `input` 组权限。 |
@@ -66,7 +66,8 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 映射为 `TrayAction::Click`/`MiddleClick`/`RightClick`，图标菜单以 DBusMenu
 提供、选择以 `TrayEvent::Command` 到达）；桌面通知
 （`notify`/`show_tray_balloon*`，同一 `group:tag` 会替换上一条通知）；
-AT-SPI（`a11y_refresh`/`a11y_focus` 发布树，`Host::a11y_action` 收到
+AT-SPI（`a11y_refresh`/`a11y_focus` 发布树并发出焦点/状态/属性事件，
+`a11y_announce*` 发送播报，`Host::a11y_action` 收到
 invoke/toggle/select/focus/set-value）；`read_gamepad`；以及
 `invalidations()`（两端都统计脏区）。通知与托盘图标需要 D-Bus 会话（托盘
 还需要 status-notifier watcher）；AT-SPI 需要来自 `AT_SPI_BUS_ADDRESS` 或
@@ -138,7 +139,7 @@ Win32 逐条对齐的承诺：
 
 - 通过 **IBus/GTK IM module** 支持输入法。
 - 通过 **GTK / XDG portal** 支持原生菜单与对话框。
-- AT-SPI 事件、`Text`/cache 接口，以及 Wayland 宿主。
+- AT-SPI 的 `Text`/cache/关系，以及 Wayland 宿主。
 - 更丰富的拖放负载（XDND 的 `DragData` 只有文本或文件）。
 - 内置 Vulkan 呈现只在应用明确提出时重新评估；当前的 GPU 方案是
   [`CustomBackend`](custom-backend.md) 接口。

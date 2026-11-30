@@ -2272,18 +2272,20 @@ impl WindowHandle<'_> {
         }
     }
 
-    /// No-op on Linux: AT-SPI announcements need the event stream, which is
-    /// not implemented yet.
+    /// Emit an AT-SPI announcement; polite keeps only the newest message.
+    pub fn a11y_announce(&mut self, text: impl Into<String>) {
+        self.state.a11y.announce(text.into(), false);
+    }
 
-    /// No-op on Linux (AT-SPI is P5).
-    pub fn a11y_announce(&mut self, _text: impl Into<String>) {}
-
-    /// No-op on Linux (AT-SPI is P5).
+    /// Like [`WindowHandle::a11y_announce`], with an explicit priority:
+    /// `Assertive` interrupts the current utterance.
     pub fn a11y_announce_with(
         &mut self,
-        _text: impl Into<String>,
-        _priority: AnnouncementPriority,
+        text: impl Into<String>,
+        priority: AnnouncementPriority,
     ) {
+        let assertive = matches!(priority, AnnouncementPriority::Assertive);
+        self.state.a11y.announce(text.into(), assertive);
     }
 
     /// Put `text` on the X11 clipboard (ICCCM `CLIPBOARD`, `UTF8_STRING`).

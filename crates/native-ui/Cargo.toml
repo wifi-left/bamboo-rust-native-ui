@@ -88,3 +88,5 @@ libc = "0.2"
 # D-Bus. The blocking API runs its own executor thread, so the host loop stays
 # synchronous. Only the Linux target compiles it.
 zbus = "4.4"
+# The AT-SPI event body derives Serialize/Type for zbus.
+serde = { version = "1", features = ["derive"] }

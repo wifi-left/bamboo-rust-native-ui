@@ -9,18 +9,21 @@
 //! `org.a11y.atspi.Registry` through `org.a11y.atspi.Socket.Embed`; the
 //! registry sets `org.a11y.atspi.Application.Id` on it.
 //!
-//! Served tree: one `org.a11y.atspi.Accessible` + `Component` (+ `Action` and
-//! `Value`) object per node of [`crate::Host::a11y_nodes`], under a
-//! generation-scoped path so a rebuild can drop the old objects. The host
-//! keeps the snapshot in shared memory because the D-Bus methods run on the
-//! zbus thread; the UI thread rebuilds it from `a11y_nodes` when
-//! [`crate::WindowHandle::a11y_refresh`] was called and computes the screen
-//! origin.
+//! Node paths are **stable** (`/org/a11y/atspi/accessible/{id}`), assigned per
+//! `(WidgetId, child)` and kept across refreshes, so a change event emitted on
+//! a path still refers to the same element. One object per id serves
+//! `Accessible` + `Component` (+ `Action`/`Value`); they read the current
+//! snapshot from shared memory because the D-Bus methods run on the zbus
+//! thread.
 //!
-//! Actions (`DoAction`, `GrabFocus`, `SetCurrentValue`) are queued and
-//! delivered to [`crate::Host::a11y_action`] on the UI thread, woken through a
-//! self-pipe. Events, `Text`, relations, attributes and the cache interface
-//! are not implemented yet.
+//! After a refresh the host diffs the new tree against the previous one and
+//! emits `org.a11y.atspi.Event.Object` signals: `StateChanged` for
+//! focus/checked/selected/expanded, `PropertyChange` for name/description/
+//! value, and `Announcement` for [`crate::Host::a11y_announce`]. Actions
+//! (`DoAction`, `GrabFocus`, `SetCurrentValue`) are queued and delivered to
+//! [`crate::Host::a11y_action`] on the UI thread through a self-pipe. The
+//! `Text` interface, relations, attributes, locale and the cache interface are
+//! not implemented yet.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -29,9 +32,10 @@ use std::sync::{Arc, Mutex};
 
 use zbus::blocking::Connection;
 use zbus::interface;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::zvariant::{OwnedObjectPath, Value};
 
 use crate::a11y::{A11yAction, A11yActionKind, A11yNode, A11yRole};
+use crate::WidgetId;
 
 const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
@@ -40,6 +44,7 @@ const COMPONENT: &str = "org.a11y.atspi.Component";
 const ACTION: &str = "org.a11y.atspi.Action";
 const VALUE: &str = "org.a11y.atspi.Value";
 const APPLICATION: &str = "org.a11y.atspi.Application";
+const EVENT_OBJECT: &str = "org.a11y.atspi.Event.Object";
 const TOOLKIT: &str = "bamboo-native-ui";
 const ATSPI_VERSION: &str = "2.1";
 
@@ -125,10 +130,8 @@ fn state_of(node: &A11yNode) -> Vec<u32> {
         set_bit(&mut bits, STATE_EXPANDED, expanded);
         set_bit(&mut bits, STATE_COLLAPSED, !expanded);
     }
-    let editable = matches!(
-        node.role,
-        A11yRole::TextField | A11yRole::NumberField
-    ) && !node.read_only;
+    let editable =
+        matches!(node.role, A11yRole::TextField | A11yRole::NumberField) && !node.read_only;
     set_bit(&mut bits, STATE_EDITABLE, editable);
     set_bit(&mut bits, STATE_READ_ONLY, node.read_only);
     vec![bits as u32, (bits >> 32) as u32]
@@ -159,15 +162,12 @@ fn primary_action(node: &A11yNode) -> A11yActionKind {
     }
 }
 
-fn interfaces_of(node: &A11yNode, root: bool) -> Vec<String> {
+fn interfaces_of(node: &A11yNode) -> Vec<String> {
     let mut interfaces = vec![ACCESSIBLE.to_string(), COMPONENT.to_string()];
-    if root {
-        interfaces.push(APPLICATION.to_string());
-    }
-    if !root && actions_of(node) {
+    if actions_of(node) {
         interfaces.push(ACTION.to_string());
     }
-    if !root && node.range.is_some() {
+    if node.range.is_some() {
         interfaces.push(VALUE.to_string());
     }
     interfaces
@@ -188,9 +188,16 @@ fn extents_dip(tree: &Tree, rect: crate::Rect, coord_type: u32) -> (i32, i32, i3
     (x, y, w.max(0), h.max(0))
 }
 
+/// The current tree with stable per-node ids.
 struct Tree {
     nodes: Vec<A11yNode>,
-    generation: u64,
+    /// Stable id per node index.
+    ids: Vec<u64>,
+    /// Stable id → node index.
+    current: HashMap<u64, usize>,
+    /// `(WidgetId, child)` → stable id, kept across refreshes.
+    keys: HashMap<(WidgetId, Option<usize>), u64>,
+    next_id: u64,
     title: String,
     app_name: String,
     scale: f64,
@@ -198,6 +205,140 @@ struct Tree {
     origin: (f64, f64),
     /// Client size in DIPs.
     size: (f64, f64),
+}
+
+impl Tree {
+    fn node(&self, id: u64) -> Option<&A11yNode> {
+        self.current
+            .get(&id)
+            .and_then(|index| self.nodes.get(*index))
+    }
+
+    fn root_indices(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.parent.is_none())
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn path_of(id: u64) -> String {
+        format!("/org/a11y/atspi/accessible/{id}")
+    }
+
+    fn references(&self, bus: &str, indices: &[usize]) -> Vec<(String, OwnedObjectPath)> {
+        indices
+            .iter()
+            .filter_map(|index| {
+                let id = self.ids.get(*index)?;
+                OwnedObjectPath::try_from(Tree::path_of(*id))
+                    .ok()
+                    .map(|path| (bus.to_string(), path))
+            })
+            .collect()
+    }
+}
+
+/// A signal the refresh emits after the tree changed.
+#[derive(Debug, PartialEq)]
+enum Emission {
+    State {
+        id: u64,
+        kind: &'static str,
+        on: bool,
+    },
+    Property {
+        id: u64,
+        kind: &'static str,
+        text: String,
+    },
+    Announcement {
+        text: String,
+        assertive: bool,
+    },
+}
+
+/// Compare the previous snapshot with the new tree and list the events to
+/// emit. Nodes are matched by their stable id, so focus and value changes are
+/// reported even though the node indices moved.
+fn diff(previous: &[(u64, A11yNode)], tree: &Tree) -> Vec<Emission> {
+    let mut events = Vec::new();
+    let old_focus = previous
+        .iter()
+        .find(|(_, node)| node.focused)
+        .map(|(id, _)| *id);
+    let new_focus = tree
+        .nodes
+        .iter()
+        .zip(tree.ids.iter())
+        .find(|(node, _)| node.focused)
+        .map(|(_, id)| *id);
+    if old_focus != new_focus {
+        if let Some(id) = old_focus {
+            events.push(Emission::State {
+                id,
+                kind: "focused",
+                on: false,
+            });
+        }
+        if let Some(id) = new_focus {
+            events.push(Emission::State {
+                id,
+                kind: "focused",
+                on: true,
+            });
+        }
+    }
+    for (id, old) in previous {
+        let Some(new) = tree.node(*id) else {
+            continue;
+        };
+        if old.name != new.name {
+            events.push(Emission::Property {
+                id: *id,
+                kind: "accessible-name",
+                text: new.name.clone(),
+            });
+        }
+        if old.description != new.description {
+            events.push(Emission::Property {
+                id: *id,
+                kind: "accessible-description",
+                text: new.description.clone().unwrap_or_default(),
+            });
+        }
+        if old.value != new.value {
+            events.push(Emission::Property {
+                id: *id,
+                kind: "accessible-value",
+                text: new.value.clone().unwrap_or_default(),
+            });
+        }
+        if old.range.map(|range| range.2) != new.range.map(|range| range.2) {
+            events.push(Emission::Property {
+                id: *id,
+                kind: "accessible-value",
+                text: new
+                    .range
+                    .map(|range| range.2.to_string())
+                    .unwrap_or_default(),
+            });
+        }
+        for (kind, before, after) in [
+            ("checked", old.checked, new.checked),
+            ("selected", old.selected, new.selected),
+            ("expanded", old.expanded, new.expanded),
+            ("enabled", Some(old.enabled), Some(new.enabled)),
+        ] {
+            if before != after {
+                if let Some(on) = after {
+                    events.push(Emission::State { id: *id, kind, on });
+                }
+            }
+        }
+    }
+    events
 }
 
 struct Shared {
@@ -221,30 +362,15 @@ impl Shared {
         self.bus.lock().map(|bus| bus.clone()).unwrap_or_default()
     }
 
-    fn node<R>(&self, generation: u64, index: usize, f: impl FnOnce(&Tree, &A11yNode) -> R) -> Option<R> {
+    fn with_node<R>(&self, id: u64, f: impl FnOnce(&Tree, &A11yNode) -> R) -> Option<R> {
         let tree = self.tree.lock().ok()?;
-        if tree.generation != generation {
-            return None;
-        }
-        let node = tree.nodes.get(index)?;
+        let node = tree.node(id)?;
         Some(f(&tree, node))
     }
 
-    fn references(&self, tree: &Tree, indices: &[usize]) -> Vec<(String, OwnedObjectPath)> {
-        let bus = self.bus_name();
-        indices
-            .iter()
-            .filter_map(|index| {
-                let path = format!("/org/a11y/atspi/accessible/{}/{}", tree.generation, index);
-                OwnedObjectPath::try_from(path).ok().map(|path| (bus.clone(), path))
-            })
-            .collect()
-    }
-
     fn root_reference(&self) -> (String, OwnedObjectPath) {
-        let bus = self.bus_name();
         (
-            bus,
+            self.bus_name(),
             OwnedObjectPath::try_from(ROOT_PATH).expect("root path"),
         )
     }
@@ -262,19 +388,23 @@ impl Shared {
 pub(crate) struct A11yBus {
     connection: Option<Connection>,
     shared: Arc<Shared>,
-    generation: u64,
-    served: Vec<String>,
+    /// Served node ids and their object paths.
+    served: HashMap<u64, String>,
+    /// The snapshot of the previous refresh, for change events.
+    previous: Vec<(u64, A11yNode)>,
 }
 
 impl A11yBus {
     /// Connect to the accessibility bus and register the root object. When no
-    /// accessibility bus is available (no `AT_SPI_BUS_ADDRESS` and no
-    /// `org.a11y.Bus` on the session bus) every call is a no-op.
+    /// accessibility bus is available every call is a no-op.
     pub(crate) fn start(wake: UnixStream, app_name: String, title: String) -> Self {
         let shared = Arc::new(Shared {
             tree: Mutex::new(Tree {
                 nodes: Vec::new(),
-                generation: 0,
+                ids: Vec::new(),
+                current: HashMap::new(),
+                keys: HashMap::new(),
+                next_id: 1,
                 title,
                 app_name,
                 scale: 1.0,
@@ -290,8 +420,8 @@ impl A11yBus {
         let mut bus = Self {
             connection: None,
             shared: shared.clone(),
-            generation: 0,
-            served: Vec::new(),
+            served: HashMap::new(),
+            previous: Vec::new(),
         };
         let Some(connection) = connect_bus() else {
             return bus;
@@ -306,15 +436,30 @@ impl A11yBus {
         let root = OwnedObjectPath::try_from(ROOT_PATH).expect("root path");
         let registered = connection
             .object_server()
-            .at(ROOT_PATH, ApplicationInterface { shared: shared.clone() })
+            .at(
+                ROOT_PATH,
+                ApplicationInterface {
+                    shared: shared.clone(),
+                },
+            )
             .is_ok()
             && connection
                 .object_server()
-                .at(ROOT_PATH, RootAccessible { shared: shared.clone() })
+                .at(
+                    ROOT_PATH,
+                    RootAccessible {
+                        shared: shared.clone(),
+                    },
+                )
                 .is_ok()
             && connection
                 .object_server()
-                .at(ROOT_PATH, RootComponent { shared: shared.clone() })
+                .at(
+                    ROOT_PATH,
+                    RootComponent {
+                        shared: shared.clone(),
+                    },
+                )
                 .is_ok();
         if !registered {
             return bus;
@@ -348,8 +493,8 @@ impl A11yBus {
             .unwrap_or_default()
     }
 
-    /// Replace the served tree with a fresh snapshot and re-register the node
-    /// objects under a new generation.
+    /// Replace the served tree with a fresh snapshot, add/remove objects and
+    /// emit change events.
     pub(crate) fn refresh(
         &mut self,
         nodes: Vec<A11yNode>,
@@ -358,20 +503,52 @@ impl A11yBus {
         size: (f64, f64),
         title: String,
     ) {
-        self.generation = self.generation.wrapping_add(1).max(1);
-        let generation = self.generation;
-        if let Ok(mut tree) = self.shared.tree.lock() {
+        let (events, to_add, to_remove) = {
+            let Ok(mut tree) = self.shared.tree.lock() else {
+                return;
+            };
             tree.nodes = nodes;
-            tree.generation = generation;
+            let keys: Vec<(WidgetId, Option<usize>)> =
+                tree.nodes.iter().map(|node| (node.id, node.child)).collect();
+            let mut ids = Vec::with_capacity(keys.len());
+            tree.current.clear();
+            for (index, key) in keys.into_iter().enumerate() {
+                let id = match tree.keys.get(&key) {
+                    Some(id) => *id,
+                    None => {
+                        let id = tree.next_id;
+                        tree.next_id = tree.next_id.wrapping_add(1).max(1);
+                        tree.keys.insert(key, id);
+                        id
+                    }
+                };
+                ids.push(id);
+                tree.current.insert(id, index);
+            }
+            tree.ids = ids;
             tree.scale = scale.max(0.01);
             tree.origin = origin;
             tree.size = size;
             tree.title = title;
-        }
+            let events = diff(&self.previous, &tree);
+            let to_add: Vec<(u64, String)> = tree
+                .current
+                .keys()
+                .filter(|id| !self.served.contains_key(id))
+                .map(|id| (*id, Tree::path_of(*id)))
+                .collect();
+            let to_remove: Vec<(u64, String)> = self
+                .served
+                .iter()
+                .filter(|(id, _)| !tree.current.contains_key(id))
+                .map(|(id, path)| (*id, path.clone()))
+                .collect();
+            (events, to_add, to_remove)
+        };
         let Some(connection) = self.connection.as_ref() else {
             return;
         };
-        for path in self.served.drain(..) {
+        for (id, path) in to_remove {
             let _ = connection
                 .object_server()
                 .remove::<NodeAccessible, _>(path.as_str());
@@ -384,44 +561,121 @@ impl A11yBus {
             let _ = connection
                 .object_server()
                 .remove::<NodeValue, _>(path.as_str());
+            self.served.remove(&id);
         }
-        let count = self
-            .shared
-            .tree
-            .lock()
-            .map(|tree| tree.nodes.len())
-            .unwrap_or(0);
-        for index in 0..count {
-            let path = format!("/org/a11y/atspi/accessible/{generation}/{index}");
+        for (id, path) in to_add {
             let accessible = NodeAccessible {
                 shared: self.shared.clone(),
-                generation,
-                index,
+                id,
             };
             let component = NodeComponent {
                 shared: self.shared.clone(),
-                generation,
-                index,
+                id,
             };
             let action = NodeAction {
                 shared: self.shared.clone(),
-                generation,
-                index,
+                id,
             };
             let value = NodeValue {
                 shared: self.shared.clone(),
-                generation,
-                index,
+                id,
             };
-            let ok = connection.object_server().at(path.as_str(), accessible).is_ok()
-                && connection.object_server().at(path.as_str(), component).is_ok()
-                && connection.object_server().at(path.as_str(), action).is_ok()
-                && connection.object_server().at(path.as_str(), value).is_ok();
+            let ok = connection
+                .object_server()
+                .at(path.as_str(), accessible)
+                .is_ok()
+                && connection
+                    .object_server()
+                    .at(path.as_str(), component)
+                    .is_ok()
+                && connection
+                    .object_server()
+                    .at(path.as_str(), action)
+                    .is_ok()
+                && connection
+                    .object_server()
+                    .at(path.as_str(), value)
+                    .is_ok();
             if ok {
-                self.served.push(path);
+                self.served.insert(id, path);
             }
         }
+        for event in events {
+            self.emit(event);
+        }
+        if let Ok(tree) = self.shared.tree.lock() {
+            self.previous = tree
+                .ids
+                .iter()
+                .copied()
+                .zip(tree.nodes.iter().cloned())
+                .collect();
+        }
     }
+
+    /// Emit an AT-SPI announcement (`Host::a11y_announce`). `assertive`
+    /// interrupts the current utterance.
+    pub(crate) fn announce(&self, text: String, assertive: bool) {
+        self.emit(Emission::Announcement { text, assertive });
+    }
+
+    fn emit(&self, event: Emission) {
+        let Some(connection) = self.connection.as_ref() else {
+            return;
+        };
+        let (path, signal, body) = match event {
+            Emission::State { id, kind, on } => (
+                Tree::path_of(id),
+                "StateChanged",
+                EventBody {
+                    kind,
+                    detail1: i32::from(on),
+                    detail2: 0,
+                    any_data: Value::from(""),
+                    properties: HashMap::new(),
+                },
+            ),
+            Emission::Property { id, kind, text } => (
+                Tree::path_of(id),
+                "PropertyChange",
+                EventBody {
+                    kind,
+                    detail1: 0,
+                    detail2: 0,
+                    any_data: Value::from(text),
+                    properties: HashMap::new(),
+                },
+            ),
+            Emission::Announcement { text, assertive } => (
+                ROOT_PATH.to_string(),
+                "Announcement",
+                EventBody {
+                    kind: "",
+                    detail1: i32::from(assertive),
+                    detail2: 0,
+                    any_data: Value::from(text),
+                    properties: HashMap::new(),
+                },
+            ),
+        };
+        let _ = connection.emit_signal(
+            None::<&str>,
+            path.as_str(),
+            EVENT_OBJECT,
+            signal,
+            &body,
+        );
+    }
+}
+
+/// The AT-SPI event body: `(s detail1 i detail2 i any-data v properties a{sv})`.
+#[derive(serde::Serialize, zbus::zvariant::Type)]
+struct EventBody<'a> {
+    kind: &'a str,
+    detail1: i32,
+    detail2: i32,
+    any_data: Value<'a>,
+    properties: HashMap<String, Value<'a>>,
 }
 
 fn connect_bus() -> Option<Connection> {
@@ -524,7 +778,7 @@ impl RootAccessible {
         self.shared
             .tree
             .lock()
-            .map(|tree| tree.nodes.iter().filter(|node| node.parent.is_none()).count() as i32)
+            .map(|tree| tree.root_indices().len() as i32)
             .unwrap_or(0)
     }
 
@@ -552,10 +806,9 @@ impl RootAccessible {
 
     fn get_state(&self) -> Vec<u32> {
         let mut bits = 0u64;
-        set_bit(&mut bits, STATE_SHOWING, true);
-        set_bit(&mut bits, STATE_VISIBLE, true);
-        set_bit(&mut bits, STATE_ENABLED, true);
-        set_bit(&mut bits, STATE_SENSITIVE, true);
+        for bit in [STATE_SHOWING, STATE_VISIBLE, STATE_ENABLED, STATE_SENSITIVE] {
+            set_bit(&mut bits, bit, true);
+        }
         vec![bits as u32, (bits >> 32) as u32]
     }
 
@@ -583,35 +836,27 @@ impl RootAccessible {
         let Ok(tree) = self.shared.tree.lock() else {
             return Vec::new();
         };
-        let indices: Vec<usize> = tree
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| node.parent.is_none())
-            .map(|(index, _)| index)
-            .collect();
-        self.shared.references(&tree, &indices)
+        let bus = self.shared.bus_name();
+        tree.references(&bus, &tree.root_indices())
     }
 
     fn get_child_at_index(&self, index: i32) -> ((String, OwnedObjectPath),) {
         let Ok(tree) = self.shared.tree.lock() else {
             return (empty_ref(),);
         };
-        let roots: Vec<usize> = tree
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| node.parent.is_none())
-            .map(|(index, _)| index)
-            .collect();
-        match usize::try_from(index).ok().and_then(|index| roots.get(index)) {
-            Some(index) => (
-                self.shared
-                    .references(&tree, &[*index])
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(empty_ref),
-            ),
+        match usize::try_from(index)
+            .ok()
+            .and_then(|index| tree.root_indices().get(index).copied())
+        {
+            Some(index) => {
+                let bus = self.shared.bus_name();
+                (
+                    tree.references(&bus, &[index])
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(empty_ref),
+                )
+            }
             None => (empty_ref(),),
         }
     }
@@ -689,20 +934,19 @@ fn root_extents(tree: &Tree, coord_type: u32) -> (i32, i32, i32, i32) {
 /// `org.a11y.atspi.Accessible` on one node.
 struct NodeAccessible {
     shared: Arc<Shared>,
-    generation: u64,
-    index: usize,
+    id: u64,
 }
 
 impl NodeAccessible {
     fn display_name(&self) -> String {
         self.shared
-            .node(self.generation, self.index, |_, node| node.name.clone())
+            .with_node(self.id, |_, node| node.name.clone())
             .unwrap_or_default()
     }
 
     fn description_text(&self) -> String {
         self.shared
-            .node(self.generation, self.index, |_, node| {
+            .with_node(self.id, |_, node| {
                 node.description.clone().unwrap_or_default()
             })
             .unwrap_or_default()
@@ -710,27 +954,8 @@ impl NodeAccessible {
 
     fn children(&self) -> Vec<usize> {
         self.shared
-            .node(self.generation, self.index, |_, node| node.children.clone())
+            .with_node(self.id, |_, node| node.children.clone())
             .unwrap_or_default()
-    }
-
-    fn parent_ref(&self) -> (String, OwnedObjectPath) {
-        self.shared
-            .node(self.generation, self.index, |tree, node| {
-                node.parent
-                    .map(|parent| {
-                        let path = format!(
-                            "/org/a11y/atspi/accessible/{}/{}",
-                            tree.generation, parent
-                        );
-                        let bus = self.shared.bus_name();
-                        OwnedObjectPath::try_from(path)
-                            .map(|path| (bus, path))
-                            .unwrap_or_else(|_| empty_ref())
-                    })
-                    .unwrap_or_else(|| self.shared.root_reference())
-            })
-            .unwrap_or_else(empty_ref)
     }
 }
 
@@ -748,7 +973,23 @@ impl NodeAccessible {
 
     #[zbus(property)]
     fn parent(&self) -> (String, OwnedObjectPath) {
-        self.parent_ref()
+        self.shared
+            .with_node(self.id, |tree, node| {
+                let parent = match node.parent {
+                    Some(parent) => tree.ids.get(parent).copied(),
+                    None => None,
+                };
+                match parent {
+                    Some(id) => {
+                        let bus = self.shared.bus_name();
+                        OwnedObjectPath::try_from(Tree::path_of(id))
+                            .map(|path| (bus, path))
+                            .unwrap_or_else(|_| empty_ref())
+                    }
+                    None => self.shared.root_reference(),
+                }
+            })
+            .unwrap_or_else(empty_ref)
     }
 
     #[zbus(property)]
@@ -764,7 +1005,7 @@ impl NodeAccessible {
     #[zbus(property)]
     fn accessible_id(&self) -> String {
         self.shared
-            .node(self.generation, self.index, |_, node| {
+            .with_node(self.id, |_, node| {
                 node.automation_id
                     .clone()
                     .unwrap_or_else(|| node.id.0.to_string())
@@ -774,13 +1015,13 @@ impl NodeAccessible {
 
     fn get_role(&self) -> u32 {
         self.shared
-            .node(self.generation, self.index, |_, node| role_of(node.role).0)
+            .with_node(self.id, |_, node| role_of(node.role).0)
             .unwrap_or(0)
     }
 
     fn get_role_name(&self) -> String {
         self.shared
-            .node(self.generation, self.index, |_, node| role_of(node.role).1.to_string())
+            .with_node(self.id, |_, node| role_of(node.role).1.to_string())
             .unwrap_or_default()
     }
 
@@ -790,13 +1031,13 @@ impl NodeAccessible {
 
     fn get_state(&self) -> Vec<u32> {
         self.shared
-            .node(self.generation, self.index, |_, node| state_of(node))
+            .with_node(self.id, |_, node| state_of(node))
             .unwrap_or_else(|| vec![0, 0])
     }
 
     fn get_interfaces(&self) -> Vec<String> {
         self.shared
-            .node(self.generation, self.index, |_, node| interfaces_of(node, false))
+            .with_node(self.id, |_, node| interfaces_of(node))
             .unwrap_or_else(|| vec![ACCESSIBLE.to_string()])
     }
 
@@ -813,31 +1054,27 @@ impl NodeAccessible {
     }
 
     fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
+        let children = self.children();
         let Ok(tree) = self.shared.tree.lock() else {
             return Vec::new();
         };
-        if tree.generation != self.generation {
-            return Vec::new();
-        }
-        let Some(node) = tree.nodes.get(self.index) else {
-            return Vec::new();
-        };
-        self.shared.references(&tree, &node.children)
+        let bus = self.shared.bus_name();
+        tree.references(&bus, &children)
     }
 
     fn get_child_at_index(&self, index: i32) -> ((String, OwnedObjectPath),) {
         let children = self.children();
         match usize::try_from(index)
             .ok()
-            .and_then(|index| children.get(index))
+            .and_then(|index| children.get(index).copied())
         {
             Some(child) => {
                 let Ok(tree) = self.shared.tree.lock() else {
                     return (empty_ref(),);
                 };
+                let bus = self.shared.bus_name();
                 (
-                    self.shared
-                        .references(&tree, &[*child])
+                    tree.references(&bus, &[child])
                         .into_iter()
                         .next()
                         .unwrap_or_else(empty_ref),
@@ -849,24 +1086,18 @@ impl NodeAccessible {
 
     fn get_index_in_parent(&self) -> i32 {
         self.shared
-            .node(self.generation, self.index, |tree, node| {
-                let siblings = match node.parent {
+            .with_node(self.id, |tree, node| {
+                let siblings: Vec<usize> = match node.parent {
                     Some(parent) => tree
                         .nodes
                         .get(parent)
                         .map(|parent| parent.children.clone())
                         .unwrap_or_default(),
-                    None => tree
-                        .nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, node)| node.parent.is_none())
-                        .map(|(index, _)| index)
-                        .collect(),
+                    None => tree.root_indices(),
                 };
                 siblings
                     .iter()
-                    .position(|index| *index == self.index)
+                    .position(|index| tree.ids.get(*index) == Some(&self.id))
                     .map(|position| position as i32)
                     .unwrap_or(-1)
             })
@@ -877,16 +1108,13 @@ impl NodeAccessible {
 /// `org.a11y.atspi.Component` on one node.
 struct NodeComponent {
     shared: Arc<Shared>,
-    generation: u64,
-    index: usize,
+    id: u64,
 }
 
 impl NodeComponent {
     fn extents(&self, coord_type: u32) -> (i32, i32, i32, i32) {
         self.shared
-            .node(self.generation, self.index, |tree, node| {
-                extents_dip(tree, node.rect, coord_type)
-            })
+            .with_node(self.id, |tree, node| extents_dip(tree, node.rect, coord_type))
             .unwrap_or((0, 0, 0, 0))
     }
 }
@@ -904,19 +1132,11 @@ impl NodeComponent {
         _y: i32,
         _coord_type: u32,
     ) -> ((String, OwnedObjectPath),) {
-        let Ok(tree) = self.shared.tree.lock() else {
-            return (empty_ref(),);
-        };
-        if tree.generation != self.generation {
-            return (empty_ref(),);
+        let bus = self.shared.bus_name();
+        match OwnedObjectPath::try_from(Tree::path_of(self.id)) {
+            Ok(path) => ((bus, path),),
+            Err(_) => (empty_ref(),),
         }
-        (
-            self.shared
-                .references(&tree, &[self.index])
-                .into_iter()
-                .next()
-                .unwrap_or_else(empty_ref),
-        )
     }
 
     fn get_extents(&self, coord_type: u32) -> ((i32, i32, i32, i32),) {
@@ -928,7 +1148,7 @@ impl NodeComponent {
     }
 
     fn grab_focus(&self) -> bool {
-        let action = self.shared.node(self.generation, self.index, |_, node| A11yAction {
+        let action = self.shared.with_node(self.id, |_, node| A11yAction {
             kind: A11yActionKind::Focus,
             id: node.id,
             child: node.child,
@@ -956,14 +1176,13 @@ impl NodeComponent {
 /// `org.a11y.atspi.Action` on one node.
 struct NodeAction {
     shared: Arc<Shared>,
-    generation: u64,
-    index: usize,
+    id: u64,
 }
 
 impl NodeAction {
     fn actionable(&self) -> bool {
         self.shared
-            .node(self.generation, self.index, |_, node| actions_of(node))
+            .with_node(self.id, |_, node| actions_of(node))
             .unwrap_or(false)
     }
 }
@@ -993,11 +1212,7 @@ impl NodeAction {
 
     fn get_actions(&self) -> Vec<(String, String, String)> {
         if self.actionable() {
-            vec![(
-                "click".to_string(),
-                String::new(),
-                String::new(),
-            )]
+            vec![("click".to_string(), String::new(), String::new())]
         } else {
             Vec::new()
         }
@@ -1007,7 +1222,7 @@ impl NodeAction {
         if index != 0 || !self.actionable() {
             return false;
         }
-        let action = self.shared.node(self.generation, self.index, |_, node| A11yAction {
+        let action = self.shared.with_node(self.id, |_, node| A11yAction {
             kind: primary_action(node),
             id: node.id,
             child: node.child,
@@ -1027,14 +1242,13 @@ impl NodeAction {
 /// `org.a11y.atspi.Value` on one node with a range.
 struct NodeValue {
     shared: Arc<Shared>,
-    generation: u64,
-    index: usize,
+    id: u64,
 }
 
 impl NodeValue {
     fn range(&self) -> Option<(f64, f64, f64)> {
         self.shared
-            .node(self.generation, self.index, |_, node| node.range)
+            .with_node(self.id, |_, node| node.range)
             .flatten()
     }
 }
@@ -1048,17 +1262,14 @@ impl NodeValue {
 
     #[zbus(property)]
     fn set_current_value(&self, value: f64) {
-        let action = self.shared.node(self.generation, self.index, |_, node| {
-            let range = node.range.map(|range| {
-                let (min, max) = (range.0, range.1);
-                value.clamp(min, max)
-            });
+        let action = self.shared.with_node(self.id, |_, node| {
+            let clamped = node.range.map(|range| value.clamp(range.0, range.1));
             A11yAction {
                 kind: A11yActionKind::SetValue,
                 id: node.id,
                 child: node.child,
                 value: Some(value.to_string()),
-                number: range,
+                number: clamped,
             }
         });
         if let Some(action) = action {
@@ -1089,24 +1300,20 @@ impl NodeValue {
 mod tests {
     use super::*;
 
-    #[test]
-    fn roles_and_states_follow_the_atspi_numbers() {
-        assert_eq!(role_of(A11yRole::Button), (43, "push button"));
-        assert_eq!(role_of(A11yRole::Heading), (83, "heading"));
-        assert_eq!(role_of(A11yRole::TreeItem), (91, "tree item"));
-        let mut node = crate::a11y::A11yNode {
-            id: crate::WidgetId::new("node"),
-            role: A11yRole::Button,
+    fn node(name: &'static str, role: A11yRole) -> A11yNode {
+        A11yNode {
+            id: WidgetId::new(name),
+            role,
             child: None,
-            name: "Ok".into(),
+            name: name.to_string(),
             automation_id: None,
             description: None,
             value: None,
             enabled: true,
             focusable: true,
-            focused: true,
-            checked: Some(true),
-            selected: Some(false),
+            focused: false,
+            checked: None,
+            selected: None,
             range: None,
             read_only: false,
             text_selection: None,
@@ -1119,69 +1326,94 @@ mod tests {
             grid: None,
             parent: None,
             children: Vec::new(),
+        }
+    }
+
+    fn tree(nodes: Vec<A11yNode>) -> Tree {
+        let mut tree = Tree {
+            nodes,
+            ids: Vec::new(),
+            current: HashMap::new(),
+            keys: HashMap::new(),
+            next_id: 1,
+            title: "Bamboo".into(),
+            app_name: "App".into(),
+            scale: 2.0,
+            origin: (100.0, 50.0),
+            size: (100.0, 50.0),
         };
-        let state = state_of(&node);
+        for (index, _node) in tree.nodes.iter().enumerate() {
+            let id = index as u64 + 1;
+            tree.ids.push(id);
+            tree.current.insert(id, index);
+        }
+        tree
+    }
+
+    #[test]
+    fn roles_and_states_follow_the_atspi_numbers() {
+        assert_eq!(role_of(A11yRole::Button), (43, "push button"));
+        assert_eq!(role_of(A11yRole::Heading), (83, "heading"));
+        assert_eq!(role_of(A11yRole::TreeItem), (91, "tree item"));
+        let mut button = node("button", A11yRole::Button);
+        button.focused = true;
+        button.checked = Some(true);
+        button.selected = Some(false);
+        let state = state_of(&button);
         let bits = (state[1] as u64) << 32 | state[0] as u64;
         for bit in [STATE_FOCUSED, STATE_FOCUSABLE, STATE_ENABLED, STATE_CHECKED] {
             assert_ne!(bits & (1 << bit), 0, "bit {bit} missing");
         }
         assert_eq!(bits & (1 << STATE_SELECTED), 0);
-        node.checked = None;
-        node.selected = Some(true);
-        assert_eq!(primary_action(&node), A11yActionKind::Select);
+        button.checked = None;
+        button.selected = Some(true);
+        assert_eq!(primary_action(&button), A11yActionKind::Select);
     }
 
     #[test]
     fn extents_scale_and_offset_the_dip_rect() {
-        let tree = Tree {
-            nodes: Vec::new(),
-            generation: 1,
-            title: "t".into(),
-            app_name: "a".into(),
-            scale: 2.0,
-            origin: (100.0, 50.0),
-            size: (100.0, 50.0),
-        };
+        let tree = tree(Vec::new());
         let rect = crate::Rect::from_xywh(10.0, 20.0, 30.0, 40.0);
         assert_eq!(extents_dip(&tree, rect, 0), (120, 90, 60, 80));
         assert_eq!(extents_dip(&tree, rect, 1), (20, 40, 60, 80));
         assert_eq!(root_extents(&tree, 0), (100, 50, 200, 100));
     }
 
-    fn sample_nodes() -> Vec<A11yNode> {
-        let base = crate::a11y::A11yNode {
-            id: crate::WidgetId::new("button"),
-            role: A11yRole::Button,
-            child: None,
-            name: "播放".into(),
-            automation_id: None,
-            description: None,
-            value: None,
-            enabled: true,
-            focusable: true,
-            focused: false,
-            checked: None,
-            selected: None,
-            range: None,
-            read_only: false,
-            text_selection: None,
-            rect: crate::Rect::from_xywh(10.0, 10.0, 60.0, 20.0),
-            offscreen: false,
-            expanded: None,
-            scroll: None,
-            grid_row: None,
-            grid_column: None,
-            grid: None,
-            parent: None,
-            children: Vec::new(),
-        };
-        let mut slider = base.clone();
-        slider.id = crate::WidgetId::new("volume");
-        slider.role = A11yRole::Slider;
-        slider.name = "音量".into();
-        slider.range = Some((0.0, 100.0, 40.0));
-        slider.rect = crate::Rect::from_xywh(10.0, 40.0, 60.0, 20.0);
-        vec![base, slider]
+    #[test]
+    fn the_diff_reports_focus_name_and_state_changes() {
+        let first = node("volume", A11yRole::Slider);
+        let mut old = first.clone();
+        old.focused = true;
+        old.range = Some((0.0, 100.0, 40.0));
+        let previous = vec![(1u64, old)];
+        let mut new = first;
+        new.name = "音量".into();
+        new.range = Some((0.0, 100.0, 60.0));
+        new.checked = Some(true);
+        let mut tree = tree(vec![new]);
+        tree.ids = vec![1];
+        tree.current = HashMap::from([(1u64, 0usize)]);
+        let events = diff(&previous, &tree);
+        assert!(events.contains(&Emission::State {
+            id: 1,
+            kind: "focused",
+            on: false
+        }));
+        assert!(events.contains(&Emission::Property {
+            id: 1,
+            kind: "accessible-name",
+            text: "音量".into()
+        }));
+        assert!(events.contains(&Emission::Property {
+            id: 1,
+            kind: "accessible-value",
+            text: "60".into()
+        }));
+        assert!(events.contains(&Emission::State {
+            id: 1,
+            kind: "checked",
+            on: true
+        }));
     }
 
     /// Register against a mock registry on the session bus (the test points
@@ -1217,8 +1449,8 @@ mod tests {
             // A real registry owns the name: skip instead of failing.
             return;
         };
-        // SAFETY: the module's D-Bus tests run in parallel; the variable is
-        // only read by A11yBus::start, and this test is the only reader.
+        // SAFETY: this is the only reader of the variable in the crate, and
+        // the test process owns its environment.
         unsafe {
             std::env::set_var("AT_SPI_BUS_ADDRESS", &session);
         }
@@ -1228,7 +1460,17 @@ mod tests {
         let mut bus = A11yBus::start(wake, "App".into(), "Bamboo".into());
         assert!(bus.active());
         assert_eq!(plugs.lock().unwrap().len(), 1);
-        bus.refresh(sample_nodes(), 2.0, (100.0, 50.0), (100.0, 50.0), "Bamboo".into());
+        let button = node("button", A11yRole::Button);
+        let mut slider = node("volume", A11yRole::Slider);
+        slider.range = Some((0.0, 100.0, 40.0));
+        slider.rect = crate::Rect::from_xywh(10.0, 40.0, 60.0, 20.0);
+        bus.refresh(
+            vec![button, slider],
+            2.0,
+            (100.0, 50.0),
+            (100.0, 50.0),
+            "Bamboo".into(),
+        );
 
         let name = bus.shared.bus_name();
         let client = zbus::blocking::Connection::session().expect("client");
@@ -1246,9 +1488,15 @@ mod tests {
             children.body().deserialize().expect("children body");
         assert_eq!(children.len(), 2);
         let (_, second) = &children[1];
-        assert_eq!(second.as_str(), "/org/a11y/atspi/accessible/1/1");
+        assert_eq!(second.as_str(), "/org/a11y/atspi/accessible/2");
         let role = client
-            .call_method(Some(name.as_str()), second.as_str(), Some(ACCESSIBLE), "GetRole", &())
+            .call_method(
+                Some(name.as_str()),
+                second.as_str(),
+                Some(ACCESSIBLE),
+                "GetRole",
+                &(),
+            )
             .expect("role");
         assert_eq!(role.body().deserialize::<u32>().unwrap(), 51);
         let extents = client
@@ -1274,7 +1522,6 @@ mod tests {
         let value: OwnedValue = value.body().deserialize().unwrap();
         let value: f64 = value.downcast_ref::<f64>().unwrap();
         assert_eq!(value, 40.0);
-        // DoAction on the button queues an Invoke for the UI thread.
         client
             .call_method(
                 Some(name.as_str()),
@@ -1287,6 +1534,6 @@ mod tests {
         let actions = bus.drain();
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].kind, A11yActionKind::Invoke);
-        assert_eq!(actions[0].id, crate::WidgetId::new("button"));
+        assert_eq!(actions[0].id, WidgetId::new("button"));
     }
 }

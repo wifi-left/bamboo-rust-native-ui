@@ -21,8 +21,8 @@ and the source disagree, the source wins.
   stubs (neutral return values, no effect). Linux does implement global
   (`XGrabKey`) and window hotkeys, XDND drag and drop (source and target),
   tray icons (StatusNotifier with a DBusMenu), desktop notifications
-  (freedesktop D-Bus), a basic AT-SPI tree (Accessible/Component/Action/Value;
-  no events or `Text` yet), and evdev gamepads; IME is still missing.
+  (freedesktop D-Bus), a basic AT-SPI tree (Accessible/Component/Action/Value with
+  state/property/announcement events; no `Text` yet), and evdev gamepads; IME is still missing.
 - Messages: widgets return `Option<M>` from `input`, where `M` is the
   application's message enum. `ui.drain_messages()` yields `Vec<M>`.
 
