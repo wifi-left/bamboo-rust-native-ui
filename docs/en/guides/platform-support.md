@@ -38,7 +38,7 @@ and a basic AT-SPI accessibility tree work on both.
 | Window shortcuts | yes | yes | Same chord matching and `menu_bar_command` routing. |
 | UI Automation | yes | no | Windows provider; Linux exposes the same tree through AT-SPI. |
 | AT-SPI | no | yes (basic) | Root + node Accessible/Component/Action/Value served over the a11y bus; actions arrive as `Host::a11y_action`; refresh emits `StateChanged`/`PropertyChange` and `a11y_announce` sends `Announcement`. No `Text`, cache or relations yet. |
-| IME composition | yes | no | Linux IME is planned via IBus/GTK IM module (P5). |
+| IME composition | yes | no | Linux IME is planned as a direct IBus D-Bus client on X11 (text-input-v3 on Wayland), without GTK (P5). |
 | Drag and drop | yes (OLE) | yes (XDND) | Both directions: `text/uri-list` files or plain text, with a modal drag loop. `set_system_drag_enabled(false)` keeps the in-window session. |
 | Gamepad (XInput) | yes | yes (evdev) | Linux reads `/dev/input/event*`; needs the `input` group. |
 | `CustomBackend` (GPU present) | yes | no | Handles are exposed on both; only Windows presents. |
@@ -144,12 +144,33 @@ TCP-Xvfb smoke. There are no GPU tests in M8.
 
 ## What is planned
 
-Linux parity continues in later milestones (P5), and each item is a decision,
-not a promise of parity with Win32:
+Linux parity continues in later milestones (P5) **without GTK**. GTK, GLib
+and Cairo stay out of the dependency tree on every target; each remaining
+surface is either a D-Bus protocol or painted by the framework itself:
 
-- IME via the **IBus/GTK IM module**.
-- Native menus and dialogs via **GTK / XDG portal**.
-- AT-SPI `Text`, cache and relations, and a Wayland host.
+- **AT-SPI `Text`, cache and relations** — served over the accessibility bus
+  with `zbus` (the current round; no GTK involved).
+- **Menus** — self-painted X11 popups: an override-redirect window with
+  pointer and keyboard grabs, drawn with the framework's `SoftwareCanvas` and
+  theme. The menu content is a surface-independent module that the later
+  Wayland host reuses through `xdg_popup`, and the same popup surface serves
+  tooltips. The in-window `MenuBar`/`MenuButton`/`SplitButton` widgets get
+  their drop-downs from it; the top-level `set_menu_bar` model stays
+  Windows-only (a Linux application uses the `MenuBar` widget).
+- **Dialogs** — files and folders through the XDG Desktop Portal
+  (`org.freedesktop.portal.FileChooser` over D-Bus, including multiple
+  selection, directory mode and filters); message, font and color dialogs are
+  the framework's own themed windows (the color window already exists on
+  Windows). A system without a portal reports the dialog as cancelled.
+- **IME** — on X11, a direct IBus D-Bus client (the same protocol GTK's and
+  Qt's IBus modules speak; IBus engines only, which is Ubuntu's default). The
+  Wayland host uses `zwp_text_input_v3`, which the compositor forwards to
+  IBus.
+- **Wayland host** — `wayland-client`/`wayland-protocols` (wl_shm, xdg-shell
+  with client-side decorations, wl_seat, wl_data_device for clipboard and
+  drag and drop, `xdg_popup` menus, text-input-v3). Global hotkeys stay
+  X11-only on Ubuntu 24.04's GNOME 46; the GlobalShortcuts portal arrives with
+  GNOME 48 (KDE supports it earlier).
 - Richer drag payloads (XDND `DragData` carries text or files).
 - A built-in Vulkan presenter is re-evaluated only if an application asks; the
   current GPU story is the [`CustomBackend`](custom-backend.md) seam.
