@@ -29,7 +29,8 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 | 上下文/弹出菜单 | 是 | 否 | `open_menu`、`menu_click`、`dismiss_menu` 为空桩。 |
 | 工具提示 | 是 | 否 | `tooltip_visible()` 返回 `false`。 |
 | 系统对话框与取色窗口 | 是 | 否 | `show_dialog` 返回 `DialogId(0)`，不触发回调。 |
-| 托盘图标、气泡、通知 | 是 | 否 | `set_tray_icon_at`、`notify`、`show_tray_balloon*` 为空桩。 |
+| 托盘图标（通知区） | 是 | 否 | `set_tray_icon*`/`tray_icon_visible` 为空桩；StatusNotifier 图标计划在 P5c。 |
+| 通知/气泡 | 是 | 是（freedesktop） | `notify`/`show_tray_balloon` 发送 `org.freedesktop.Notifications` 消息；需要会话总线与通知守护进程。 |
 | 全局热键 | 是（`RegisterHotKey`） | 是（`XGrabKey`） | 无对应 keycode 或已被其他客户端占用时 `register_hotkey` 返回 `false`。 |
 | 窗口快捷键 | 是 | 是 | 相同的按键匹配与 `menu_bar_command` 路由。 |
 | UI Automation | 是 | 否 | 树构建共享；提供者仅 Windows。 |
@@ -51,17 +52,19 @@ Windows 是完整目标。Linux（Ubuntu 24.04，X11）是可用的宿主：容�
 |---|---|
 | `tooltip_visible`、`menu_active`、`is_menu_open`、`menu_bar_installed`、`tray_icon_visible`、`edit_active` | `false` |
 | `active_menu_widget`、`active_menu_source` | `None` |
-| `menu_click`、`set_tray_icon_at`、`register_notification_shortcut`、`show_tray_balloon`、`show_tray_balloon_on`、`edit_open_menu` | `false` |
+| `menu_click`、`set_tray_icon_at`、`register_notification_shortcut`、`edit_open_menu` | `false` |
 | `show_dialog`、`show_color_window` | `DialogId(0)`；不会触发 `Host::dialog_finished` |
-| `notify` | `NotificationResult::Failed` |
 | `set_menu_bar`、`edit_menu_bar` | 保存模型，`menu_bar()` 可读回；不绘制原生菜单栏 |
 | `open_menu`、`dismiss_menu`、`dismiss_context_menu`、`end_edit`、`a11y_refresh`、`a11y_focus`、`a11y_announce*`、`flush`、`resync_overlay` | 无操作 |
 
 在 Linux 上同样是真实实现的：`copy_text`（X11 剪贴板）与 `raise`（置顶）；
 完整热键 API（窗口快捷键、`XGrabKey` 全局热键、捕获）；XDND 双向拖放
 （`start_drag` 作为源；`drag_enter`/`drag_over`/`drag_drop`/`drag_leave` 与
-`files_dropped` 作为目标）；`read_gamepad`；以及 `invalidations()`（两端都
-统计脏区）。
+`files_dropped` 作为目标）；桌面通知（`notify`/`show_tray_balloon*`，同一
+`group:tag` 会替换上一条通知）；`read_gamepad`；以及 `invalidations()`（两端
+都统计脏区）。通知需要 D-Bus 会话与通知守护进程；没有时 `notify` 报告
+`Failed`、气泡调用返回 `false`。`register_notification_shortcut` 仍是
+Windows 的 AppUserModelID 概念。
 
 XDND 只在放下时才提供数据，因此 `drag_enter`/`drag_over` 看到的是对应类型的
 空 `DragData`（`text/uri-list` 为 `Files`，否则为 `Text`）；`drag_drop`
@@ -79,7 +82,7 @@ XDND 只在放下时才提供数据，因此 `drag_enter`/`drag_over` 看到的�
 `std::io::Result`。
 
 只编译目标平台的 crate：`windows`/`windows-core` 位于 `cfg(windows)` 下，
-`x11rb`/`cosmic-text`/`libc` 位于 `cfg(target_os = "linux")` 下。可这样确认：
+`x11rb`/`cosmic-text`/`libc`/`zbus` 位于 `cfg(target_os = "linux")` 下。可这样确认：
 
 ```console
 $ cargo tree --target x86_64-unknown-linux-gnu    # 无 windows crate
@@ -127,7 +130,7 @@ Win32 逐条对齐的承诺：
 
 - 通过 **IBus/GTK IM module** 支持输入法。
 - 通过 **GTK / XDG portal** 支持原生菜单与对话框。
-- 托盘/通知（StatusNotifier）、AT-SPI 与 Wayland 宿主。
+- 托盘图标（StatusNotifier）、AT-SPI 与 Wayland 宿主。
 - 更丰富的拖放负载（XDND 的 `DragData` 只有文本或文件）。
 - 内置 Vulkan 呈现只在应用明确提出时重新评估；当前的 GPU 方案是
   [`CustomBackend`](custom-backend.md) 接口。

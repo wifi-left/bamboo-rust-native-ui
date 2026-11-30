@@ -61,12 +61,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config xvfb fonts-noto-cjk
+            build-essential pkg-config xvfb fonts-noto-cjk dbus
       - name: Build (0 warnings)
         run: cargo build --workspace
       - name: Build without default features
         run: cargo build -p bamboo-native-ui --no-default-features
+      # `dbus-run-session` gives the notification tests a private session bus
+      # with no notification daemon, where the mock service owns the name.
       - name: Test
-        run: cargo test --workspace
+        run: dbus-run-session -- cargo test --workspace
       - name: Headless smoke (TCP Xvfb)
         run: scripts/linux-smoke.sh

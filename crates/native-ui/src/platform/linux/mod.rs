@@ -47,6 +47,10 @@ use crate::WidgetId;
 
 use super::RunResult;
 
+mod notifications;
+
+use notifications::{Notifications, Urgency};
+
 /// Marker for "a notch scrolls a page" in [`wheel_lines`].
 pub const WHEEL_PAGE_LINES: f32 = 100.0;
 
@@ -381,6 +385,15 @@ fn pack_coords(x: i16, y: i16) -> u32 {
     ((x as u16 as u32) << 16) | (y as u16 as u32)
 }
 
+/// A message icon becomes the notification urgency: errors are critical,
+/// everything else is normal.
+fn urgency_for(icon: MessageIcon) -> Urgency {
+    match icon {
+        MessageIcon::Error => Urgency::Critical,
+        _ => Urgency::Normal,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SHM
 // ---------------------------------------------------------------------------
@@ -498,6 +511,8 @@ struct WindowState {
     system_drag: bool,
     pending_drag: Option<DragData>,
     drag: Option<DragOut>,
+    notifications: Notifications,
+    app_id: Option<String>,
     title: String,
     theme: ThemeSettings,
     dark: bool,
@@ -1983,25 +1998,68 @@ impl WindowHandle<'_> {
         false
     }
 
-    /// Windows only: reports [`NotificationResult::Failed`] on Linux.
-    pub fn notify(&mut self, _notification: &Notification) -> NotificationResult {
-        NotificationResult::Failed
+    /// Post a desktop notification (`org.freedesktop.Notifications`). The
+    /// notification's AppUserModelID is used as the sender name; a `tag`/
+    /// `group` pair replaces the previous notification with the same pair.
+    /// `Toast` means the desktop notification service accepted it; there is
+    /// no tray-balloon fallback on Linux.
+    pub fn notify(&mut self, notification: &Notification) -> NotificationResult {
+        let app_name = notification
+            .app_id_str()
+            .map(str::to_string)
+            .or_else(|| self.state.app_id.clone())
+            .unwrap_or_default();
+        let replace = notification
+            .tag_text()
+            .map(|tag| format!("{}:{tag}", notification.group_text().unwrap_or("")));
+        let shown = self.state.notifications.show(
+            &app_name,
+            None,
+            notification.title_text(),
+            notification.body_text(),
+            Urgency::Normal,
+            notification.is_silent(),
+            replace.as_deref(),
+        );
+        if shown.is_some() {
+            NotificationResult::Toast
+        } else {
+            NotificationResult::Failed
+        }
     }
 
-    /// Windows only: always `false` on Linux.
-    pub fn show_tray_balloon(&mut self, _title: &str, _text: &str, _icon: MessageIcon) -> bool {
-        false
+    /// Show a desktop notification (the Linux equivalent of a tray balloon on
+    /// the primary icon). `false` when no session bus or notification service
+    /// is available.
+    pub fn show_tray_balloon(&mut self, title: &str, text: &str, icon: MessageIcon) -> bool {
+        let app_name = self.state.app_id.clone().unwrap_or_default();
+        self.state
+            .notifications
+            .show(
+                &app_name,
+                None,
+                title,
+                text,
+                urgency_for(icon),
+                false,
+                None,
+            )
+            .is_some()
     }
 
-    /// Windows only: always `false` on Linux.
+    /// Like [`WindowHandle::show_tray_balloon`], but only id 0 exists on
+    /// Linux (there is one notification service, not per-icon balloons).
     pub fn show_tray_balloon_on(
         &mut self,
-        _id: u32,
-        _title: &str,
-        _text: &str,
-        _icon: MessageIcon,
+        id: u32,
+        title: &str,
+        text: &str,
+        icon: MessageIcon,
     ) -> bool {
-        false
+        if id != 0 {
+            return false;
+        }
+        self.show_tray_balloon(title, text, icon)
     }
 
     /// Register a system-wide hotkey with `XGrabKey`. `false` means the chord
@@ -2555,13 +2613,14 @@ impl WindowBuilder {
             system_drag: true,
             pending_drag: None,
             drag: None,
+            notifications: Notifications::default(),
+            app_id: self.app_id,
             title: self.title,
             theme: self.theme,
             dark: self.dark,
         };
         let mut state = state;
         let _ = self.owner;
-        let _ = self.app_id;
         let _ = self.min_size;
         #[cfg(feature = "custom-backend")]
         let _ = &self.custom;

@@ -84,3 +84,7 @@ raw-window-handle = { version = "0.6", optional = true }
 x11rb = { version = "0.14", features = ["shm"] }
 cosmic-text = "0.19"
 libc = "0.2"
+# P5b: freedesktop notifications (and, later, the StatusNotifier tray) over
+# D-Bus. The blocking API runs its own executor thread, so the host loop stays
+# synchronous. Only the Linux target compiles it.
+zbus = "4.4"

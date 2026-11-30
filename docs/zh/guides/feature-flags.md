@@ -17,9 +17,10 @@
 | `debug-form` | 否 | `Ui::debug_snapshot`、`DebugSnapshot`、`PaintStats` 和诊断环形缓冲区。 | 无直接依赖；**隐含 `layout-xml`** |
 | `custom-backend` | 否 | `CustomBackend`、`SurfaceInfo`、`FrameInfo` 与 `WindowBuilder::custom_backend`，用于应用侧 GPU/Vulkan 呈现器。 | `raw-window-handle` 0.6（可选） |
 
-`gdi` 在 Linux 上不生效：crate 会编译 `platform/linux`（X11 宿主、软件画板与
-cosmic-text），并引入 `x11rb`、`cosmic-text`。`x11`/`software` 特性名保留给
-将来的裁剪；Linux 后端始终存在，默认构建就能打开窗口。
+`gdi` 在 Linux 上不生效：crate 会编译 `platform/linux`（X11 宿主、软件画板、
+cosmic-text 与 freedesktop 通知），并引入 `x11rb`、`cosmic-text`、`libc`、
+`zbus`。`x11`/`software` 特性名保留给将来的裁剪；Linux 后端始终存在，默认
+构建就能打开窗口。
 
 控件声明的皮肤类型（`SkinAttrDecl`、`SkinValue`、`SkinElement`）
 以及 `Widget` 皮肤方法是**无条件**编译的。第三方

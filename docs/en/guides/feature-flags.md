@@ -18,10 +18,10 @@ default.
 | `custom-backend` | no | `CustomBackend`, `SurfaceInfo`, `FrameInfo` and `WindowBuilder::custom_backend` for application-provided GPU/Vulkan presenters. | `raw-window-handle` 0.6 (optional) |
 
 `gdi` is inert on Linux: there the crate compiles `platform/linux` (the X11
-host, software canvas and cosmic-text) together with `x11rb` and
-`cosmic-text`. The `x11`/`software` feature names are reserved for future
-trimming; the Linux backend is always present so a default build opens a
-window.
+host, software canvas, cosmic-text and freedesktop notifications) together
+with `x11rb`, `cosmic-text`, `libc` and `zbus`. The `x11`/`software` feature
+names are reserved for future trimming; the Linux backend is always present so
+a default build opens a window.
 
 The widget-declared skin types (`SkinAttrDecl`, `SkinValue`, `SkinElement`)
 and the `Widget` skin methods are compiled **unconditionally**. A third-party

@@ -58,12 +58,12 @@ used from a build script or a tool.
 
 The host boundary is split by target: `platform/windows` (Win32/GDI/Direct2D)
 and `platform/linux` (`x11rb`, the software canvas and cosmic-text) implement
-the same `Host`/`WindowHandle` surface. The `windows` and X11 crates are
-target-specific dependencies; everything above `Painter`/`Canvas` stays
-portable, which is what lets the widget tests run without a window. Native
-menus, dialogs, tray, UI Automation and IME are still Windows-only; on Linux
-the matching `WindowHandle` methods are documented stubs (see
-[Platform support](../guides/platform-support.md)).
+the same `Host`/`WindowHandle` surface. The `windows` and X11/D-Bus
+(`x11rb`, `zbus`) crates are target-specific dependencies; everything above
+`Painter`/`Canvas` stays portable, which is what lets the widget tests run
+without a window. Native menus, dialogs, tray, UI Automation and IME are still
+Windows-only; on Linux the matching `WindowHandle` methods are documented stubs
+(see [Platform support](../guides/platform-support.md)).
 
 ## Message flow
 

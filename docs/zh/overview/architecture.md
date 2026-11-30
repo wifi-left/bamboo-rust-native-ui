@@ -56,11 +56,11 @@
 
 宿主边界按目标拆分：`platform/windows`（Win32/GDI/Direct2D）与
 `platform/linux`（`x11rb`、软件画板与 cosmic-text）实现同一套
-`Host`/`WindowHandle` 接口。`windows` 与 X11 crate 都是按目标引入的依赖；
-`Painter`/`Canvas` 之上的内容保持可移植，这正是控件测试可以在没有窗口的
-情况下运行的原因。原生菜单、对话框、托盘、UI Automation 与 IME 仍仅限
-Windows；在 Linux 上对应的 `WindowHandle` 方法是有文档的空桩（见
-[平台支持](../guides/platform-support.md)）。
+`Host`/`WindowHandle` 接口。`windows` 与 X11/D-Bus（`x11rb`、`zbus`）crate 都是
+按目标引入的依赖；`Painter`/`Canvas` 之上的内容保持可移植，这正是控件测试
+可以在没有窗口的情况下运行的原因。原生菜单、对话框、托盘、UI Automation 与
+IME 仍仅限 Windows；在 Linux 上对应的 `WindowHandle` 方法是有文档的空桩
+（见[平台支持](../guides/platform-support.md)）。
 
 ## 消息流程
 
