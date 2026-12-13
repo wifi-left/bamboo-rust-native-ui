@@ -30,7 +30,9 @@
 //! [`A11yNode::text_selection`] holds byte offsets, so the interface converts.
 //! The tree is also announced to clients that build it in bulk through
 //! `org.a11y.atspi.Cache` (`GetItems`, `AddAccessible`, `RemoveAccessible`).
-//! Relations, attributes and locale are not implemented.
+//! Accessible attributes (toolkit, accessible id), the container-membership
+//! relations the tree can express (`member-of`, `node-child-of`) and the
+//! process locale are served.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
@@ -819,6 +821,80 @@ fn empty_ref() -> (String, OwnedObjectPath) {
     )
 }
 
+/// AT-SPI relation type numbers (`atspi-common` `RelationType`).
+const RELATION_MEMBER_OF: u32 = 5;
+const RELATION_NODE_CHILD_OF: u32 = 7;
+
+/// The process locale AT-SPI reports, from the standard environment variables
+/// and falling back to `"C"`.
+fn system_locale() -> String {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(|| "C".to_string())
+}
+
+/// The `a{ss}` attributes AT-SPI exposes for one accessible object.
+fn node_attributes(node: &A11yNode) -> HashMap<String, String> {
+    let mut attrs = HashMap::new();
+    attrs.insert("toolkit".to_string(), "bamboo-native-ui".to_string());
+    let id = node
+        .automation_id
+        .clone()
+        .unwrap_or_else(|| node.id.0.to_string());
+    attrs.insert("accessible-id".to_string(), id);
+    if let Some(child) = node.child {
+        attrs.insert("child-index".to_string(), child.to_string());
+    }
+    if node.read_only {
+        attrs.insert("read-only".to_string(), "true".to_string());
+    }
+    attrs
+}
+
+/// The relation subset the snapshot can express: a tree item belongs to its
+/// tree (`node-child-of`), and a row/option/cell belongs to its container
+/// (`member-of`). Other relations need data the snapshot does not carry.
+fn node_relations(
+    tree: &Tree,
+    node: &A11yNode,
+    bus: &str,
+) -> Vec<(u32, Vec<(String, OwnedObjectPath)>)> {
+    let Some(parent_index) = node.parent else {
+        return Vec::new();
+    };
+    let (Some(&parent_id), Some(parent)) =
+        (tree.ids.get(parent_index), tree.nodes.get(parent_index))
+    else {
+        return Vec::new();
+    };
+    let kind = if matches!(node.role, A11yRole::TreeItem)
+        && matches!(parent.role, A11yRole::Tree)
+    {
+        RELATION_NODE_CHILD_OF
+    } else if node.child.is_some()
+        && matches!(
+            parent.role,
+            A11yRole::List
+                | A11yRole::MultiSelectList
+                | A11yRole::Tree
+                | A11yRole::Grid
+                | A11yRole::TabList
+                | A11yRole::Menu
+                | A11yRole::MenuBar
+        )
+    {
+        RELATION_MEMBER_OF
+    } else {
+        return Vec::new();
+    };
+    let Ok(path) = OwnedObjectPath::try_from(Tree::path_of(parent_id)) else {
+        return Vec::new();
+    };
+    vec![(kind, vec![(bus.to_string(), path)])]
+}
+
 impl Shared {
     fn bus_name(&self) -> String {
         self.bus.lock().map(|bus| bus.clone()).unwrap_or_default()
@@ -1370,7 +1446,7 @@ impl RootAccessible {
 
     #[zbus(property)]
     fn locale(&self) -> String {
-        String::new()
+        system_locale()
     }
 
     #[zbus(property)]
@@ -1407,13 +1483,20 @@ impl RootAccessible {
     }
 
     fn get_attributes(&self) -> HashMap<String, String> {
-        HashMap::new()
+        let mut attrs = HashMap::new();
+        attrs.insert("toolkit".to_string(), "bamboo-native-ui".to_string());
+        if let Ok(tree) = self.shared.tree.lock() {
+            attrs.insert("app".to_string(), tree.app_name.clone());
+        }
+        attrs
     }
 
     fn get_application(&self) -> ((String, OwnedObjectPath),) {
         (self.shared.root_reference(),)
     }
 
+    /// The application root has no relations of its own; its children carry
+    /// the `member-of`/`node-child-of` relations.
     fn get_relation_set(&self) -> Vec<(u32, Vec<(String, OwnedObjectPath)>)> {
         Vec::new()
     }
@@ -1585,7 +1668,7 @@ impl NodeAccessible {
 
     #[zbus(property)]
     fn locale(&self) -> String {
-        String::new()
+        system_locale()
     }
 
     #[zbus(property)]
@@ -1628,7 +1711,9 @@ impl NodeAccessible {
     }
 
     fn get_attributes(&self) -> HashMap<String, String> {
-        HashMap::new()
+        self.shared
+            .with_node(self.id, |_, node| node_attributes(node))
+            .unwrap_or_default()
     }
 
     fn get_application(&self) -> ((String, OwnedObjectPath),) {
@@ -1636,7 +1721,11 @@ impl NodeAccessible {
     }
 
     fn get_relation_set(&self) -> Vec<(u32, Vec<(String, OwnedObjectPath)>)> {
-        Vec::new()
+        self.shared
+            .with_node(self.id, |tree, node| {
+                node_relations(tree, node, &self.shared.bus_name())
+            })
+            .unwrap_or_default()
     }
 
     fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
@@ -2015,18 +2104,24 @@ impl NodeText {
         .unwrap_or(0)
     }
 
-    fn get_attribute_value(&self, _offset: i32, _attribute_name: &str) -> String {
-        String::new()
+    fn get_attribute_value(&self, _offset: i32, attribute_name: &str) -> String {
+        if attribute_name == "lang" {
+            system_locale()
+        } else {
+            String::new()
+        }
     }
 
-    /// Text attributes (font family/size and the like) are not in the a11y
-    /// snapshot; the whole value shares one empty attribute run.
+    /// The snapshot has no font runs; the whole value shares one run whose only
+    /// attribute is the process language.
     fn get_attributes(&self, _offset: i32) -> (HashMap<String, String>, i32, i32) {
-        (HashMap::new(), 0, self.character_count())
+        (self.get_default_attributes(), 0, self.character_count())
     }
 
     fn get_default_attributes(&self) -> HashMap<String, String> {
-        HashMap::new()
+        let mut attrs = HashMap::new();
+        attrs.insert("lang".to_string(), system_locale());
+        attrs
     }
 
     /// Character geometry is not in the snapshot (there is no text layout at
@@ -2687,5 +2782,52 @@ mod tests {
         assert!(entry.description.is_empty());
         assert!(entry.interfaces.iter().any(|interface| interface == TEXT));
         assert!(entry.states.iter().any(|bits| *bits != 0));
+    }
+
+    #[test]
+    fn node_attributes_expose_the_toolkit_and_id() {
+        let mut item = node("row", A11yRole::ListItem);
+        item.child = Some(2);
+        item.automation_id = Some("row-2".into());
+        let attrs = node_attributes(&item);
+        assert_eq!(
+            attrs.get("toolkit").map(String::as_str),
+            Some("bamboo-native-ui")
+        );
+        assert_eq!(
+            attrs.get("accessible-id").map(String::as_str),
+            Some("row-2")
+        );
+        assert_eq!(attrs.get("child-index").map(String::as_str), Some("2"));
+        assert!(!attrs.contains_key("read-only"));
+    }
+
+    #[test]
+    fn rows_and_tree_items_carry_membership_relations() {
+        let parent = node("list", A11yRole::List);
+        let mut row = node("row", A11yRole::ListItem);
+        row.child = Some(0);
+        row.parent = Some(0);
+        let list_tree = tree(vec![parent, row]);
+        let relations = node_relations(&list_tree, &list_tree.nodes[1], "org.test");
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].0, RELATION_MEMBER_OF);
+        assert_eq!(relations[0].1[0].0, "org.test");
+
+        let parent = node("tree", A11yRole::Tree);
+        let mut item = node("item", A11yRole::TreeItem);
+        item.parent = Some(0);
+        let item_tree = tree(vec![parent, item]);
+        let relations = node_relations(&item_tree, &item_tree.nodes[1], "bus");
+        assert_eq!(relations[0].0, RELATION_NODE_CHILD_OF);
+
+        let lone = node("button", A11yRole::Button);
+        let lone_tree = tree(vec![lone]);
+        assert!(node_relations(&lone_tree, &lone_tree.nodes[0], "bus").is_empty());
+    }
+
+    #[test]
+    fn the_system_locale_is_never_empty() {
+        assert!(!system_locale().is_empty());
     }
 }

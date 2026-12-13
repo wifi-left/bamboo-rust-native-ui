@@ -240,8 +240,8 @@ fn hotkey_command(
 // XDND (drop target)
 // ---------------------------------------------------------------------------
 
-/// Atoms used by the XDND drop-target protocol (the receiving half; starting
-/// a drag from this window is not implemented yet).
+/// Atoms used by the XDND protocol in both directions: the drop-target half
+/// and the drag-source half (`start_drag`/`run_drag`).
 struct XdndAtoms {
     aware: Atom,
     enter: Atom,
@@ -2926,8 +2926,8 @@ impl WindowHandle<'_> {
         }
     }
 
-    /// Mark the AT-SPI tree stale so the focused state is re-read. Focus
-    /// change events are not emitted yet.
+    /// Mark the AT-SPI tree stale so the focused state is re-read; the refresh
+    /// diffs it and emits the focus `StateChanged` event.
     pub fn a11y_focus(&mut self, _id: Option<WidgetId>) {
         if self.state.a11y.active() {
             self.state.a11y_dirty = true;

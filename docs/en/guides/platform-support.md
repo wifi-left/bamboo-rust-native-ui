@@ -38,7 +38,7 @@ calls remain neutral stubs so a cross-platform application compiles without
 | Global hotkeys | yes (`RegisterHotKey`) | yes (`XGrabKey`) | `register_hotkey` returns `false` when the chord has no keycode or another client owns it. |
 | Window shortcuts | yes | yes | Same chord matching and `menu_bar_command` routing. |
 | UI Automation | yes | no | Windows provider; Linux exposes the same tree through AT-SPI. |
-| AT-SPI | no | yes (basic) | Root + node Accessible/Component/Action/Value served over the a11y bus; text elements also serve `Text` (character offsets, boundary navigation, caret/selection actions) and the tree is announced through the cache interface. Actions arrive as `Host::a11y_action`; refresh emits `StateChanged`/`PropertyChange`/`TextChanged`/`TextCaretMoved`/`TextSelectionChanged` and `a11y_announce` sends `Announcement`. Relations, attributes and locale are not served. |
+| AT-SPI | no | yes (basic) | Root + node Accessible/Component/Action/Value served over the a11y bus; text elements also serve `Text` (character offsets, boundary navigation, caret/selection actions) and the tree is announced through the cache interface. Actions arrive as `Host::a11y_action`; refresh emits `StateChanged`/`PropertyChange`/`TextChanged`/`TextCaretMoved`/`TextSelectionChanged` and `a11y_announce` sends `Announcement`. Accessible attributes (`toolkit`, `accessible-id`), the container-membership relations derivable from the tree (`member-of`, `node-child-of`) and the process locale are served. |
 | IME composition | yes | yes (IBus engines) | `platform/linux/ibus.rs` is a direct `org.freedesktop.IBus` D-Bus client: the focused painted editor's keys go through `ProcessKeyEvent` per window on a background thread, the composition is drawn inline (`UpdatePreeditText` → `Ui::ime_compose`) and results insert through `CommitText` → `Ui::ime_commit`; `SetCursorLocation` follows the caret and `SetSurroundingText` carries the field text. IBus engines only (Ubuntu's default); fcitx5's X11 frontend is not covered, and a run with no IBus daemon keeps local key handling. |
 | Drag and drop | yes (OLE) | yes (XDND) | Both directions: `text/uri-list` files or plain text, with a modal drag loop. `set_system_drag_enabled(false)` keeps the in-window session. |
 | Gamepad (XInput) | yes | yes (evdev) | Linux reads `/dev/input/event*`; needs the `input` group. |
@@ -164,9 +164,12 @@ Linux parity continues in later milestones (P5) **without GTK**. GTK, GLib
 and Cairo stay out of the dependency tree on every target; each remaining
 surface is either a D-Bus protocol or painted by the framework itself:
 
-- **AT-SPI relations, attributes and locale** — the `Text` interface and the
-  cache are served over the accessibility bus with `zbus`; these optional
-  pieces remain (screen readers degrade gracefully without them).
+- **AT-SPI relations, attributes and locale** — done: the snapshot serves
+  accessible attributes (`toolkit`, `accessible-id`), the container-membership
+  relations it can derive (`member-of` for rows/options/cells, `node-child-of`
+  for tree items) and the process locale (also the `Text` run's `lang`).
+  Relations that need data the snapshot does not carry (`labelled-by` and the
+  like) stay out; screen readers degrade gracefully without them.
 - **Menus** — done: self-painted X11 popups (override-redirect windows with
   pointer and keyboard grabs, theme fonts and colors), shared by the context,
   chrome, programmatic and `MenuBar` drop-down paths. The menu content is a

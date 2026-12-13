@@ -35,7 +35,7 @@ portal 文件选择器与主题化对话框、IBus 输入法、托盘图标（�
 | 全局热键 | 是（`RegisterHotKey`） | 是（`XGrabKey`） | 无对应 keycode 或已被其他客户端占用时 `register_hotkey` 返回 `false`。 |
 | 窗口快捷键 | 是 | 是 | 相同的按键匹配与 `menu_bar_command` 路由。 |
 | UI Automation | 是 | 否 | Windows 提供者；Linux 通过 AT-SPI 暴露同一棵树。 |
-| AT-SPI | 否 | 是（基础） | 在无障碍总线上提供根/节点的 Accessible/Component/Action/Value；文本元素还提供 `Text`（字符偏移、边界导航、光标/选区动作），整棵树通过 cache 接口一次性通告。动作以 `Host::a11y_action` 到达；刷新时发出 `StateChanged`/`PropertyChange`/`TextChanged`/`TextCaretMoved`/`TextSelectionChanged`，`a11y_announce` 发送 `Announcement`。关系、属性与 locale 暂不提供。 |
+| AT-SPI | 否 | 是（基础） | 在无障碍总线上提供根/节点的 Accessible/Component/Action/Value；文本元素还提供 `Text`（字符偏移、边界导航、光标/选区动作），整棵树通过 cache 接口一次性通告。动作以 `Host::a11y_action` 到达；刷新时发出 `StateChanged`/`PropertyChange`/`TextChanged`/`TextCaretMoved`/`TextSelectionChanged`，`a11y_announce` 发送 `Announcement`。提供可访问属性（`toolkit`、`accessible-id`）、能从树推导的容器成员关系（`member-of`、`node-child-of`）以及进程 locale。 |
 | 输入法组合输入 | 是 | 是（IBus 引擎） | `platform/linux/ibus.rs` 是直接的 `org.freedesktop.IBus` D-Bus 客户端：焦点文本编辑器的按键在后台线程逐窗走 `ProcessKeyEvent`，组合串内联绘制（`UpdatePreeditText` → `Ui::ime_compose`），上屏走 `CommitText` → `Ui::ime_commit`；`SetCursorLocation` 跟随光标，`SetSurroundingText` 携带字段文本。只覆盖 IBus 引擎（Ubuntu 默认）；fcitx5 的 X11 前端不在范围内；没有 IBus 守护进程时保持本地按键处理。 |
 | 拖放 | 是（OLE） | 是（XDND） | 双向：`text/uri-list` 文件或纯文本，拖动期间运行模态循环；`set_system_drag_enabled(false)` 保留窗口内会话。 |
 | 手柄（XInput） | 是 | 是（evdev） | Linux 读取 `/dev/input/event*`，需要 `input` 组权限。 |
@@ -149,8 +149,11 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
 与 Cairo 不会进入任何目标的依赖树，剩余功能要么走 D-Bus 协议，要么由框架
 自己绘制。
 
-- **AT-SPI 的关系、属性与 locale**：`Text` 接口和 cache 已通过 `zbus` 在
-  无障碍总线上提供；这几个可选部分仍待补（读屏软件缺了它们会优雅降级）。
+- **AT-SPI 的关系、属性与 locale**：已完成——快照提供可访问属性（`toolkit`、
+  `accessible-id`）、能从树推导的容器成员关系（行/选项/单元格的 `member-of`、
+  树节点的 `node-child-of`）以及进程 locale（`Text` 属性段也带 `lang`）。
+  需要快照里没有的数据的关系（如 `labelled-by`）仍不提供，读屏软件缺了它们会
+  优雅降级。
 - **菜单**：已完成——自绘 X11 弹窗（override-redirect 窗口 + 指针/键盘
   grab，主题字体与配色），上下文菜单、控件下拉、程序化打开和 `MenuBar`
   下拉共用。菜单内容是与“表面”无关的模块，后续 Wayland 宿主用 `xdg_popup`
