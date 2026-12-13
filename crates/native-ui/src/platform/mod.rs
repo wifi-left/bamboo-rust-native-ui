@@ -16,6 +16,9 @@ mod wayland;
 #[cfg(all(target_os = "linux", not(feature = "wayland")))]
 mod linux;
 
+#[cfg(target_os = "linux")]
+mod menu_view;
+
 #[cfg(windows)]
 pub use windows::{WHEEL_PAGE_LINES, WindowBuilder, WindowHandle, wheel_lines};
 
