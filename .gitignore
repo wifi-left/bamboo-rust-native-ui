@@ -11,6 +11,8 @@
 HANDOFF.md
 TODO.md
 /docs/archive/
+# local issue tracker / engineering-skill scratch workspace
+/.scratch/
 
 # local machine/account data (never commit)
 /.env
