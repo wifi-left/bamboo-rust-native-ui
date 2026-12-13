@@ -170,12 +170,13 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
 - **IME** — X11 已完成：直接做 IBus D-Bus 客户端（与 GTK、Qt 的 IBus 模块是同一
   协议；只覆盖 IBus 引擎，即 Ubuntu 默认）。Wayland 宿主使用
   `zwp_text_input_v3`，由合成器转发给 IBus。
-- **Wayland 宿主**：阶段 1（选择性启用，`--features wayland`）——在 `wl_shm`
-  上跑通的 `xdg_toplevel`、`wl_seat` 键鼠/滚轮输入、输出缩放，以及客户端装饰
-  （标题栏、关闭按钮、拖动；合成器提供 `zxdg_decoration_manager_v1` 时改用
-  服务端装饰）。待补：`xdg_popup` 菜单、`wl_data_device` 剪贴板与拖放、
-  `zwp_text_input_v3` 输入法、分数缩放。Ubuntu 24.04 的 GNOME 46 上全局热键
-  仍只在 X11 可用；GlobalShortcuts portal 要 GNOME 48（KDE 更早支持）。
+- **Wayland 宿主**：选择性启用，`--features wayland`——在 `wl_shm` 上跑通的
+  `xdg_toplevel`、`wl_seat` 键鼠/滚轮输入、输出缩放，以及客户端装饰（标题栏、
+  关闭按钮、拖动；合成器提供 `xdg-decoration` 时改用服务端装饰）。弹窗菜单
+  走 `xdg_popup`，复用共享的菜单布局与绘制。Wayland 待补：弹窗子菜单与面板
+  滚动、`wl_data_device` 剪贴板与拖放、`zwp_text_input_v3` 输入法、分数缩放。
+  Ubuntu 24.04 的 GNOME 46 上全局热键仍只在 X11 可用；GlobalShortcuts portal
+  要 GNOME 48（KDE 更早支持）。
 - 更丰富的拖放负载（XDND 的 `DragData` 只有文本或文件）。
 - 内置 Vulkan 呈现只在应用明确提出时重新评估；当前的 GPU 方案是
   [`CustomBackend`](custom-backend.md) 接口。

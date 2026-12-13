@@ -5,6 +5,7 @@
 //! popup hosts: [`crate::menu::Menu`] entries become rows, and a software canvas
 //! paints them with the application's theme. Placement helpers take screen
 //! rectangles in pixels; each host supplies its own work area.
+#![cfg_attr(feature = "wayland", allow(dead_code))]
 
 use std::time::{Duration, Instant};
 

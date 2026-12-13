@@ -17,7 +17,7 @@
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
@@ -27,7 +27,9 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 
 use crate::a11y::AnnouncementPriority;
 use crate::backend::Renderer;
@@ -41,8 +43,9 @@ use crate::event::{
 use crate::geometry::{Point, Rect, Size};
 use crate::host::{CloseReason, Host, PaintCtx, WindowVisualState};
 use crate::hotkey::Hotkey;
-use crate::menu::{Menu, MenuBarModel, MenuSource};
+use crate::menu::{Menu, MenuBarModel, MenuDecision, MenuEntry, MenuEvent, MenuSource};
 use crate::notification::{Notification, NotificationResult};
+use crate::platform::menu_view::{self, PanelLayout};
 use crate::theme::{Palette, ThemeSettings};
 use crate::tray::TrayIcon;
 use crate::ui::{ContextMenuRequest, TooltipRequest, UiHost};
@@ -183,6 +186,32 @@ struct Mapped {
     file: std::fs::File,
 }
 
+/// Dispatch data that marks a popup `xdg_surface` (the toplevel uses `()`).
+struct PopupTag;
+
+struct MenuRequest {
+    widget: Option<WidgetId>,
+    menu: Menu,
+    anchor: Point,
+    source: MenuSource,
+}
+
+struct MenuPopup {
+    surface: wl_surface::WlSurface,
+    xdg_surface: xdg_surface::XdgSurface,
+    popup: xdg_popup::XdgPopup,
+    buffer: Option<wl_buffer::WlBuffer>,
+    pool: Option<wl_shm_pool::WlShmPool>,
+    mapped: Option<Mapped>,
+    px_w: u16,
+    px_h: u16,
+    layout: PanelLayout,
+    menu: Menu,
+    highlighted: Option<usize>,
+    configured: bool,
+    opened: bool,
+}
+
 impl Drop for Mapped {
     fn drop(&mut self) {
         unsafe {
@@ -220,6 +249,13 @@ struct WindowState {
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    pointer_surface: Option<wl_surface::WlSurface>,
+    last_serial: u32,
+    menu: Option<MenuPopup>,
+    pending_menu: Option<MenuRequest>,
+    menu_widget: Option<WidgetId>,
+    menu_source: MenuSource,
+    menu_deadline: Option<Instant>,
     pool: Option<wl_shm_pool::WlShmPool>,
     buffer: Option<wl_buffer::WlBuffer>,
     mapped: Option<Mapped>,
@@ -257,6 +293,7 @@ struct WindowState {
     modifiers: u32,
     invalidations: u64,
     animation: Option<Duration>,
+    next_timer: Option<Instant>,
 }
 
 impl WindowState {
@@ -468,6 +505,372 @@ impl WindowState {
             self.running = false;
         }
     }
+
+    // ── menus ────────────────────────────────────────────────────────────
+
+    fn queue_menu(&mut self, request: MenuRequest) {
+        self.dismiss_menu();
+        self.pending_menu = Some(request);
+    }
+
+    fn dismiss_menu(&mut self) {
+        self.pending_menu = None;
+        self.close_menu(None);
+    }
+
+    fn close_menu(&mut self, command: Option<u32>) {
+        self.menu_deadline = None;
+        let Some(popup) = self.menu.take() else {
+            return;
+        };
+        popup.popup.destroy();
+        popup.xdg_surface.destroy();
+        popup.surface.destroy();
+        self.pointer_surface = None;
+        let widget = self.menu_widget.take();
+        let source = self.menu_source;
+        if let Some(mut chosen) = command {
+            let decision = self
+                .with_host(|host, window| {
+                    host.menu_event(
+                        &mut MenuEvent::Selected {
+                            widget,
+                            source,
+                            command: &mut chosen,
+                        },
+                        window,
+                    )
+                })
+                .unwrap_or(MenuDecision::Pass);
+            let handled = matches!(decision, MenuDecision::Handled);
+            let _ = self.with_host(|host, window| {
+                host.menu_event(
+                    &mut MenuEvent::Closed {
+                        widget,
+                        source,
+                        command: Some(chosen),
+                    },
+                    window,
+                )
+            });
+            if !handled {
+                if let Some(widget) = widget {
+                    let _ = self
+                        .with_host(|host, window| host.menu_command(widget, chosen, window));
+                }
+            }
+        } else {
+            let _ = self.with_host(|host, window| {
+                host.menu_event(
+                    &mut MenuEvent::Closed {
+                        widget,
+                        source,
+                        command: None,
+                    },
+                    window,
+                )
+            });
+        }
+    }
+
+    fn open_pending_menu(&mut self, qh: &QueueHandle<Self>) -> io::Result<()> {
+        let Some(request) = self.pending_menu.take() else {
+            return Ok(());
+        };
+        self.build_menu(request, qh)
+    }
+
+    fn build_menu(&mut self, request: MenuRequest, qh: &QueueHandle<Self>) -> io::Result<()> {
+        let mut menu = request.menu;
+        self.menu_source = request.source;
+        self.menu_widget = request.widget;
+        if let Some(decision) = self.with_host(|host, window| {
+            host.menu_event(
+                &mut MenuEvent::Opening {
+                    widget: request.widget,
+                    source: request.source,
+                    anchor: request.anchor,
+                    menu: &mut menu,
+                },
+                window,
+            )
+        }) {
+            if matches!(decision, MenuDecision::Handled) {
+                return Ok(());
+            }
+        }
+        if menu.entries().is_empty() {
+            return Ok(());
+        }
+
+        let layout = self.menu_layout(&menu);
+        let width = layout.size.width.round().max(1.0) as i32;
+        let height = layout.size.height.round().max(1.0) as i32;
+        let wm = self
+            .wm_base
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "xdg_wm_base unavailable"))?;
+        let compositor = self
+            .compositor
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "compositor unavailable"))?;
+
+        let positioner = wm.create_positioner(qh, ());
+        positioner.set_size(width, height);
+        let chrome = self.chrome_dip().round() as i32;
+        positioner.set_anchor_rect(
+            request.anchor.x.round() as i32,
+            request.anchor.y.round() as i32 + chrome,
+            1,
+            1,
+        );
+        positioner.set_anchor(xdg_positioner::Anchor::BottomLeft);
+        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+        positioner.set_constraint_adjustment(
+            (xdg_positioner::ConstraintAdjustment::SlideX
+                | xdg_positioner::ConstraintAdjustment::SlideY
+                | xdg_positioner::ConstraintAdjustment::FlipY)
+                .bits(),
+        );
+        let parent = self.xdg_surface.clone();
+        let surface = compositor.create_surface(qh, ());
+        let xdg_surface = wm.get_xdg_surface(&surface, qh, PopupTag);
+        let popup = xdg_surface.get_popup(parent.as_ref(), &positioner, qh, ());
+        positioner.destroy();
+        if self.last_serial != 0 {
+            if let Some(seat) = self.seat.as_ref() {
+                popup.grab(seat, self.last_serial);
+            }
+        }
+        surface.commit();
+        self.menu = Some(MenuPopup {
+            surface,
+            xdg_surface,
+            popup,
+            buffer: None,
+            pool: None,
+            mapped: None,
+            px_w: 0,
+            px_h: 0,
+            layout,
+            menu,
+            highlighted: None,
+            configured: false,
+            opened: false,
+        });
+        self.menu_deadline = std::env::var("BAMBOO_UI_MENU_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        Ok(())
+    }
+
+    fn menu_layout(&mut self, menu: &Menu) -> PanelLayout {
+        let mut scratch = [0u8; 4];
+        let mut canvas =
+            SoftwareCanvas::new(&mut scratch, 1, 1, self.scale, self.dpi, &mut self.software);
+        menu_view::layout_panel(menu, &mut canvas, &self.painter)
+    }
+
+    fn ensure_menu_buffer(&mut self, qh: &QueueHandle<Self>) -> io::Result<()> {
+        let Some(popup) = self.menu.as_ref() else {
+            return Ok(());
+        };
+        let width = ((popup.layout.size.width) * self.scale).round().max(1.0) as u16;
+        let height = ((popup.layout.size.height) * self.scale).round().max(1.0) as u16;
+        if popup.buffer.is_some() && popup.px_w == width && popup.px_h == height {
+            self.paint_menu();
+            return Ok(());
+        }
+
+        let len = width as usize * height as usize * 4;
+        let file = create_shm_file(len)?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let mapped = Mapped {
+            ptr: ptr.cast(),
+            len,
+            file,
+        };
+        let pool = {
+            let shm = self
+                .shm
+                .as_ref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no wl_shm"))?;
+            shm.create_pool(mapped.file.as_fd(), len as i32, qh, ())
+        };
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            width as i32 * 4,
+            wl_shm::Format::Argb8888,
+            qh,
+            (),
+        );
+        if let Some(popup) = self.menu.as_mut() {
+            popup.pool = Some(pool);
+            popup.buffer = Some(buffer);
+            popup.mapped = Some(mapped);
+            popup.px_w = width;
+            popup.px_h = height;
+        }
+        self.paint_menu();
+        Ok(())
+    }
+
+    fn paint_menu(&mut self) {
+        let Some(popup) = self.menu.as_ref() else {
+            return;
+        };
+        let (Some(buffer), Some(mapped)) = (popup.buffer.as_ref(), popup.mapped.as_ref()) else {
+            return;
+        };
+        let width = popup.px_w as usize;
+        let height = popup.px_h as usize;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let pixels = unsafe { std::slice::from_raw_parts_mut(mapped.ptr, mapped.len) };
+        {
+            let painter = &self.painter;
+            let mut canvas = SoftwareCanvas::new(
+                pixels,
+                width,
+                height,
+                self.scale,
+                self.dpi,
+                &mut self.software,
+            );
+            menu_view::paint_panel(
+                &mut canvas,
+                painter,
+                &popup.menu,
+                &popup.layout,
+                popup.highlighted,
+                0.0,
+                popup.layout.size.height,
+            );
+        }
+        popup.surface.attach(Some(buffer), 0, 0);
+        popup.surface.damage_buffer(0, 0, width as i32, height as i32);
+        popup.surface.commit();
+    }
+
+    fn raise_menu_opened(&mut self) {
+        let Some(popup) = self.menu.as_mut() else {
+            return;
+        };
+        if popup.opened {
+            return;
+        }
+        popup.opened = true;
+        let widget = self.menu_widget;
+        let source = self.menu_source;
+        let mut menu = std::mem::replace(&mut popup.menu, Menu::new());
+        let _ = self.with_host(|host, window| {
+            host.menu_event(
+                &mut MenuEvent::Opened {
+                    widget,
+                    source,
+                    menu: &mut menu,
+                },
+                window,
+            )
+        });
+        if let Some(popup) = self.menu.as_mut() {
+            popup.menu = menu;
+        }
+    }
+
+    fn pointer_over_menu(&self) -> bool {
+        match (self.menu.as_ref(), self.pointer_surface.as_ref()) {
+            (Some(popup), Some(surface)) => popup.surface == *surface,
+            _ => false,
+        }
+    }
+
+    fn menu_hover(&mut self, point: Point) {
+        let row = match self.menu.as_ref() {
+            Some(popup) => menu_view::row_at(&popup.layout, point),
+            None => return,
+        };
+        let changed = self
+            .menu
+            .as_ref()
+            .is_some_and(|popup| popup.highlighted != row);
+        if changed {
+            if let Some(popup) = self.menu.as_mut() {
+                popup.highlighted = row;
+            }
+            self.paint_menu();
+        }
+    }
+
+    fn menu_move(&mut self, step: i32) {
+        let next = match self.menu.as_ref() {
+            Some(popup) => {
+                menu_view::move_highlight(&popup.menu, &popup.layout, popup.highlighted, step)
+            }
+            None => return,
+        };
+        let changed = self
+            .menu
+            .as_ref()
+            .is_some_and(|popup| popup.highlighted != next);
+        if changed {
+            if let Some(popup) = self.menu.as_mut() {
+                popup.highlighted = next;
+            }
+            self.paint_menu();
+        }
+    }
+
+    fn pointer_motion(&mut self, x: f32, y: f32) {
+        self.pointer_pos = Point::new(x, y);
+        let chrome = self.chrome_dip();
+        if y < chrome {
+            self.close_hover = self.close_hit(x, y);
+            if self.in_content {
+                self.in_content = false;
+                self.dispatch(UiEvent::PointerLeave);
+            }
+        } else {
+            self.close_hover = false;
+            self.in_content = true;
+            self.dispatch(UiEvent::PointerMove {
+                pos: Point::new(x, y - chrome),
+                buttons: self.buttons,
+            });
+        }
+    }
+
+    fn menu_activate(&mut self, row: usize) {
+        let command = match self.menu.as_ref() {
+            Some(popup) => {
+                let Some(entry) = popup.layout.rows.get(row) else {
+                    return;
+                };
+                match popup.menu.entries().get(entry.entry) {
+                    Some(MenuEntry::Item(item)) if !item.is_disabled() => Some(item.command),
+                    _ => None,
+                }
+            }
+            None => return,
+        };
+        self.close_menu(command);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +888,14 @@ impl UiHost for WindowHandle<'_> {
 
     fn set_tooltip(&mut self, _target: Option<TooltipRequest<'_>>) {}
 
-    fn show_context_menu(&mut self, _request: ContextMenuRequest<'_>) {}
+    fn show_context_menu(&mut self, request: ContextMenuRequest<'_>) {
+        self.state.queue_menu(MenuRequest {
+            widget: Some(request.widget),
+            menu: request.menu.clone(),
+            anchor: request.anchor,
+            source: request.source,
+        });
+    }
 
     fn clipboard_text(&mut self) -> Option<String> {
         None
@@ -549,6 +959,7 @@ impl WindowHandle<'_> {
 
     pub fn set_animation_timer(&mut self, interval: Option<Duration>) {
         self.state.animation = interval;
+        self.state.next_timer = interval.map(|period| Instant::now() + period);
     }
 
     pub fn set_cursor(&mut self, cursor: Cursor) {
@@ -560,22 +971,28 @@ impl WindowHandle<'_> {
     }
 
     pub fn menu_active(&self) -> bool {
-        false
+        self.state.menu.is_some()
     }
 
     pub fn is_menu_open(&self) -> bool {
-        false
+        self.state.menu.is_some()
     }
 
     pub fn active_menu_widget(&self) -> Option<WidgetId> {
-        None
+        self.state.menu_widget
     }
 
     pub fn active_menu_source(&self) -> Option<MenuSource> {
-        None
+        self.state.menu.as_ref().map(|_| self.state.menu_source)
     }
 
-    pub fn open_menu(&mut self, _widget: WidgetId, _menu: Menu, _anchor: Point, _avoid: Option<Rect>) {
+    pub fn open_menu(&mut self, widget: WidgetId, menu: Menu, anchor: Point, _avoid: Option<Rect>) {
+        self.state.queue_menu(MenuRequest {
+            widget: Some(widget),
+            menu,
+            anchor,
+            source: MenuSource::Programmatic,
+        });
     }
 
     pub fn menu_click(&mut self, _widget: WidgetId, _command: u32) -> bool {
@@ -601,13 +1018,17 @@ impl WindowHandle<'_> {
         }
     }
 
-    pub fn dismiss_menu(&mut self) {}
+    pub fn dismiss_menu(&mut self) {
+        self.state.dismiss_menu();
+    }
 
     pub fn edit_open_menu(&mut self, _edit: impl FnOnce(&mut Menu)) -> bool {
         false
     }
 
-    pub fn dismiss_context_menu(&mut self) {}
+    pub fn dismiss_context_menu(&mut self) {
+        self.state.dismiss_menu();
+    }
 
     pub fn show_color_window(&mut self, _initial: Rgba, _allow_alpha: bool) -> DialogId {
         DialogId(0)
@@ -1120,6 +1541,22 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                 };
                 match key_state {
                     WEnum::Value(wl_keyboard::KeyState::Pressed) => {
+                        if state.menu.is_some() {
+                            match code {
+                                KeyCode::Escape => state.close_menu(None),
+                                KeyCode::Up => state.menu_move(-1),
+                                KeyCode::Down => state.menu_move(1),
+                                KeyCode::Enter => {
+                                    if let Some(row) =
+                                        state.menu.as_ref().and_then(|popup| popup.highlighted)
+                                    {
+                                        state.menu_activate(row);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            return;
+                        }
                         if code == KeyCode::Escape {
                             state.request_close();
                             return;
@@ -1152,29 +1589,39 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_pointer::Event::Enter { surface_x, surface_y, .. }
-            | wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
-                state.pointer_pos = Point::new(surface_x as f32, surface_y as f32);
-                let (x, y) = (state.pointer_pos.x, state.pointer_pos.y);
-                if y < state.chrome_dip() {
-                    state.close_hover = state.close_hit(x, y);
-                    if state.in_content {
-                        state.in_content = false;
-                        state.dispatch(UiEvent::PointerLeave);
-                    }
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+            } => {
+                state.last_serial = serial;
+                state.pointer_surface = Some(surface);
+                let point = Point::new(surface_x as f32, surface_y as f32);
+                if state.pointer_over_menu() {
+                    state.menu_hover(point);
                 } else {
-                    state.close_hover = false;
-                    state.in_content = true;
-                    state.dispatch(UiEvent::PointerMove {
-                        pos: Point::new(x, y - TITLE_H),
-                        buttons: state.buttons,
-                    });
+                    state.pointer_motion(point.x, point.y);
+                }
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                let point = Point::new(surface_x as f32, surface_y as f32);
+                if state.pointer_over_menu() {
+                    state.menu_hover(point);
+                } else {
+                    state.pointer_motion(point.x, point.y);
                 }
             }
             wl_pointer::Event::Leave { .. } => {
-                state.close_hover = false;
-                state.in_content = false;
-                state.dispatch(UiEvent::PointerLeave);
+                if !state.pointer_over_menu() {
+                    state.close_hover = false;
+                    state.in_content = false;
+                    state.dispatch(UiEvent::PointerLeave);
+                }
             }
             wl_pointer::Event::Button {
                 serial,
@@ -1182,6 +1629,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 state: button_state,
                 ..
             } => {
+                state.last_serial = serial;
                 let button = match button {
                     0x110 => Some(MouseButton::Left),
                     0x111 => Some(MouseButton::Right),
@@ -1199,9 +1647,26 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 };
                 let modifiers = modifiers(state);
                 let (x, y) = (state.pointer_pos.x, state.pointer_pos.y);
+                if state.pointer_over_menu() {
+                    if matches!(button_state, WEnum::Value(wl_pointer::ButtonState::Pressed)) {
+                        let row = state
+                            .menu
+                            .as_ref()
+                            .and_then(|popup| menu_view::row_at(&popup.layout, Point::new(x, y)));
+                        if let Some(row) = row {
+                            if state.menu.as_ref().is_some_and(|popup| {
+                                menu_view::enabled_row(&popup.menu, &popup.layout, row)
+                            }) {
+                                state.menu_activate(row);
+                            }
+                        }
+                    }
+                    return;
+                }
+                let chrome = state.chrome_dip();
                 match button_state {
                     WEnum::Value(wl_pointer::ButtonState::Pressed) => {
-                        if y < state.chrome_dip() {
+                        if y < chrome {
                             if state.close_hit(x, y) {
                                 state.request_close();
                             } else if let (Some(seat), Some(toplevel)) =
@@ -1213,18 +1678,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                         }
                         state.buttons |= bit;
                         state.dispatch(UiEvent::PointerDown {
-                            pos: Point::new(x, y - TITLE_H),
+                            pos: Point::new(x, y - chrome),
                             button,
                             modifiers,
                         });
                     }
                     WEnum::Value(wl_pointer::ButtonState::Released) => {
-                        if y < state.chrome_dip() {
+                        if y < chrome {
                             return;
                         }
                         state.buttons &= !bit;
                         state.dispatch(UiEvent::PointerUp {
-                            pos: Point::new(x, y - TITLE_H),
+                            pos: Point::new(x, y - chrome),
                             button,
                             modifiers,
                         });
@@ -1233,8 +1698,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 }
             }
             wl_pointer::Event::Axis { axis, value, .. } => {
+                if state.pointer_over_menu() {
+                    return;
+                }
                 let (x, y) = (state.pointer_pos.x, state.pointer_pos.y);
-                if y < state.chrome_dip() {
+                let chrome = state.chrome_dip();
+                if y < chrome {
                     return;
                 }
                 let delta = (-value as f32 / 10.0 * wheel_lines()).round();
@@ -1245,7 +1714,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 };
                 if delta_x != 0.0 || delta_y != 0.0 {
                     state.dispatch(UiEvent::Wheel {
-                        pos: Point::new(x, y - TITLE_H),
+                        pos: Point::new(x, y - chrome),
                         delta_x,
                         delta_y,
                     });
@@ -1342,6 +1811,57 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WindowState {
                 }
             }
             xdg_toplevel::Event::Close => state.request_close(),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<xdg_positioner::XdgPositioner, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &xdg_positioner::XdgPositioner,
+        _event: <xdg_positioner::XdgPositioner as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, PopupTag> for WindowState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _data: &PopupTag,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            if let Some(popup) = state.menu.as_mut() {
+                popup.configured = true;
+            }
+            let _ = state.ensure_menu_buffer(qh);
+            state.raise_menu_opened();
+        }
+    }
+}
+
+impl Dispatch<xdg_popup::XdgPopup, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _popup: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // The buffer is attached only after the popup's `xdg_surface` sends
+        // `configure` and we ack it; attaching on this event is a protocol
+        // error ("xdg_surface has never been configured").
+        match event {
+            xdg_popup::Event::PopupDone => state.close_menu(None),
             _ => {}
         }
     }
@@ -1491,6 +2011,13 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         toplevel: None,
         keyboard: None,
         pointer: None,
+        pointer_surface: None,
+        last_serial: 0,
+        menu: None,
+        pending_menu: None,
+        menu_widget: None,
+        menu_source: MenuSource::Programmatic,
+        menu_deadline: None,
         pool: None,
         buffer: None,
         mapped: None,
@@ -1527,6 +2054,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         modifiers: 0,
         invalidations: 0,
         animation: None,
+        next_timer: None,
     };
 
     queue
@@ -1538,12 +2066,57 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         if state.configured {
             let logical = state.logical_total();
             state.ensure_buffer(logical, &qh)?;
+        }
+        if let Some(period) = state.animation {
+            let now = Instant::now();
+            if state.next_timer.is_none_or(|at| now >= at) {
+                state.next_timer = Some(now + period);
+                let _ = state.with_host(|host, window| host.timer(window));
+            }
+        }
+        if state
+            .menu_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            state.menu_deadline = None;
+            state.close_menu(None);
+        }
+        state.open_pending_menu(&qh)?;
+        if state.configured {
             state.paint()?;
         }
         conn.flush()
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+
+        let timeout = state
+            .next_timer
+            .map(|at| {
+                at.saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(1000) as i32
+            })
+            .unwrap_or(-1);
+        let guard = match queue.prepare_read() {
+            Some(guard) => guard,
+            None => {
+                queue
+                    .dispatch_pending(&mut state)
+                    .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+                continue;
+            }
+        };
+        let mut pollfd = libc::pollfd {
+            fd: guard.connection_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pollfd, 1, timeout) } > 0 {
+            let _ = guard.read();
+        } else {
+            drop(guard);
+        }
         queue
-            .blocking_dispatch(&mut state)
+            .dispatch_pending(&mut state)
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
     }
     Ok(0)
