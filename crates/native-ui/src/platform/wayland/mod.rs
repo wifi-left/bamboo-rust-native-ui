@@ -15,12 +15,13 @@
 //! `zwp_text_input_manager_v1`; the host therefore draws no server title bar and
 //! defers IME to a real desktop.
 
-use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::io::{self, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
     wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
@@ -234,6 +235,43 @@ fn create_shm_file(size: usize) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
+fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        unsafe { OwnedFd::from_raw_fd(fds[0]) },
+        unsafe { OwnedFd::from_raw_fd(fds[1]) },
+    ))
+}
+
+fn read_pipe(fd: OwnedFd, timeout_ms: i32) -> Vec<u8> {
+    let raw = fd.as_raw_fd();
+    let mut out = Vec::new();
+    loop {
+        let mut pollfd = libc::pollfd {
+            fd: raw,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pollfd, 1, timeout_ms) } <= 0 {
+            break;
+        }
+        let mut buf = [0u8; 8192];
+        let read = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), buf.len()) };
+        if read <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..read as usize]);
+    }
+    out
+}
+
+fn is_text_mime(mime: &str) -> bool {
+    mime == "text/plain;charset=utf-8" || mime == "text/plain" || mime == "UTF8_STRING"
+}
+
 // ---------------------------------------------------------------------------
 // Host state
 // ---------------------------------------------------------------------------
@@ -253,6 +291,15 @@ struct WindowState {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_surface: Option<wl_surface::WlSurface>,
+    data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    data_source: Option<wl_data_source::WlDataSource>,
+    clipboard: String,
+    clipboard_offer: Option<wl_data_offer::WlDataOffer>,
+    clipboard_mimes: Vec<String>,
+    pending_mimes: Vec<String>,
+    queue_handle: Option<QueueHandle<WindowState>>,
+    connection: Option<Connection>,
     last_serial: u32,
     menu: Vec<MenuPopup>,
     pending_menu: Option<MenuRequest>,
@@ -500,6 +547,57 @@ impl WindowState {
             let _ = self.with_host(|host, window| host.loaded(window));
         }
         Ok(())
+    }
+
+    fn ensure_data_device(&mut self, qh: &QueueHandle<Self>) {
+        if self.data_device.is_some() {
+            return;
+        }
+        let (Some(manager), Some(seat)) = (self.data_manager.as_ref(), self.seat.as_ref()) else {
+            return;
+        };
+        self.data_device = Some(manager.get_data_device(seat, qh, ()));
+    }
+
+    fn read_clipboard(&mut self) -> Option<String> {
+        let offer = self.clipboard_offer.clone()?;
+        let mime = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
+            .iter()
+            .find(|mime| self.clipboard_mimes.iter().any(|known| known == *mime))?
+            .to_string();
+        let (read_fd, write_fd) = make_pipe().ok()?;
+        offer.receive(mime, write_fd.as_fd());
+        if let Some(connection) = self.connection.as_ref() {
+            let _ = connection.flush();
+        }
+        drop(write_fd);
+        let bytes = read_pipe(read_fd, 300);
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&bytes).to_string())
+        }
+    }
+
+    fn write_clipboard(&mut self, text: &str) {
+        self.clipboard = text.to_string();
+        let Some(qh) = self.queue_handle.clone() else {
+            return;
+        };
+        let Some(manager) = self.data_manager.as_ref() else {
+            return;
+        };
+        let source = manager.create_data_source(&qh, ());
+        for mime in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] {
+            source.offer(mime.to_string());
+        }
+        if let Some(device) = self.data_device.as_ref() {
+            device.set_selection(Some(&source), self.last_serial);
+        }
+        self.data_source = Some(source);
+        if let Some(connection) = self.connection.as_ref() {
+            let _ = connection.flush();
+        }
     }
 
     fn request_close(&mut self) {
@@ -1157,10 +1255,12 @@ impl UiHost for WindowHandle<'_> {
     }
 
     fn clipboard_text(&mut self) -> Option<String> {
-        None
+        self.state.read_clipboard()
     }
 
-    fn copy_to_clipboard(&mut self, _text: &str) {}
+    fn copy_to_clipboard(&mut self, text: &str) {
+        self.state.write_clipboard(text);
+    }
 
     fn set_caret_rect(&mut self, _rect: Option<Rect>) {}
 
@@ -1655,6 +1755,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WindowState {
             "wl_output" if state.output.is_none() => {
                 state.output = Some(registry.bind(name, version.min(3), qh, ()));
             }
+            "wl_data_device_manager" if state.data_manager.is_none() => {
+                state.data_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                state.ensure_data_device(qh);
+            }
             "zxdg_decoration_manager_v1" if state.decoration_manager.is_none() => {
                 state.decoration_manager = Some(registry.bind(name, 1, qh, ()));
             }
@@ -1772,6 +1876,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WindowState {
             if capabilities.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(qh, ()));
             }
+            state.ensure_data_device(qh);
         }
     }
 }
@@ -1789,7 +1894,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
             wl_keyboard::Event::Modifiers {
                 mods_depressed, ..
             } => state.modifiers = mods_depressed,
-            wl_keyboard::Event::Key { key, state: key_state, .. } => {
+            wl_keyboard::Event::Key {
+                serial,
+                key,
+                state: key_state,
+                ..
+            } => {
+                state.last_serial = serial;
                 let Some(code) = key_code(key) else {
                     return;
                 };
@@ -1978,6 +2089,87 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                     });
                 }
             }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_data_device_manager::WlDataDeviceManager,
+        _event: <wl_data_device_manager::WlDataDeviceManager as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _device: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { .. } => state.pending_mimes.clear(),
+            wl_data_device::Event::Selection { id } => {
+                state.clipboard_mimes = std::mem::take(&mut state.pending_mimes);
+                state.clipboard_offer = id;
+            }
+            wl_data_device::Event::Enter { id, .. } => {
+                // Drag and drop is a later stage; refuse the offer so the
+                // source can finish instead of waiting.
+                state.pending_mimes.clear();
+                if let Some(offer) = id {
+                    offer.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(WindowState, wl_data_device::WlDataDevice, [
+        0 => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _offer: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            state.pending_mimes.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _source: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                if is_text_mime(&mime_type) {
+                    let mut file = std::fs::File::from(fd);
+                    let _ = file.write_all(state.clipboard.as_bytes());
+                }
+            }
+            wl_data_source::Event::Cancelled => state.data_source = None,
             _ => {}
         }
     }
@@ -2287,6 +2479,15 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         keyboard: None,
         pointer: None,
         pointer_surface: None,
+        data_manager: None,
+        data_device: None,
+        data_source: None,
+        clipboard: String::new(),
+        clipboard_offer: None,
+        clipboard_mimes: Vec::new(),
+        pending_mimes: Vec::new(),
+        queue_handle: Some(qh.clone()),
+        connection: Some(conn.clone()),
         last_serial: 0,
         menu: Vec::new(),
         pending_menu: None,
@@ -2337,6 +2538,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
     queue
         .roundtrip(&mut state)
         .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+    state.ensure_data_device(&qh);
     create_window(&mut state, &qh, &builder.app_id)?;
 
     while state.running {

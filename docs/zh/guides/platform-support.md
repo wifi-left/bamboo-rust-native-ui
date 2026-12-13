@@ -174,9 +174,9 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
   `xdg_toplevel`、`wl_seat` 键鼠/滚轮输入、输出缩放，以及客户端装饰（标题栏、
   关闭按钮、拖动；合成器提供 `xdg-decoration` 时改用服务端装饰）。弹窗菜单
   走 `xdg_popup`，复用共享的菜单布局与绘制，支持嵌套子菜单和视口裁剪/滚动。
-  Wayland 待补：`wl_data_device` 剪贴板与拖放、`zwp_text_input_v3` 输入法、
-  分数缩放。Ubuntu 24.04 的 GNOME 46 上全局热键仍只在 X11 可用；
-  GlobalShortcuts portal 要 GNOME 48（KDE 更早支持）。
+  文本剪贴板的复制/粘贴走 `wl_data_device`；Wayland 待补：拖放、
+  `zwp_text_input_v3` 输入法、分数缩放。Ubuntu 24.04 的 GNOME 46 上全局热键
+  仍只在 X11 可用；GlobalShortcuts portal 要 GNOME 48（KDE 更早支持）。
 - 更丰富的拖放负载（XDND 的 `DragData` 只有文本或文件）。
 - 内置 Vulkan 呈现只在应用明确提出时重新评估；当前的 GPU 方案是
   [`CustomBackend`](custom-backend.md) 接口。

@@ -200,10 +200,10 @@ surface is either a D-Bus protocol or painted by the framework itself:
   client-side decorations (title bar, close button, drag; server-side when the
   compositor offers `xdg-decoration`). Popup menus use `xdg_popup` with the
   shared menu layout and painting, including nested submenus and viewport
-  clamping/scrolling. Still to come on Wayland: `wl_data_device` clipboard and
-  drag and drop, `zwp_text_input_v3` IME, and fractional scale. Global hotkeys
-  stay X11-only on Ubuntu 24.04's GNOME 46; the GlobalShortcuts portal arrives
-  with GNOME 48 (KDE supports it earlier).
+  clamping/scrolling. Text clipboard copy/paste uses `wl_data_device`; still to
+  come on Wayland: drag and drop, `zwp_text_input_v3` IME, and fractional scale.
+  Global hotkeys stay X11-only on Ubuntu 24.04's GNOME 46; the GlobalShortcuts
+  portal arrives with GNOME 48 (KDE supports it earlier).
 - Richer drag payloads (XDND `DragData` carries text or files).
 - A built-in Vulkan presenter is re-evaluated only if an application asks; the
   current GPU story is the [`CustomBackend`](custom-backend.md) seam.
