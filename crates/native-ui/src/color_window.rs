@@ -48,10 +48,10 @@ const PRESET_CELL: f32 = 26.0;
 
 /// Show the window and block this (dialog worker) thread until it closes.
 ///
-/// `owner` is the owner window's raw id (an `HWND` on Windows, an X11
-/// `Window` on Linux) when the dialog is modal.
+/// `parent` is the owner window when the dialog is modal: an `HWND` or X11
+/// `Window`, or the owner toplevel's xdg-foreign handle on Wayland.
 pub(crate) fn show(
-    owner: Option<isize>,
+    parent: Option<crate::dialog::DialogParent>,
     modal: bool,
     dialog: &ColorWindow,
     theme: &ThemeSettings,
@@ -64,8 +64,16 @@ pub(crate) fn show(
         .size(WINDOW_W, WINDOW_H)
         .min_size(540.0, 400.0)
         .theme(theme.clone(), dark);
-    if let Some(owner) = owner {
-        builder = builder.owner(owner);
+    match parent {
+        #[cfg(any(windows, not(feature = "wayland")))]
+        Some(crate::dialog::DialogParent::Raw(owner)) => {
+            builder = builder.owner(owner);
+        }
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        Some(crate::dialog::DialogParent::Wayland(handle)) => {
+            builder = builder.wayland_parent(handle);
+        }
+        None => {}
     }
     #[cfg(target_os = "linux")]
     {

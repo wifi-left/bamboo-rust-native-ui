@@ -2686,8 +2686,15 @@ impl WindowHandle<'_> {
         let spawned = std::thread::Builder::new()
             .name("bamboo-ui-dialog".to_string())
             .spawn(move || {
-                let result =
-                    dialog::show(&dialog, modal.then_some(parent), modal, &theme, dark);
+                let result = dialog::show(
+                    &dialog,
+                    modal
+                        .then_some(parent)
+                        .map(|xid| crate::dialog::DialogParent::Raw(xid as isize)),
+                    modal,
+                    &theme,
+                    dark,
+                );
                 queue.post(dialog::DialogDone { id, modal, result });
             });
         if spawned.is_err() {
@@ -3209,6 +3216,13 @@ impl WindowBuilder {
     /// window without a text field passes `false`, so it starts no context.
     pub fn ime(mut self, ime: bool) -> Self {
         self.ime = ime;
+        self
+    }
+
+    /// The Wayland xdg-foreign parent handle. The X11 host has no use for it
+    /// (the dialog passes `owner` there instead); kept so shared dialog code
+    /// compiles for both Linux backends.
+    pub fn wayland_parent(self, _handle: impl Into<String>) -> Self {
         self
     }
 

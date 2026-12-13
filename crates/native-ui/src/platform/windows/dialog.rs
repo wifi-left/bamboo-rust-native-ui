@@ -91,7 +91,7 @@ pub(crate) fn show(
         Dialog::Color(dialog) => DialogResult::Color(show_color(owner, dialog)),
         Dialog::ColorWindow(dialog) => {
             DialogResult::ColorWindow(crate::color_window::show(
-                owner.map(|hwnd| hwnd.0 as isize),
+                owner.map(|hwnd| crate::dialog::DialogParent::Raw(hwnd.0 as isize)),
                 modal,
                 dialog,
                 theme,

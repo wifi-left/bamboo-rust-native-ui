@@ -36,8 +36,9 @@ use zbus::MatchRule;
 use crate::backend::{FontWeight, TextAlign, TextStyle};
 use crate::color::{Color, Rgba};
 use crate::dialog::{
-    ColorDialog, Dialog, DialogId, DialogResult, FileDialog, FileDialogMode, FontChoice,
-    FontDialog, MessageAnswer, MessageButtons, MessageDefault, MessageDialog, MessageIcon,
+    ColorDialog, Dialog, DialogId, DialogParent, DialogResult, FileDialog, FileDialogMode,
+    FontChoice, FontDialog, MessageAnswer, MessageButtons, MessageDefault, MessageDialog,
+    MessageIcon,
 };
 use crate::event::{Cursor, Event, KeyCode};
 use crate::geometry::{Rect, Size};
@@ -112,11 +113,12 @@ impl DialogQueue {
 
 /// Show `dialog` on the current (worker) thread. Blocks until it closes.
 ///
-/// `parent` is the owner window's X11 id; a modal dialog is transient for it
-/// and the owner's loop drops its input until the result arrives.
+/// `parent` is the owner window (an X11 id or a Wayland xdg-foreign handle);
+/// a modal dialog is transient for it and the owner's loop drops its input
+/// until the result arrives.
 pub(crate) fn show(
     dialog: &Dialog,
-    parent: Option<u32>,
+    parent: Option<DialogParent>,
     modal: bool,
     theme: &ThemeSettings,
     dark: bool,
@@ -124,7 +126,7 @@ pub(crate) fn show(
     match dialog {
         Dialog::Message(dialog) => DialogResult::Message(show_message(dialog, parent, modal, theme, dark)),
         Dialog::File(dialog) => {
-            let paths = portal_file(dialog, parent, modal);
+            let paths = portal_file(dialog, parent.as_ref(), modal);
             if dialog.returns_multiple() {
                 DialogResult::Files(paths)
             } else {
@@ -134,12 +136,23 @@ pub(crate) fn show(
         Dialog::Font(dialog) => DialogResult::Font(show_font(dialog, parent, modal, theme, dark)),
         Dialog::Color(dialog) => DialogResult::Color(show_color_dialog(dialog, parent, modal, theme, dark)),
         Dialog::ColorWindow(dialog) => DialogResult::ColorWindow(crate::color_window::show(
-            parent.map(|xid| xid as isize),
+            parent,
             modal,
             dialog,
             theme,
             dark,
         )),
+    }
+}
+
+/// The portal's `parent_window` option for the current backend.
+fn portal_parent(parent: Option<&DialogParent>) -> String {
+    match parent {
+        #[cfg(not(feature = "wayland"))]
+        Some(DialogParent::Raw(id)) => format!("x11:{id}"),
+        #[cfg(feature = "wayland")]
+        Some(DialogParent::Wayland(handle)) => format!("wayland:{handle}"),
+        None => String::new(),
     }
 }
 
@@ -207,7 +220,7 @@ fn file_options(dialog: &FileDialog, token: &str, modal: bool) -> HashMap<&'stat
 }
 
 /// Pick files/folders through the XDG portal. Returns the chosen paths.
-fn portal_file(dialog: &FileDialog, parent: Option<u32>, modal: bool) -> Option<Vec<String>> {
+fn portal_file(dialog: &FileDialog, parent: Option<&DialogParent>, modal: bool) -> Option<Vec<String>> {
     let connection = Connection::session().ok()?;
     portal_file_on(&connection, dialog, parent, modal)
 }
@@ -215,7 +228,7 @@ fn portal_file(dialog: &FileDialog, parent: Option<u32>, modal: bool) -> Option<
 fn portal_file_on(
     connection: &Connection,
     dialog: &FileDialog,
-    parent: Option<u32>,
+    parent: Option<&DialogParent>,
     modal: bool,
 ) -> Option<Vec<String>> {
     let token = request_token();
@@ -238,7 +251,7 @@ fn portal_file_on(
     } else {
         "OpenFile"
     };
-    let parent_window = parent.map(|xid| format!("x11:{xid}")).unwrap_or_default();
+    let parent_window = portal_parent(parent);
     let options = file_options(dialog, &token, modal);
     let reply = connection.call_method(
         Some(PORTAL_SERVICE),
@@ -270,7 +283,7 @@ fn portal_file_on(
 // ---------------------------------------------------------------------------
 
 /// Open a themed dialog window and block until it closes.
-fn run_window(host: impl Host + 'static, title: &str, size: (f32, f32), owner: Option<u32>, modal: bool, theme: &ThemeSettings, dark: bool) -> bool {
+fn run_window(host: impl Host + 'static, title: &str, size: (f32, f32), parent: Option<DialogParent>, modal: bool, theme: &ThemeSettings, dark: bool) -> bool {
     let mut builder = WindowBuilder::new(host)
         .title(title)
         .size(size.0, size.1)
@@ -278,8 +291,16 @@ fn run_window(host: impl Host + 'static, title: &str, size: (f32, f32), owner: O
         .theme(theme.clone(), dark)
         .modal(modal)
         .ime(false);
-    if let Some(owner) = owner {
-        builder = builder.owner(owner as isize);
+    match parent {
+        #[cfg(not(feature = "wayland"))]
+        Some(DialogParent::Raw(owner)) => {
+            builder = builder.owner(owner);
+        }
+        #[cfg(feature = "wayland")]
+        Some(DialogParent::Wayland(handle)) => {
+            builder = builder.wayland_parent(handle);
+        }
+        None => {}
     }
     match builder.run() {
         Ok(_) => true,
@@ -356,7 +377,7 @@ fn default_button_index(dialog: &MessageDialog, count: usize) -> usize {
 
 fn show_message(
     dialog: &MessageDialog,
-    parent: Option<u32>,
+    parent: Option<DialogParent>,
     modal: bool,
     theme: &ThemeSettings,
     dark: bool,
@@ -638,7 +659,7 @@ fn font_families() -> &'static [String] {
 
 fn show_font(
     dialog: &FontDialog,
-    parent: Option<u32>,
+    parent: Option<DialogParent>,
     modal: bool,
     theme: &ThemeSettings,
     dark: bool,
@@ -918,14 +939,14 @@ impl Host for FontHost {
 /// `custom_colors` seed is ignored here.
 fn show_color_dialog(
     dialog: &ColorDialog,
-    parent: Option<u32>,
+    parent: Option<DialogParent>,
     modal: bool,
     theme: &ThemeSettings,
     dark: bool,
 ) -> Option<Color> {
     let initial = Rgba::new(dialog.initial.unwrap_or(Color::new(0, 0, 0)), 255);
     crate::color_window::show(
-        parent.map(|xid| xid as isize),
+        parent,
         modal,
         &crate::dialog::ColorWindow::new(initial),
         theme,
@@ -954,6 +975,18 @@ mod tests {
             "/org/freedesktop/portal/desktop/request/1_42/bamboo_9_1"
         );
         assert_ne!(request_token(), request_token());
+    }
+
+    #[test]
+    fn portal_parent_uses_the_backend_prefix() {
+        assert_eq!(portal_parent(None), "");
+        #[cfg(not(feature = "wayland"))]
+        assert_eq!(portal_parent(Some(&DialogParent::Raw(7))), "x11:7");
+        #[cfg(feature = "wayland")]
+        assert_eq!(
+            portal_parent(Some(&DialogParent::Wayland("abc".to_string()))),
+            "wayland:abc"
+        );
     }
 
     #[test]
@@ -1132,8 +1165,12 @@ mod tests {
             .title("打开")
             .multi_select(true)
             .filter("音频", "*.mp3");
+        #[cfg(feature = "wayland")]
+        let parent = DialogParent::Wayland("7".to_string());
+        #[cfg(not(feature = "wayland"))]
+        let parent = DialogParent::Raw(7);
         let client = std::thread::spawn(move || {
-            portal_file_on(&connection, &dialog, Some(7), true)
+            portal_file_on(&connection, &dialog, Some(&parent), true)
         });
         called
             .recv_timeout(Duration::from_secs(5))
@@ -1143,6 +1180,9 @@ mod tests {
             assert_eq!(calls.len(), 1);
             calls[0].clone()
         };
+        #[cfg(feature = "wayland")]
+        assert_eq!(parent, "wayland:7");
+        #[cfg(not(feature = "wayland"))]
         assert_eq!(parent, "x11:7");
         assert_eq!(title, "打开");
         assert!(multiple && open);

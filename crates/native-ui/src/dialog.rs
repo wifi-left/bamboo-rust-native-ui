@@ -28,6 +28,20 @@ use crate::color::{Color, Rgba};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DialogId(pub u32);
 
+/// The owner window a modal dialog is transient for, expressed the way the
+/// current backend can consume it.
+#[derive(Clone, Debug)]
+pub(crate) enum DialogParent {
+    /// A raw platform window id: an `HWND` on Windows or an X11 `Window` on
+    /// the X11 backend.
+    #[cfg(any(windows, not(feature = "wayland")))]
+    Raw(isize),
+    /// The owner toplevel's raw xdg-foreign handle (the value from
+    /// `zxdg_exported_v2.handle`, without the portal's `wayland:` prefix).
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    Wayland(String),
+}
+
 /// Icon shown by a message dialog.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MessageIcon {

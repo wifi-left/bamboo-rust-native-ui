@@ -189,8 +189,11 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
   文件双向，源侧在 drop 时才供数。与显示协议无关的服务通过
   `platform/linux_common` 与 X11 宿主共用：freedesktop 通知、带 DBusMenu 的
   StatusNotifier 托盘、AT-SPI（窗口相对 extents——Wayland 没有全局坐标，读屏
-  几何是近似的）以及 portal + 主题化对话框（在 `xdg-foreign` 导出落地前是无父
-  toplevel；模态对话框期间宿主丢弃 owner 的输入）。tooltip 是输入穿透的
+  几何是近似的）以及 portal + 主题化对话框。模态对话框通过
+  `zxdg_exporter_v2`/`zxdg_importer_v2` 导入 owner 导出的 toplevel 并把自己设为
+  它的子窗口，portal 也拿到同一个 `wayland:` 父窗口，所以文件选择器同样是
+  transient 的；并行对话框没有父窗口（与 X11 宿主一致），模态期间宿主丢弃
+  owner 的输入。tooltip 是输入穿透的
   `xdg_popup`，窗口快捷键由宿主匹配。拼音与候选窗口仍需真机桌面输入法验证
   （无头冒烟没有引擎，WSLg 只有 v1）。Ubuntu 24.04 的 GNOME 46 上全局热键
   仍只在 X11 可用；GlobalShortcuts portal 要 GNOME 48（KDE 更早支持）。

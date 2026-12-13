@@ -42,6 +42,9 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
+use wayland_protocols::xdg::foreign::zv2::client::{
+    zxdg_exported_v2, zxdg_exporter_v2, zxdg_imported_v2, zxdg_importer_v2,
+};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -567,6 +570,15 @@ struct WindowState {
     fractional_active: bool,
     viewporter: Option<wp_viewporter::WpViewporter>,
     viewport: Option<wp_viewport::WpViewport>,
+    /// Stage 6 (xdg-foreign): the owner exports its toplevel so a dialog on
+    /// another connection can import it; a dialog window imports the handle
+    /// its builder was given.
+    exporter: Option<zxdg_exporter_v2::ZxdgExporterV2>,
+    exported: Option<zxdg_exported_v2::ZxdgExportedV2>,
+    export_handle: Option<String>,
+    importer: Option<zxdg_importer_v2::ZxdgImporterV2>,
+    imported: Option<zxdg_imported_v2::ZxdgImportedV2>,
+    wayland_parent: Option<String>,
     /// Stage 4: text input (v3 preferred, v1 the WSLg fallback).
     text_input_manager_v3: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     text_input_manager_v1: Option<zwp_text_input_manager_v1::ZwpTextInputManagerV1>,
@@ -1102,6 +1114,42 @@ impl WindowState {
             let _ = self.with_host(|host, window| host.ime_compose("", 0, window));
         }
         self.text_state_dirty = true;
+    }
+
+    // ── xdg-foreign dialog parents ────────────────────────────────────────
+
+    /// Export the owner toplevel once it has its role (first configure), so a
+    /// dialog on another connection can import it. The handle event arrives
+    /// asynchronously and is stored for `show_dialog`. A dialog window (which
+    /// itself has a parent) does not need to export.
+    fn export_toplevel(&mut self, qh: &QueueHandle<Self>) {
+        if self.exported.is_some() || self.wayland_parent.is_some() {
+            return;
+        }
+        let (Some(exporter), Some(surface)) = (self.exporter.clone(), self.surface.clone())
+        else {
+            return;
+        };
+        self.exported = Some(exporter.export_toplevel(&surface, qh, ()));
+    }
+
+    /// Import the builder's parent handle (a dialog window) and make this
+    /// toplevel transient for it. `zxdg_imported_v2.set_parent_of` is called
+    /// once the dialog surface has its xdg_toplevel role.
+    fn import_parent(&mut self, qh: &QueueHandle<Self>) {
+        if self.imported.is_some() {
+            return;
+        }
+        let (Some(importer), Some(handle), Some(surface)) = (
+            self.importer.clone(),
+            self.wayland_parent.clone(),
+            self.surface.clone(),
+        ) else {
+            return;
+        };
+        let imported = importer.import_toplevel(handle, qh, ());
+        imported.set_parent_of(&surface);
+        self.imported = Some(imported);
     }
 
     /// Deliver tray/dialog/AT-SPI work queued by D-Bus threads. The self-pipes
@@ -2286,6 +2334,16 @@ impl WindowHandle<'_> {
         let canceled = dialog.canceled_result();
         let theme = self.state.theme.clone();
         let dark = self.state.dark;
+        // A modal dialog is transient for the owner through xdg-foreign v2;
+        // a parallel dialog gets no parent (like the X11 host).
+        let parent = if modal {
+            self.state
+                .export_handle
+                .clone()
+                .map(crate::dialog::DialogParent::Wayland)
+        } else {
+            None
+        };
         if modal {
             self.state.modal_dialogs = self.state.modal_dialogs.saturating_add(1);
         }
@@ -2303,9 +2361,7 @@ impl WindowHandle<'_> {
         let spawned = std::thread::Builder::new()
             .name("bamboo-ui-dialog".to_string())
             .spawn(move || {
-                // No xdg-foreign export yet: the themed window and the portal
-                // request are parentless on Wayland (documented limitation).
-                let result = dialog::show(&dialog, None, modal, &theme, dark);
+                let result = dialog::show(&dialog, parent, modal, &theme, dark);
                 queue.post(dialog::DialogDone { id, modal, result });
             });
         if spawned.is_err() {
@@ -2819,6 +2875,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WindowState {
             }
             "wp_viewporter" if state.viewporter.is_none() => {
                 state.viewporter = Some(registry.bind(name, 1, qh, ()));
+            }
+            "zxdg_exporter_v2" if state.exporter.is_none() => {
+                state.exporter = Some(registry.bind(name, 1, qh, ()));
+            }
+            "zxdg_importer_v2" if state.importer.is_none() => {
+                state.importer = Some(registry.bind(name, 1, qh, ()));
             }
             "wl_data_device_manager" if state.data_manager.is_none() => {
                 state.data_manager = Some(registry.bind(name, version.min(3), qh, ()));
@@ -3672,6 +3734,59 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for Win
     }
 }
 
+impl Dispatch<zxdg_exporter_v2::ZxdgExporterV2, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zxdg_exporter_v2::ZxdgExporterV2,
+        _event: <zxdg_exporter_v2::ZxdgExporterV2 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zxdg_exported_v2::ZxdgExportedV2, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zxdg_exported_v2::ZxdgExportedV2,
+        event: zxdg_exported_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zxdg_exported_v2::Event::Handle { handle } = event {
+            state.export_handle = Some(handle);
+        }
+    }
+}
+
+impl Dispatch<zxdg_importer_v2::ZxdgImporterV2, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zxdg_importer_v2::ZxdgImporterV2,
+        _event: <zxdg_importer_v2::ZxdgImporterV2 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zxdg_imported_v2::ZxdgImportedV2, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zxdg_imported_v2::ZxdgImportedV2,
+        _event: zxdg_imported_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // `destroyed` invalidates the relation; the window keeps running and
+        // simply stops being transient.
+    }
+}
+
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WindowState {
     fn event(
         _state: &mut Self,
@@ -3704,6 +3819,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for WindowState {
                 state.started = true;
                 let _ = state.with_host(|host, window| host.started(window));
             }
+            // The toplevel role is committed now; export it for dialog
+            // parents (xdg-foreign v2).
+            state.export_toplevel(_qh);
         }
     }
 }
@@ -3873,6 +3991,8 @@ pub struct WindowBuilder {
     owner: Option<isize>,
     modal: bool,
     ime: bool,
+    /// The owner toplevel's xdg-foreign handle (a dialog window imports it).
+    wayland_parent: Option<String>,
     app_id: Option<String>,
     host: Box<dyn Host>,
 }
@@ -3890,6 +4010,7 @@ impl WindowBuilder {
             owner: None,
             modal: false,
             ime: true,
+            wayland_parent: None,
             app_id: None,
             host: Box::new(host),
         }
@@ -3912,6 +4033,13 @@ impl WindowBuilder {
 
     pub fn ime(mut self, ime: bool) -> Self {
         self.ime = ime;
+        self
+    }
+
+    /// The owner toplevel's xdg-foreign handle: the dialog window imports it
+    /// and becomes transient for the owner (`zxdg_imported_v2`).
+    pub fn wayland_parent(mut self, handle: impl Into<String>) -> Self {
+        self.wayland_parent = Some(handle.into());
         self
     }
 
@@ -4015,6 +4143,12 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         fractional_active: false,
         viewporter: None,
         viewport: None,
+        exporter: None,
+        exported: None,
+        export_handle: None,
+        importer: None,
+        imported: None,
+        wayland_parent: builder.wayland_parent,
         text_input_manager_v3: None,
         text_input_manager_v1: None,
         text_input_v3: None,
@@ -4128,6 +4262,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
     state.ensure_data_device(&qh);
     create_window(&mut state, &qh, &builder.app_id)?;
+    state.import_parent(&qh);
     state.ensure_text_input(&qh);
 
     while state.running {
@@ -4220,6 +4355,21 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
             state.refresh_a11y();
         }
     }
+    // The dialog-parent objects are only meaningful while the window lives;
+    // revoking them keeps the compositor's bookkeeping tidy.
+    if let Some(imported) = state.imported.take() {
+        imported.destroy();
+    }
+    if let Some(exported) = state.exported.take() {
+        exported.destroy();
+    }
+    if let Some(exporter) = state.exporter.take() {
+        exporter.destroy();
+    }
+    if let Some(importer) = state.importer.take() {
+        importer.destroy();
+    }
+    let _ = conn.flush();
     Ok(0)
 }
 

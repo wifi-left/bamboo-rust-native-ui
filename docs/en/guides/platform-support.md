@@ -220,8 +220,11 @@ surface is either a D-Bus protocol or painted by the framework itself:
   shared with the X11 host through `platform/linux_common`: freedesktop
   notifications, the StatusNotifier tray with DBusMenu, AT-SPI (window-relative
   extents — Wayland has no global coordinates, so screen-reader geometry is
-  approximate) and the portal + themed dialogs (a parentless toplevel until
-  `xdg-foreign` export lands; a modal dialog drops the owner's input meanwhile).
+  approximate) and the portal + themed dialogs. A modal dialog imports the
+  owner's exported toplevel (`zxdg_exporter_v2`/`zxdg_importer_v2`) and sets
+  itself as its parent; the portal receives the same handle as a `wayland:`
+  parent, so the picker is transient too. A parallel dialog has no parent, like
+  the X11 host, and a modal one drops the owner's input meanwhile.
   Tooltips are input-transparent `xdg_popup`s and window shortcuts are matched
   by the host. Pinyin/candidate-window behaviour still needs a real desktop
   input method (the headless smoke has no engine; WSLg only speaks v1).
