@@ -513,6 +513,20 @@ impl<M> Default for Ui<M> {
     }
 }
 
+impl<M: Clone + 'static> Ui<M> {
+    /// Create a UI whose layout documents may create any standard widget type.
+    ///
+    /// Equivalent to `Ui::new()` followed by
+    /// `set_widget_registry(WidgetRegistry::standard())`. `M: Clone` because the
+    /// value-reporting controls (`toggle`, `slider`, …) report their command on
+    /// every change.
+    pub fn with_standard_registry() -> Self {
+        let mut ui = Self::new();
+        ui.widget_registry = Some(crate::creation::WidgetRegistry::standard());
+        ui
+    }
+}
+
 impl<M> Ui<M> {
     pub fn new() -> Self {
         Self {

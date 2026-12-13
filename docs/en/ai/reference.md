@@ -333,12 +333,13 @@ The showcase (`crates/showcase/src/main.rs`) exercises all of them.
 ## `.buixml` layout documents
 
 A skin addresses widgets the Rust side created: it moves, styles and seeds
-their ids. It can also **create** widgets: a `type="..."` entry with a
-`WidgetRegistry` installed (the standard set covers 12 types; third-party types
-register from Rust). Created widgets are document-owned — a reload removes or
-replaces the ones the new document no longer declares — and interactive
-creators need a `command` mapped to `M`. Arbitrary built-ins and custom
-widgets still need a Rust factory.
+their ids. It can also **create** any of the 62 built-in widgets: a
+`type="..."` entry with a `WidgetRegistry` installed
+(`Ui::with_standard_registry()` installs the full standard set; third-party
+types register from Rust). Created widgets are document-owned — a reload removes
+or replaces the ones the new document no longer declares — and interactive
+creators need a `command` mapped to `M`. Data containers are seeded by their
+child list.
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -457,18 +458,26 @@ play-hover`.
 
 ## Registry and standard `type=` names
 
-`WidgetRegistry::standard()` creates:
-`label, button, toggle, slider, progress, icon, badge, card, divider, kbd,
-avatar, spinner`.
+`WidgetRegistry::standard()` creates all 62 documented types (see
+`creation::STANDARD_TYPES`). `Ui::with_standard_registry()` is the one-call
+opt-in.
 
 ```rust
+use bamboo_native_ui::creation::CommandTable;
+
+let mut ui: Ui<Msg> = Ui::with_standard_registry(); // needs Msg: Clone
+let table = CommandTable::new().with(101, Msg::Save).with(102, Msg::Quit);
+ui.widget_registry_mut()
+    .expect("standard registry")
+    .set_commands(table);
+
 let mut registry = WidgetRegistry::<Msg>::standard();
-registry.set_commands(|id| match id { 101 => Some(Msg::Save), _ => None });
 registry.register("x-meter", |spec, ctx| { /* return Box<dyn Widget<Msg>> */ });
 ui.set_widget_registry(registry);
 ```
 
-Interactive creators (`button`, `toggle`, `slider`) require `command`.
+Every interactive type needs `command` (and a command table); data containers
+build inert and are seeded by their child list.
 
 ## Common pitfalls
 

@@ -51,16 +51,48 @@ impl<M> WidgetRegistry<M> {
 ```
 
 `new()` is empty: a document's `type` entries are then `xml.type.unknown`.
-`register` replaces a same-named factory. `standard()` installs the twelve
-built-ins in `STANDARD_TYPES`; `toggle` and `slider` report their command on
-every change, so `standard()` requires `M: Clone`.
+`register` replaces a same-named factory. `standard()` installs all 62
+documented widgets in `STANDARD_TYPES`; the value-reporting controls (`toggle`,
+`slider`, and any created control whose callback produces the same message)
+report their command on every change, so `standard()` requires `M: Clone`.
 
 ```rust
 pub const STANDARD_TYPES: &[&str] = &[
-    "label", "button", "toggle", "slider", "progress", "icon", "badge",
-    "card", "divider", "kbd", "avatar", "spinner",
+    // content
+    "label", "icon", "badge", "divider", "avatar", "kbd",
+    "copyable-text", "marquee-text", "rich-text",
+    // inputs
+    "checkbox", "radio-button", "radio-group", "search-box", "text-edit",
+    "number-input", "combo-box", "multi-select-list",
+    // controls
+    "button", "toggle", "segmented", "tabs", "slider", "progress", "pager",
+    "color-swatch",
+    // pickers
+    "color-picker", "date-picker", "time-picker",
+    // data
+    "sparkline", "gauge", "rating-stars", "list-view", "table", "tree-view",
+    "property-grid",
+    // navigation
+    "accordion", "breadcrumb", "nav-rail", "splitter",
+    // feedback
+    "spinner", "progress-ring", "banner", "tooltip-card", "scrim", "toast",
+    // display
+    "card", "group-box", "stat-card", "empty-state", "section-title",
+    // player
+    "waveform-seek-bar", "playback-transport", "cover-wall", "playlist-view",
+    // chrome
+    "menu-bar", "menu-button", "split-button", "toolbar", "status-bar", "ribbon",
+    // overlay and custom
+    "popover", "custom-widget",
 ];
 ```
+
+`progress` is the canonical `ProgressBar` name (kept from M7.7). Constructor-only
+state a document cannot express takes a default: a created radio group has no
+options, a number input spans `0..=100`, rating stars show five, and an
+accordion has no sections. Data containers (`list-view`, `table`, `tree-view`,
+`playlist-view`, `cover-wall`, `property-grid`, …) are seeded afterwards by the
+entry's child list (`<item>`, `<row>`, `<node>`, `<track>`, `<cover>`, …).
 
 ### `Factory`, `WidgetSpec`, `FactoryCtx`
 
@@ -122,6 +154,24 @@ impl FactoryError {
 A plain closure is a `CommandMap`, so `set_commands(|id| …)` is the usual form.
 One command id maps to one message value.
 
+`CommandTable<M>` is the same mapping kept as plain data, so it can be loaded
+from a file or built in a loop instead of written as a `match`:
+
+```rust
+pub struct CommandTable<M> { /* private */ }
+
+impl<M> CommandTable<M> {
+    pub fn new() -> Self;
+    pub fn insert(&mut self, command: u32, message: M) -> &mut Self;
+    pub fn with(self, command: u32, message: M) -> Self;
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+}
+
+impl<M: Clone> CommandMap<M> for CommandTable<M> { /* … */ }
+impl<M: Clone> FromIterator<(u32, M)> for CommandTable<M> { /* … */ }
+```
+
 ### Installing on the container
 
 ```rust
@@ -131,7 +181,15 @@ impl<M> Ui<M> {
     pub fn widget_registry_mut(&mut self) -> Option<&mut WidgetRegistry<M>>;
     pub fn clear_widget_registry(&mut self);
 }
+
+impl<M: Clone + 'static> Ui<M> {
+    pub fn with_standard_registry() -> Self;
+}
 ```
+
+`Ui::with_standard_registry()` is the one-call opt-in: it is `Ui::new()` plus a
+standard registry, so `Ui::new()` keeps no `M: Clone` bound. `Ui::new()` itself
+still installs no registry.
 
 Replacing the registry affects the next apply; widgets already on screen stay
 until a reload removes them.
@@ -208,12 +266,16 @@ rejects anything else as `xml.type.create`. See
 
 - Created widgets are content: their skin data and content are written on a
   generation change, not on a resize.
-- Interactive standard types need a command table and a `command` value;
-  without either the factory returns `FactoryError::Missing("command")`
-  (`xml.command.missing`).
-- `M` need not be `Clone` for click-only controls. Only `toggle` and `slider`
-  require it (their callback produces the same message on every change; read
-  the state back through the typed accessors).
+- Interactive types need a command table and a `command` value; without either
+  the factory returns `FactoryError::Missing("command")` (`xml.command.missing`,
+  atomic). This covers `button`, `checkbox`, `tabs`, `combo-box`, `menu-bar` and
+  every other type whose constructor takes an `M`-producing callback.
+- Data containers whose callbacks are optional (`list-view`, `table`,
+  `tree-view`, `property-grid`, `playlist-view`, `cover-wall`, `popover`) build
+  inert and can be bound after creation; their child lists seed them.
+- `M` need not be `Clone` for click-only controls. Only the value-reporting
+  control types require it (their callback produces the same message on every
+  change; read the state back through the typed accessors).
 - A document that declares `type` for an id in one variant must declare it in
   every variant, with the same type/command (`xml.type.conflict`).
 - Factory errors are atomic: one failing entry rejects the whole apply and

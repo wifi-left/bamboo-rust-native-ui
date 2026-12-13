@@ -49,10 +49,11 @@ that changes two small widgets costs two small repaints, not a frame.
   added UI Automation, including the closed-field text model. M4 added the
   native surfaces: tooltips, context menus, dialogs, the tray icon and global
   hotkeys. Only the layered window surface remains open.
-- **M6.5 is in progress.** The text and content group is complete (wrapping
-  label, icon, badge, divider, avatars, shortcut chip, copyable text, marquee,
-  rich text with inline links). The input widgets, the feedback widgets and an
-  in-window modal shell are in. Framework-painted text editors (`.painted()`)
+- **The M6.5 component groups are complete.** The text and content group is
+  complete (wrapping label, icon, badge, divider, avatars, shortcut chip,
+  copyable text, marquee, rich text with inline links). The input widgets, the
+  feedback widgets and an in-window modal shell are in. Framework-painted text
+  editors (`.painted()`)
   render inline IME composition and expose live UI Automation text without a
   native child control.
 - **M7 is implemented.** Layout skins can be authored in `.buixml` and consumed

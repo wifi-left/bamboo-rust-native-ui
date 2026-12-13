@@ -8,11 +8,11 @@
 
 #![cfg(feature = "layout-xml")]
 
-use bamboo_native_ui::creation::WidgetRegistry;
+use bamboo_native_ui::creation::{CommandTable, WidgetRegistry, STANDARD_TYPES};
 use bamboo_native_ui::geometry::{Rect, Size};
 use bamboo_native_ui::layout_xml::LayoutDocument;
 use bamboo_native_ui::scroll::ScrollView;
-use bamboo_native_ui::widgets::{Button, Label, Scrim};
+use bamboo_native_ui::widgets::{Button, Label, ListView, Scrim, Table};
 use bamboo_native_ui::{
     Invalidator, Palette, Point, ScrollBars, ThemeSettings, Ui, UiHost, Widget, WidgetId,
 };
@@ -608,4 +608,192 @@ fn the_compiled_mode_creates_the_same_widgets() {
     );
     assert!(!bare.contains(WidgetId::new("hello")));
     assert!(!bare.contains(WidgetId::new("row")));
+}
+
+/// Standard types whose constructor needs an `M`-producing callback, so a
+/// document must supply a `command` for them.
+fn needs_command(type_name: &str) -> bool {
+    matches!(
+        type_name,
+        "checkbox"
+            | "radio-button"
+            | "radio-group"
+            | "search-box"
+            | "text-edit"
+            | "number-input"
+            | "combo-box"
+            | "multi-select-list"
+            | "button"
+            | "toggle"
+            | "segmented"
+            | "tabs"
+            | "slider"
+            | "pager"
+            | "color-picker"
+            | "date-picker"
+            | "time-picker"
+            | "rating-stars"
+            | "accordion"
+            | "breadcrumb"
+            | "nav-rail"
+            | "splitter"
+            | "waveform-seek-bar"
+            | "playback-transport"
+            | "menu-bar"
+            | "menu-button"
+            | "split-button"
+            | "toolbar"
+            | "ribbon"
+    )
+}
+
+#[test]
+fn a_document_creates_every_standard_type() {
+    let mut body = String::new();
+    let mut table = CommandTable::new();
+    for (index, type_name) in STANDARD_TYPES.iter().enumerate() {
+        let mut command = String::new();
+        if needs_command(type_name) {
+            let id = 5000 + index as u32;
+            command = format!(r#" command="{id}""#);
+            table.insert(id, "m");
+        }
+        body.push_str(&format!(
+            r#"<widget id="t{index}" type="{type_name}"{command} x="0" y="0" w="40" h="16"/>"#
+        ));
+    }
+    let document = LayoutDocument::parse(&format!(
+        r#"<layouts version="1"><layout id="base">{body}</layout></layouts>"#
+    ))
+    .expect("every standard type parses");
+
+    let mut registry: WidgetRegistry<&'static str> = WidgetRegistry::standard();
+    registry.set_commands(table);
+    let mut ui: Ui<&'static str> = Ui::new();
+    ui.set_widget_registry(registry);
+    let mut host = TestHost;
+    let report = ui
+        .apply_layout(&document, &palette(), Size::new(800.0, 600.0), &mut host)
+        .expect("every standard type creates");
+    assert_eq!(report.created, STANDARD_TYPES.len());
+    assert_eq!(
+        ui.installed_layout()
+            .map(|layout| layout.created_ids().count()),
+        Some(STANDARD_TYPES.len())
+    );
+}
+
+#[test]
+fn with_standard_registry_installs_every_type_without_a_command_table() {
+    let ui: Ui<&'static str> = Ui::with_standard_registry();
+    let registry = ui.widget_registry().expect("registry installed");
+    assert!(!registry.has_commands());
+    assert_eq!(registry.type_names().count(), STANDARD_TYPES.len());
+    assert!(registry.has_type("list-view"));
+    assert!(registry.has_type("menu-bar"));
+    assert!(registry.has_type("custom-widget"));
+}
+
+#[test]
+fn a_created_list_view_is_seeded_by_its_child_list() {
+    let document = LayoutDocument::parse(
+        r#"<layouts version="1"><layout id="base">
+  <widget id="tracks" type="list-view" x="0" y="0" w="300" h="200">
+    <item title="夜曲" subtitle="周杰伦"/>
+    <item title="晴天" subtitle="周杰伦" current="true"/>
+  </widget>
+</layout></layouts>"#,
+    )
+    .expect("parses");
+    let mut ui = ui_with_registry();
+    let mut host = TestHost;
+    ui.apply_layout(&document, &palette(), Size::new(400.0, 300.0), &mut host)
+        .expect("applies");
+    assert_eq!(
+        ui.with_widget::<ListView<&'static str>, _>(WidgetId::new("tracks"), |list| list
+            .rows()
+            .len()),
+        Some(2),
+        "the file's <item> children seeded the created list"
+    );
+}
+
+#[test]
+fn a_reload_adds_removes_and_replaces_a_created_data_widget() {
+    let first = LayoutDocument::parse(
+        r#"<layouts version="1"><layout id="base">
+  <widget id="tracks" type="list-view" x="0" y="0" w="300" h="200">
+    <item title="A"/>
+    <item title="B"/>
+  </widget>
+</layout></layouts>"#,
+    )
+    .expect("parses");
+    let mut ui = ui_with_registry();
+    let mut host = TestHost;
+    let palette = palette();
+    ui.apply_layout(&first, &palette, Size::new(400.0, 300.0), &mut host)
+        .expect("applies");
+    assert_eq!(
+        ui.with_widget::<ListView<&'static str>, _>(WidgetId::new("tracks"), |list| list
+            .rows()
+            .len()),
+        Some(2)
+    );
+
+    // Reload: replace the list with a table and add a label.
+    let second = LayoutDocument::parse(
+        r#"<layouts version="1"><layout id="base">
+  <widget id="tracks" type="table" x="0" y="0" w="300" h="200"/>
+  <widget id="note" type="label" x="0" y="210" w="100" h="20" label="新"/>
+</layout></layouts>"#,
+    )
+    .expect("parses");
+    ui.apply_layout(&second, &palette, Size::new(400.0, 300.0), &mut host)
+        .expect("reloads");
+    assert!(ui.contains(WidgetId::new("tracks")));
+    assert!(ui.contains(WidgetId::new("note")));
+    assert!(
+        ui.with_widget::<Table<&'static str>, _>(WidgetId::new("tracks"), |_| ()).is_some(),
+        "the id now holds a Table"
+    );
+    assert!(
+        ui.with_widget::<ListView<&'static str>, _>(WidgetId::new("tracks"), |_| ()).is_none(),
+        "the old ListView was removed"
+    );
+
+    // Reload: drop the table, keep the label.
+    let third = LayoutDocument::parse(
+        r#"<layouts version="1"><layout id="base">
+  <widget id="note" type="label" x="0" y="210" w="100" h="20" label="留"/>
+</layout></layouts>"#,
+    )
+    .expect("parses");
+    ui.apply_layout(&third, &palette, Size::new(400.0, 300.0), &mut host)
+        .expect("reloads");
+    assert!(!ui.contains(WidgetId::new("tracks")));
+    assert!(ui.contains(WidgetId::new("note")));
+}
+
+#[test]
+fn an_interactive_data_widget_without_a_command_stays_atomic() {
+    let document = LayoutDocument::parse(
+        r#"<layouts version="1"><layout id="base">
+  <widget id="pick" type="combo-box" x="0" y="0" w="120" h="32"/>
+  <widget id="keep" type="label" x="0" y="40" w="80" h="20" label="keep"/>
+</layout></layouts>"#,
+    )
+    .expect("parses");
+    let mut ui = ui_with_registry();
+    let mut host = TestHost;
+    let failure = ui
+        .apply_layout(&document, &palette(), Size::new(400.0, 300.0), &mut host)
+        .expect_err("combo-box needs a command");
+    assert_eq!(
+        failure.first().map(|item| item.code),
+        Some("xml.command.missing")
+    );
+    assert!(!ui.contains(WidgetId::new("pick")));
+    assert!(!ui.contains(WidgetId::new("keep")), "atomic: nothing created");
+    assert!(ui.installed_layout().is_none());
 }

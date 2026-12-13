@@ -269,11 +269,12 @@ widgets exist without useful rectangles. Nothing visible changes until
 ### 2b. Optional — let the document create a widget
 
 Install a `WidgetRegistry` to let `type="…"` entries create widgets whose ids
-do not exist yet. The standard registry knows twelve types (`label`, `button`,
-`toggle`, `slider`, `progress`, `icon`, `badge`, `card`, `divider`, `kbd`,
-`avatar`, `spinner`); a third-party widget registers its own type name from
-Rust. Interactive types need a `command`, which the application maps to its
-message:
+do not exist yet. The standard registry knows all 62 documented widgets
+(`label`, `button`, `list-view`, `table`, `menu-bar`, …; see
+`creation::STANDARD_TYPES`); a third-party widget registers its own type name
+from Rust. `Ui::with_standard_registry()` installs the standard set in one call.
+Interactive types need a `command`, which the application maps to its message —
+a closure or a `CommandTable` kept as data:
 
 ```rust
 use bamboo_native_ui::creation::WidgetRegistry;
@@ -288,6 +289,9 @@ registry.set_commands(|id| match id {
 // Installed on the Ui; every apply consults it for missing ids.
 ui.set_widget_registry(registry);
 ```
+
+The same mapping can be plain data: `CommandTable::new().with(101, Msg::Greet)`
+implements `CommandMap`, so `set_commands` takes it directly.
 
 Add the created entries to the document (no matching `ui.add` in Rust):
 
@@ -306,8 +310,8 @@ Add the created entries to the document (no matching `ui.add` in Rust):
 On a reload, a created id that the new file still declares keeps running; one
 that disappears is removed; changing its `type`, `command` or `parent`
 replaces it. Created widgets are owned by the document and `clear_layout`
-removes them. Other built-in widgets and your own `Widget<M>` types still need
-a Rust factory — a `type` name only creates what the registry knows.
+removes them. Your own `Widget<M>` types still need a Rust factory — a `type`
+name only creates what the registry knows — but every built-in now has one.
 
 The registry is consulted only for a `type` entry whose id does not exist yet;
 the widgets from step 2 are never replaced. `command` is a plain number, and

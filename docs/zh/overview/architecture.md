@@ -58,9 +58,7 @@
 `platform/linux`（`x11rb`、软件画板与 cosmic-text）实现同一套
 `Host`/`WindowHandle` 接口。`windows` 与 X11/D-Bus（`x11rb`、`zbus`）crate 都是
 按目标引入的依赖；`Painter`/`Canvas` 之上的内容保持可移植，这正是控件测试
-可以在没有窗口的情况下运行的原因。原生菜单、对话框、托盘、UI Automation 与
-IME 仍仅限 Windows；在 Linux 上对应的 `WindowHandle` 方法是有文档的空桩
-（见[平台支持](../guides/platform-support.md)）。
+可以在没有窗口的情况下运行的原因。原生菜单、对话框、托盘与 IME 在两端都已实现（Linux 为无 GTK 实现）；UI Automation 仅限 Windows，Linux 改为提供 AT-SPI，另有少数 Windows 专属 `WindowHandle` 调用是有文档的空桩（见[平台支持](../guides/platform-support.md)）。
 
 ## 消息流程
 
@@ -100,7 +98,7 @@ IME 仍仅限 Windows；在 Linux 上对应的 `WindowHandle` 方法是有文档
 
 ## XML 布局的定位
 
-`.buixml` 主要是一种**皮肤**：文档为 Rust 侧已经创建的控件 id 分配矩形、属性覆盖、样式令牌和内容初始值。它不能删除、重排或重新挂接这些被寻址的控件。`type="..."` 条目也可以通过已安装的 `WidgetRegistry` *创建*控件（12 种标准类型；第三方类型从 Rust 注册）；创建的控件归文档所有，因此重新加载会移除新文档不再声明的控件。XML 永远不绑定事件处理器。
+`.buixml` 主要是一种**皮肤**：文档为 Rust 侧已经创建的控件 id 分配矩形、属性覆盖、样式令牌和内容初始值。它不能删除、重排或重新挂接这些被寻址的控件。`type="..."` 条目也可以通过已安装的 `WidgetRegistry` *创建*全部 62 个内建控件（`Ui::with_standard_registry()` 装上完整标准集合；第三方类型从 Rust 注册）；创建的控件归文档所有，因此重新加载会移除新文档不再声明的控件。XML 永远不绑定事件处理器。
 两种消费模式共享同一个 schema：
 
 - **动态**（`feature = "layout-xml"`）。应用读取文件，调用 `LayoutDocument::parse`，然后调用 `ui.apply_layout(&document, &palette, size, window)`。这是开发中使用的热重载路径。

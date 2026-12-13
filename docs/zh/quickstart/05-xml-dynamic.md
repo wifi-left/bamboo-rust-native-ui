@@ -256,11 +256,11 @@ XML 是声明式的：它描述控件坐在*哪里*、*长什么样*，却不能
 ### 2b. 可选 —— 让文档创建控件
 
 安装一个 `WidgetRegistry`，让 `type="…"` 条目创建 id
-尚不存在的控件。标准注册表知道十二种类型（`label`、`button`、
-`toggle`、`slider`、`progress`、`icon`、`badge`、`card`、`divider`、`kbd`、
-`avatar`、`spinner`）；第三方控件从 Rust 注册自己的类型名。
-交互式类型需要一个 `command`，应用将其映射到自己的
-消息：
+尚不存在的控件。标准注册表知道全部 62 个文档化控件（`label`、`button`、
+`list-view`、`table`、`menu-bar` 等；见 `creation::STANDARD_TYPES`）；第三方控件从
+Rust 注册自己的类型名。`Ui::with_standard_registry()` 可一次性装上标准集合。
+交互式类型需要一个 `command`，应用将其映射到自己的消息 —— 闭包或作为数据保存的
+`CommandTable`：
 
 ```rust
 use bamboo_native_ui::creation::WidgetRegistry;

@@ -45,15 +45,46 @@ impl<M> WidgetRegistry<M> {
 ```
 
 `new()` 是空的：此时文档中的 `type` 条目会变成 `xml.type.unknown`。`register` 会替换同名
-工厂。`standard()` 安装 `STANDARD_TYPES` 中的十二个内置项；`toggle` 和 `slider` 在每次
-变化时都会报告其命令，因此 `standard()` 要求 `M: Clone`。
+工厂。`standard()` 安装 `STANDARD_TYPES` 中的全部 62 个文档化控件；值上报控件（`toggle`、
+`slider`，以及任何在每次回调时产出同一消息的创建型控件）在每次变化时都会报告其命令，因此
+`standard()` 要求 `M: Clone`。
 
 ```rust
 pub const STANDARD_TYPES: &[&str] = &[
-    "label", "button", "toggle", "slider", "progress", "icon", "badge",
-    "card", "divider", "kbd", "avatar", "spinner",
+    // 文本与内容
+    "label", "icon", "badge", "divider", "avatar", "kbd",
+    "copyable-text", "marquee-text", "rich-text",
+    // 输入
+    "checkbox", "radio-button", "radio-group", "search-box", "text-edit",
+    "number-input", "combo-box", "multi-select-list",
+    // 控件
+    "button", "toggle", "segmented", "tabs", "slider", "progress", "pager",
+    "color-swatch",
+    // 选择器
+    "color-picker", "date-picker", "time-picker",
+    // 数据
+    "sparkline", "gauge", "rating-stars", "list-view", "table", "tree-view",
+    "property-grid",
+    // 导航
+    "accordion", "breadcrumb", "nav-rail", "splitter",
+    // 反馈
+    "spinner", "progress-ring", "banner", "tooltip-card", "scrim", "toast",
+    // 展示
+    "card", "group-box", "stat-card", "empty-state", "section-title",
+    // 播放器
+    "waveform-seek-bar", "playback-transport", "cover-wall", "playlist-view",
+    // 框架部件
+    "menu-bar", "menu-button", "split-button", "toolbar", "status-bar", "ribbon",
+    // 浮层与自定义
+    "popover", "custom-widget",
 ];
 ```
+
+`progress` 是 `ProgressBar` 的规范名（沿用 M7.7）。文档无法表达的构造期状态取默认值：
+创建的单选组没有选项，数字输入范围为 `0..=100`，评分星显示五颗，折叠面板没有分区。
+数据容器（`list-view`、`table`、`tree-view`、`playlist-view`、`cover-wall`、
+`property-grid` 等）随后由条目的子列表（`<item>`、`<row>`、`<node>`、`<track>`、
+`<cover>` 等）种子化。
 
 ### `Factory`、`WidgetSpec`、`FactoryCtx`
 
@@ -114,6 +145,23 @@ impl FactoryError {
 普通闭包就是一个 `CommandMap`，因此 `set_commands(|id| …)` 是常用形式。一个命令 id 映射到
 一个消息值。
 
+`CommandTable<M>` 把同一映射保存为普通数据，可以从文件加载或循环构建，而不必写成 `match`：
+
+```rust
+pub struct CommandTable<M> { /* private */ }
+
+impl<M> CommandTable<M> {
+    pub fn new() -> Self;
+    pub fn insert(&mut self, command: u32, message: M) -> &mut Self;
+    pub fn with(self, command: u32, message: M) -> Self;
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+}
+
+impl<M: Clone> CommandMap<M> for CommandTable<M> { /* … */ }
+impl<M: Clone> FromIterator<(u32, M)> for CommandTable<M> { /* … */ }
+```
+
 ### 安装到容器上
 
 ```rust
@@ -123,7 +171,14 @@ impl<M> Ui<M> {
     pub fn widget_registry_mut(&mut self) -> Option<&mut WidgetRegistry<M>>;
     pub fn clear_widget_registry(&mut self);
 }
+
+impl<M: Clone + 'static> Ui<M> {
+    pub fn with_standard_registry() -> Self;
+}
 ```
+
+`Ui::with_standard_registry()` 是一次性 opt-in：等价于 `Ui::new()` 加一个标准注册表，
+因此 `Ui::new()` 本身不要求 `M: Clone`，也仍不安装注册表。
 
 替换注册表会影响下一次应用；屏幕上已有的控件会保留，直到重载移除它们。
 
@@ -195,9 +250,12 @@ registry.register("x-meter", |spec, _ctx| {
 ## 说明与限制
 
 - 被创建的控件属于内容：其皮肤数据和内容在 generation 变化时写入，而非在调整尺寸时。
-- 交互式标准类型需要命令表和 `command` 值；缺少任一者时工厂返回
-  `FactoryError::Missing("command")`（`xml.command.missing`）。
-- 对于仅点击的控件，`M` 无需为 `Clone`。只有 `toggle` 和 `slider` 需要它（它们的回调在
+- 交互式类型需要命令表和 `command` 值；缺少任一者时工厂返回
+  `FactoryError::Missing("command")`（`xml.command.missing`，原子失败）。这覆盖 `button`、
+  `checkbox`、`tabs`、`combo-box`、`menu-bar` 以及所有构造器需要 `M` 回调的类型。
+- 回调可选的容器（`list-view`、`table`、`tree-view`、`property-grid`、`playlist-view`、
+  `cover-wall`、`popover`）先惰性构建，可在创建后再绑定；其子列表负责种子化。
+- 对于仅点击的控件，`M` 无需为 `Clone`。只有值上报类型需要它（它们的回调在
   每次变化时产生相同的消息；可通过类型化访问器读回状态）。
 - 在一个变体中为某 id 声明 `type` 的文档，必须在每个变体中都声明它，且类型/命令相同
   （`xml.type.conflict`）。
