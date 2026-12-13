@@ -1624,6 +1624,39 @@ impl raw_window_handle::HasDisplayHandle for WindowHandle<'_> {
 
 const EVDEV_ESC: u32 = 1;
 
+/// US-layout letter index (`a` = 0) for an evdev keycode.
+const fn letter_index(code: u32) -> Option<u8> {
+    Some(match code {
+        16 => 16, // q
+        17 => 22, // w
+        18 => 4,  // e
+        19 => 17, // r
+        20 => 19, // t
+        21 => 24, // y
+        22 => 20, // u
+        23 => 8,  // i
+        24 => 14, // o
+        25 => 15, // p
+        30 => 0,  // a
+        31 => 18, // s
+        32 => 3,  // d
+        33 => 5,  // f
+        34 => 6,  // g
+        35 => 7,  // h
+        36 => 9,  // j
+        37 => 10, // k
+        38 => 11, // l
+        44 => 25, // z
+        45 => 23, // x
+        46 => 2,  // c
+        47 => 21, // v
+        48 => 1,  // b
+        49 => 13, // n
+        50 => 12, // m
+        _ => return None,
+    })
+}
+
 fn key_code(code: u32) -> Option<KeyCode> {
     Some(match code {
         14 => KeyCode::Backspace,
@@ -1645,70 +1678,59 @@ fn key_code(code: u32) -> Option<KeyCode> {
         87 => KeyCode::Function(11),
         88 => KeyCode::Function(12),
         2..=11 => KeyCode::Digit((code - 2) as u8),
-        16 => KeyCode::Letter(16),
-        17 => KeyCode::Letter(22),
-        18 => KeyCode::Letter(4),
-        19 => KeyCode::Letter(17),
-        20 => KeyCode::Letter(19),
-        21 => KeyCode::Letter(20),
-        22 => KeyCode::Letter(24),
-        23 => KeyCode::Letter(21),
-        24 => KeyCode::Letter(8),
-        25 => KeyCode::Letter(15),
-        30 => KeyCode::Letter(0),
-        31 => KeyCode::Letter(18),
-        32 => KeyCode::Letter(2),
-        33 => KeyCode::Letter(3),
-        34 => KeyCode::Letter(5),
-        35 => KeyCode::Letter(6),
-        36 => KeyCode::Letter(7),
-        37 => KeyCode::Letter(9),
-        38 => KeyCode::Letter(10),
-        44 => KeyCode::Letter(25),
-        45 => KeyCode::Letter(23),
-        46 => KeyCode::Letter(2),
-        47 => KeyCode::Letter(21),
-        48 => KeyCode::Letter(1),
-        49 => KeyCode::Letter(13),
-        50 => KeyCode::Letter(12),
-        _ => return None,
+        // The US punctuation keys keep their Windows OEM virtual-key codes so
+        // shortcuts written against them work on every backend.
+        12 => KeyCode::Other(0xBD),
+        13 => KeyCode::Other(0xBB),
+        26 => KeyCode::Other(0xDB),
+        27 => KeyCode::Other(0xDD),
+        39 => KeyCode::Other(0xBA),
+        40 => KeyCode::Other(0xDE),
+        41 => KeyCode::Other(0xC0),
+        43 => KeyCode::Other(0xDC),
+        51 => KeyCode::Other(0xBC),
+        52 => KeyCode::Other(0xBE),
+        53 => KeyCode::Other(0xBF),
+        _ => return letter_index(code).map(KeyCode::Letter),
     })
 }
 
 fn char_for(code: u32, shift: bool) -> Option<char> {
-    let letter = |index: u8| {
-        let base = b'a' + index;
-        Some(if shift {
-            (base - 32) as char
-        } else {
-            base as char
-        })
-    };
+    let pair = |plain: char, shifted: char| Some(if shift { shifted } else { plain });
     match code {
         57 => Some(' '),
         2..=11 => {
-            let digit = b'1' + (code - 2) as u8;
-            if shift {
-                const SYMBOLS: [char; 10] = ['!', '@', '#', '$', '%', '^', '&', '*', '(', ')'];
-                Some(SYMBOLS[(code - 2) as usize])
+            const PLAIN: [char; 10] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
+            const SHIFTED: [char; 10] = ['!', '@', '#', '$', '%', '^', '&', '*', '(', ')'];
+            Some(if shift {
+                SHIFTED[(code - 2) as usize]
             } else {
-                Some((if digit == b':' { b'0' } else { digit }) as char)
-            }
+                PLAIN[(code - 2) as usize]
+            })
         }
-        16..=25 => letter((code - 16) as u8),
-        30..=38 => letter((code - 30) as u8),
-        44..=50 => match code {
-            44 => letter(25),
-            45 => letter(23),
-            46 => letter(2),
-            47 => letter(21),
-            48 => letter(1),
-            49 => letter(13),
-            50 => letter(12),
-            _ => None,
-        },
-        _ => None,
+        12 => pair('-', '_'),
+        13 => pair('=', '+'),
+        26 => pair('[', '{'),
+        27 => pair(']', '}'),
+        39 => pair(';', ':'),
+        40 => pair('\'', '"'),
+        41 => pair('`', '~'),
+        43 => pair('\\', '|'),
+        51 => pair(',', '<'),
+        52 => pair('.', '>'),
+        53 => pair('/', '?'),
+        _ => letter_index(code).map(|index| {
+            let base = b'a' + index;
+            (if shift { base - 32 } else { base }) as char
+        }),
     }
+}
+
+/// Map a `wl_keyboard.key` wire code (the evdev code plus 8, per the
+/// protocol) to the UI key and the character it produces.
+fn wire_key(wire: u32, shift: bool) -> Option<(KeyCode, Option<char>)> {
+    let code = wire.checked_sub(8)?;
+    Some((key_code(code)?, char_for(code, shift)))
 }
 
 fn modifiers(state: &WindowState) -> PointerModifiers {
@@ -1894,6 +1916,28 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
             wl_keyboard::Event::Modifiers {
                 mods_depressed, ..
             } => state.modifiers = mods_depressed,
+            wl_keyboard::Event::Enter { surface, .. } => {
+                // A menu popup holds the keyboard grab while it is open; the
+                // window itself is still the active one, so only the main
+                // surface gaining the keyboard is a focus gain.
+                let main = state.surface.as_ref() == Some(&surface);
+                if main && !state.active {
+                    state.active = true;
+                    state.dispatch(UiEvent::Focus(true));
+                    let _ = state.with_host(|host, window| host.activated(true, window));
+                }
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                // The main surface loses the keyboard to its own popup when a
+                // menu opens; that is not a window focus loss.
+                let main = state.surface.as_ref() == Some(&surface);
+                if main && !state.menus_open() && state.active {
+                    state.active = false;
+                    state.modifiers = 0;
+                    state.dispatch(UiEvent::Focus(false));
+                    let _ = state.with_host(|host, window| host.activated(false, window));
+                }
+            }
             wl_keyboard::Event::Key {
                 serial,
                 key,
@@ -1901,14 +1945,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                 ..
             } => {
                 state.last_serial = serial;
-                let Some(code) = key_code(key) else {
-                    return;
-                };
                 let (ctrl, shift, alt) = (
                     state.modifiers & 4 != 0,
                     state.modifiers & 1 != 0,
                     state.modifiers & 8 != 0,
                 );
+                let Some((code, ch)) = wire_key(key, shift) else {
+                    return;
+                };
                 let vk = code.to_vk().unwrap_or(0);
                 let event = KeyEvent {
                     code,
@@ -1921,15 +1965,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                 match key_state {
                     WEnum::Value(wl_keyboard::KeyState::Pressed) => {
                         if state.menus_open() {
-                            state.menu_key(code, char_for(key, shift), _qh);
-                            return;
-                        }
-                        if code == KeyCode::Escape {
-                            state.request_close();
+                            state.menu_key(code, ch, _qh);
                             return;
                         }
                         state.dispatch(UiEvent::Key(event));
-                        if let Some(ch) = char_for(key, shift) {
+                        if let Some(ch) = ch {
                             if !ctrl && !alt {
                                 state.dispatch(UiEvent::Char(ch));
                             }
@@ -2515,7 +2555,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         running: true,
         started: false,
         loaded: false,
-        active: true,
+        active: false,
         visible: false,
         visual: WindowVisualState::Normal,
         title: builder.title.clone(),
@@ -2640,4 +2680,103 @@ fn create_window(
     state.xdg_surface = Some(xdg_surface);
     state.toplevel = Some(toplevel);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_keycodes_are_offset_by_eight() {
+        for (evdev, key) in [
+            (1, KeyCode::Escape),
+            (14, KeyCode::Backspace),
+            (15, KeyCode::Tab),
+            (28, KeyCode::Enter),
+            (57, KeyCode::Space),
+            (102, KeyCode::Home),
+            (103, KeyCode::Up),
+            (104, KeyCode::PageUp),
+            (105, KeyCode::Left),
+            (106, KeyCode::Right),
+            (107, KeyCode::End),
+            (108, KeyCode::Down),
+            (109, KeyCode::PageDown),
+            (110, KeyCode::Insert),
+            (111, KeyCode::Delete),
+        ] {
+            assert_eq!(
+                wire_key(evdev + 8, false).map(|(code, _)| code),
+                Some(key),
+                "evdev {evdev}"
+            );
+        }
+    }
+
+    #[test]
+    fn us_letters_round_trip() {
+        // evdev keycode and the letter index (`a` = 0) it produces.
+        const LETTERS: [(u32, u8); 26] = [
+            (30, 0),  // a
+            (48, 1),  // b
+            (46, 2),  // c
+            (32, 3),  // d
+            (18, 4),  // e
+            (33, 5),  // f
+            (34, 6),  // g
+            (35, 7),  // h
+            (23, 8),  // i
+            (36, 9),  // j
+            (37, 10), // k
+            (38, 11), // l
+            (50, 12), // m
+            (49, 13), // n
+            (24, 14), // o
+            (25, 15), // p
+            (16, 16), // q
+            (19, 17), // r
+            (31, 18), // s
+            (20, 19), // t
+            (22, 20), // u
+            (47, 21), // v
+            (17, 22), // w
+            (45, 23), // x
+            (21, 24), // y
+            (44, 25), // z
+        ];
+        for (evdev, index) in LETTERS {
+            let lower = (b'a' + index) as char;
+            assert_eq!(
+                wire_key(evdev + 8, false),
+                Some((KeyCode::Letter(index), Some(lower))),
+                "evdev {evdev}"
+            );
+            assert_eq!(
+                wire_key(evdev + 8, true),
+                Some((KeyCode::Letter(index), Some(lower.to_ascii_uppercase()))),
+                "evdev {evdev} with shift"
+            );
+        }
+    }
+
+    #[test]
+    fn digits_punctuation_and_space_type_their_characters() {
+        assert_eq!(wire_key(2 + 8, false), Some((KeyCode::Digit(0), Some('1'))));
+        assert_eq!(wire_key(2 + 8, true), Some((KeyCode::Digit(0), Some('!'))));
+        assert_eq!(wire_key(11 + 8, false), Some((KeyCode::Digit(9), Some('0'))));
+        assert_eq!(wire_key(11 + 8, true), Some((KeyCode::Digit(9), Some(')'))));
+        assert_eq!(wire_key(57 + 8, false), Some((KeyCode::Space, Some(' '))));
+        assert_eq!(wire_key(12 + 8, false), Some((KeyCode::Other(0xBD), Some('-'))));
+        assert_eq!(wire_key(12 + 8, true), Some((KeyCode::Other(0xBD), Some('_'))));
+        assert_eq!(wire_key(53 + 8, false), Some((KeyCode::Other(0xBF), Some('/'))));
+        assert_eq!(wire_key(53 + 8, true), Some((KeyCode::Other(0xBF), Some('?'))));
+    }
+
+    #[test]
+    fn unmapped_and_underflow_keys_are_ignored() {
+        // Modifier keys are tracked by the `modifiers` event, not dispatched.
+        assert_eq!(wire_key(42 + 8, false), None);
+        // A code below the wire offset cannot be an evdev key.
+        assert_eq!(wire_key(7, false), None);
+    }
 }
