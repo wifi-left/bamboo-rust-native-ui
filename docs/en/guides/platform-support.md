@@ -155,9 +155,18 @@ connects through `DISPLAY=127.0.0.1:98` because `x11rb` does not connect to the
 abstract local socket that some `xvfb-run` versions create. For a manual look,
 run the showcase directly under WSLg (`DISPLAY=:0`).
 
+The opt-in Wayland host builds with `--features wayland`; CI compiles it
+without running a compositor. `bash scripts/wayland-smoke.sh` (after
+`cargo build -p bamboo-native-ui-showcase --features wayland`) starts sway with
+the headless backend on a private runtime dir, drives the showcase through
+`showcase --wayland-inject` — one persistent virtual keyboard and pointer, so
+clicks, typing and press-move-release drags survive between commands — captures
+frames with `grim` and asserts that each step repainted. WSLg's Weston remains
+the manual check for the real RDP input path.
+
 `.github/workflows/ci.yml` runs both jobs: `windows-latest` builds, tests and
-opens the showcase (startup smoke); `ubuntu-latest` builds, tests and runs the
-TCP-Xvfb smoke. There are no GPU tests in M8.
+opens the showcase (startup smoke); `ubuntu-latest` builds, tests, compiles the
+opt-in Wayland host and runs the TCP-Xvfb smoke. There are no GPU tests in M8.
 
 ## What is planned
 
@@ -196,7 +205,8 @@ surface is either a D-Bus protocol or painted by the framework itself:
   dispatched locally in order. The Wayland host will use
   `zwp_text_input_v3`, which the compositor forwards to IBus.
 - **Wayland host** — opt-in, `--features wayland`: a working `xdg_toplevel`
-  over `wl_shm`, `wl_seat` keyboard/pointer/wheel input, output scale, and
+  over a double-buffered `wl_shm` surface, `wl_seat` keyboard/pointer/wheel
+  input, output scale, and
   client-side decorations (title bar, close button, drag; server-side when the
   compositor offers `xdg-decoration`). Popup menus use `xdg_popup` with the
   shared menu layout and painting, including nested submenus and viewport

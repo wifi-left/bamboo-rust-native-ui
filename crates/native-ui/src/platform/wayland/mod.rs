@@ -224,6 +224,15 @@ impl Drop for Mapped {
     }
 }
 
+/// One shm back buffer of the toplevel. Two are kept so the compositor can
+/// still read one while the next frame is painted into the other; `busy`
+/// clears when the compositor sends `wl_buffer.release`.
+struct Frame {
+    buffer: wl_buffer::WlBuffer,
+    mapped: Mapped,
+    busy: bool,
+}
+
 fn create_shm_file(size: usize) -> io::Result<std::fs::File> {
     let name = std::ffi::CString::new("bamboo-wayland").expect("no nul");
     let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
@@ -308,10 +317,8 @@ struct WindowState {
     menu_deadline: Option<Instant>,
     type_ahead: TypeAhead,
     output_size: Size,
-    pool: Option<wl_shm_pool::WlShmPool>,
-    buffer: Option<wl_buffer::WlBuffer>,
-    mapped: Option<Mapped>,
-    buffer_busy: bool,
+    buffers: [Option<Frame>; 2],
+    last_frame: Option<usize>,
 
     scale: f32,
     dpi: f32,
@@ -408,65 +415,68 @@ impl WindowState {
         } else {
             (TITLE_H * self.scale).round().max(0.0) as u16
         };
-        if self.buffer.is_some()
-            && self.pixels_w == width
+        if self.pixels_w == width
             && self.pixels_h == height
             && self.title_px == title_px
+            && self.buffers.iter().all(Option::is_some)
         {
             return Ok(());
         }
 
-        if let Some(buffer) = self.buffer.take() {
-            buffer.destroy();
+        for slot in self.buffers.iter_mut() {
+            if let Some(frame) = slot.take() {
+                frame.buffer.destroy();
+            }
         }
-        self.pool = None;
-        self.mapped = None;
+        self.last_frame = None;
 
+        let shm = self
+            .shm
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no wl_shm"))?;
         let len = width as usize * height as usize * 4;
-        let file = create_shm_file(len)?;
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
+        for slot in self.buffers.iter_mut() {
+            let file = create_shm_file(len)?;
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            let mapped = Mapped {
+                ptr: ptr.cast(),
                 len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
+                file,
+            };
+            let pool = shm.create_pool(mapped.file.as_fd(), len as i32, qh, ());
+            let buffer = pool.create_buffer(
                 0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+                width as i32,
+                height as i32,
+                width as i32 * 4,
+                wl_shm::Format::Argb8888,
+                qh,
+                (),
+            );
+            // The pool may be destroyed once its buffers exist.
+            pool.destroy();
+            *slot = Some(Frame {
+                buffer,
+                mapped,
+                busy: false,
+            });
         }
-        self.mapped = Some(Mapped {
-            ptr: ptr.cast(),
-            len,
-            file,
-        });
-
-        let pool = {
-            let shm = self
-                .shm
-                .as_ref()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no wl_shm"))?;
-            let file = &self.mapped.as_ref().expect("mapped").file;
-            shm.create_pool(file.as_fd(), len as i32, qh, ())
-        };
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            width as i32 * 4,
-            wl_shm::Format::Argb8888,
-            qh,
-            (),
-        );
-        self.pool = Some(pool);
-        self.buffer = Some(buffer);
         self.pixels_w = width;
         self.pixels_h = height;
         self.title_px = title_px;
         self.total = Size::new(lw as f32, lh as f32);
-        self.buffer_busy = false;
 
         // The application lays out the content area below the title bar.
         let content_px = (height as usize).saturating_sub(title_px as usize).max(1);
@@ -481,10 +491,12 @@ impl WindowState {
     }
 
     fn paint(&mut self) -> io::Result<()> {
-        if self.dirty.is_empty() || self.buffer_busy {
+        if self.dirty.is_empty() {
             return Ok(());
         }
-        let Some(buffer) = self.buffer.as_ref() else {
+        let Some(index) = (0..self.buffers.len())
+            .find(|&index| self.buffers[index].as_ref().is_some_and(|frame| !frame.busy))
+        else {
             return Ok(());
         };
         let dirty = std::mem::take(&mut self.dirty);
@@ -494,10 +506,25 @@ impl WindowState {
         if width == 0 || height == 0 || height <= title_px {
             return Ok(());
         }
-        let (ptr, len) = match self.mapped.as_ref() {
-            Some(mapped) => (mapped.ptr, mapped.len),
-            None => return Ok(()),
+        let Some((ptr, len, buffer)) = self.buffers[index]
+            .as_ref()
+            .map(|frame| (frame.mapped.ptr, frame.mapped.len, frame.buffer.clone()))
+        else {
+            return Ok(());
         };
+        // A fresh back buffer does not hold the last presented pixels yet:
+        // copy them over, then paint the damage on top.
+        if let Some(last) = self.last_frame.filter(|&last| last != index) {
+            if let Some(source) = self.buffers[last].as_ref() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source.mapped.ptr,
+                        ptr,
+                        len.min(source.mapped.len),
+                    );
+                }
+            }
+        }
         let stride = width * 4;
         let content_h = height - title_px;
 
@@ -537,10 +564,13 @@ impl WindowState {
         }
 
         if let Some(surface) = self.surface.as_ref() {
-            surface.attach(Some(buffer), 0, 0);
+            surface.attach(Some(&buffer), 0, 0);
             surface.damage_buffer(0, 0, width as i32, height as i32);
             surface.commit();
-            self.buffer_busy = true;
+            if let Some(frame) = self.buffers[index].as_mut() {
+                frame.busy = true;
+            }
+            self.last_frame = Some(index);
         }
         if !self.loaded {
             self.loaded = true;
@@ -1840,14 +1870,20 @@ impl Dispatch<wl_shm_pool::WlShmPool, ()> for WindowState {
 impl Dispatch<wl_buffer::WlBuffer, ()> for WindowState {
     fn event(
         state: &mut Self,
-        _proxy: &wl_buffer::WlBuffer,
+        buffer: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
-            state.buffer_busy = false;
+            for slot in state.buffers.iter_mut() {
+                if let Some(frame) = slot
+                    && frame.buffer == *buffer
+                {
+                    frame.busy = false;
+                }
+            }
         }
     }
 }
@@ -2536,10 +2572,8 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         menu_deadline: None,
         type_ahead: TypeAhead::default(),
         output_size: Size::new(1280.0, 800.0),
-        pool: None,
-        buffer: None,
-        mapped: None,
-        buffer_busy: false,
+        buffers: [None, None],
+        last_frame: None,
         scale: 1.0,
         dpi: 96.0,
         size: builder.size,

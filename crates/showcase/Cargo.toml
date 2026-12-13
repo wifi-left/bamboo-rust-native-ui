@@ -24,10 +24,29 @@ m7 = [
     "bamboo-native-ui/theme-xml",
 ]
 # P5k: run the showcase on the Wayland host (Linux) instead of X11.
-wayland = ["bamboo-native-ui/wayland"]
+wayland = [
+    "bamboo-native-ui/wayland",
+    "dep:wayland-client",
+    "dep:wayland-backend",
+    "dep:wayland-protocols-wlr",
+    "dep:wayland-scanner",
+]
 
 [dependencies]
 bamboo-native-ui = { path = "../native-ui" }
+
+# P5k: the hidden `--wayland-inject` test tool holds one virtual keyboard and
+# pointer for the whole session, so pointer focus and drags survive between
+# commands (`wtype`/`wlrctl` destroy their device per invocation).
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = { version = "0.31", optional = true }
+# The generated bindings name `wayland_backend` directly.
+wayland-backend = { version = "0.3", optional = true }
+wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
+# Generates the virtual-keyboard binding from the vendored wlroots XML; the
+# wlr crate covers the pointer but not the keyboard.
+wayland-scanner = { version = "0.31", optional = true }
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # Client-side UI Automation probe for `--a11y-dump` (test tooling only).

@@ -61,11 +61,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config xvfb fonts-noto-cjk dbus
+            build-essential pkg-config xvfb fonts-noto-cjk dbus libwayland-dev
       - name: Build (0 warnings)
         run: cargo build --workspace
       - name: Build without default features
         run: cargo build -p bamboo-native-ui --no-default-features
+      # P5k: the opt-in Wayland host and its headless smoke tool. No compositor
+      # is needed to compile; the scripted sway smoke stays a local/WSL check.
+      - name: Build the Wayland host
+        run: |
+          cargo build -p bamboo-native-ui --features wayland
+          cargo build -p bamboo-native-ui-showcase --features wayland
       # `dbus-run-session` gives the notification tests a private session bus
       # with no notification daemon, where the mock service owns the name.
       - name: Test

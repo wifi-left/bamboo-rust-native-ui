@@ -20,7 +20,21 @@ mod native;
 #[cfg(not(windows))]
 mod linux;
 
+// P5k: the hidden `--wayland-inject` test tool (headless Wayland smoke).
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+mod inject;
+
 fn main() -> std::process::ExitCode {
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    if std::env::args().any(|arg| arg == "--wayland-inject") {
+        return match inject::run() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("wayland-inject: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     #[cfg(windows)]
     {
         native::run()

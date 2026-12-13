@@ -139,9 +139,16 @@ bash scripts/linux-smoke.sh      # 启动 TCP Xvfb 并运行 --self-test
 `x11rb` 不会连接某些 `xvfb-run` 版本创建的抽象本地 socket。若要手动查看，
 可直接在 WSLg 下运行 showcase（`DISPLAY=:0`）。
 
+Wayland 宿主用 `--features wayland` 构建，CI 只编译、不跑合成器。
+`bash scripts/wayland-smoke.sh`（先执行
+`cargo build -p bamboo-native-ui-showcase --features wayland`）在私有运行时目录里
+以 headless 后端启动 sway，用 `showcase --wayland-inject` 驱动 showcase——一个
+常驻虚拟键盘和指针，让点击、输入和按住-移动-释放的拖拽跨命令保留——再用 `grim`
+截帧并断言每一步都重绘。WSLg 的 Weston 仍是真实 RDP 输入路径的手动检查。
+
 `.github/workflows/ci.yml` 运行两个任务：`windows-latest` 构建、测试并正常启动
-showcase（启动冒烟）；`ubuntu-latest` 构建、测试并运行 TCP-Xvfb 冒烟。
-M8 不跑 GPU 测试。
+showcase（启动冒烟）；`ubuntu-latest` 构建、测试、编译选择性启用的 Wayland
+宿主并运行 TCP-Xvfb 冒烟。M8 不跑 GPU 测试。
 
 ## 后续计划
 
@@ -170,7 +177,7 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
 - **IME** — X11 已完成：直接做 IBus D-Bus 客户端（与 GTK、Qt 的 IBus 模块是同一
   协议；只覆盖 IBus 引擎，即 Ubuntu 默认）。Wayland 宿主使用
   `zwp_text_input_v3`，由合成器转发给 IBus。
-- **Wayland 宿主**：选择性启用，`--features wayland`——在 `wl_shm` 上跑通的
+- **Wayland 宿主**：选择性启用，`--features wayland`——在双缓冲 `wl_shm` 上跑通的
   `xdg_toplevel`、`wl_seat` 键鼠/滚轮输入、输出缩放，以及客户端装饰（标题栏、
   关闭按钮、拖动；合成器提供 `xdg-decoration` 时改用服务端装饰）。弹窗菜单
   走 `xdg_popup`，复用共享的菜单布局与绘制，支持嵌套子菜单和视口裁剪/滚动。
