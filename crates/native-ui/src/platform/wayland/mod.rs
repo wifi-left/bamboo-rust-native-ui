@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 wifi-left
 
-//! Wayland host (P5k, stage 1).
+//! Wayland host (P5k, stages 1–5).
 //!
 //! Enabled with `--features wayland` on Linux. It opens an `xdg_toplevel`
 //! through `wl_shm`, paints with the portable [`SoftwareCanvas`] the X11 host
 //! also uses, and maps `wl_seat` pointer/keyboard input to the neutral
-//! [`UiEvent`](crate::event::Event). Tray, notifications, AT-SPI and the XDG
-//! portal dialogs are surface-independent and stay staged for a later round;
-//! menus, dialogs, hotkeys and IME on this backend are stubs for now.
+//! [`UiEvent`](crate::event::Event). Self-painted `xdg_popup` menus and
+//! tooltips reuse `platform::menu_view`; D-Bus surfaces (notifications, tray,
+//! AT-SPI, dialogs) come from `platform::linux_common`; text input uses
+//! `zwp_text_input_v3` (v1 fallback) and fractional scaling uses
+//! `wp_fractional_scale_v1` + `wp_viewporter`.
 //!
-//! WSLg advertises `xdg_wm_base`, `wl_shm`, `wl_seat`, `wl_data_device_manager`
-//! and `wp_viewporter`, but no `xdg-decoration`, no fractional-scale and only
-//! `zwp_text_input_manager_v1`; the host therefore draws no server title bar and
-//! defers IME to a real desktop.
+//! WSLg advertises `xdg_wm_base`, `wl_shm`, `wl_seat`, `wl_data_device_manager`,
+//! `wp_viewporter` and only `zwp_text_input_manager_v1`; the host draws no
+//! server title bar there (no `xdg-decoration`) and uses the v1 adapter.
+
+mod text_input;
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -26,12 +29,24 @@ use wayland_client::protocol::{
     wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::text_input::zv1::client::{
+    zwp_text_input_manager_v1, zwp_text_input_v1,
+};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3, zwp_text_input_v3,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
+
+use self::text_input::{TextInputRequest, TextInputState};
 
 use crate::a11y::AnnouncementPriority;
 use crate::backend::{Canvas, Renderer, TextAlign};
@@ -209,6 +224,8 @@ struct MenuPopup {
     surface: wl_surface::WlSurface,
     xdg_surface: xdg_surface::XdgSurface,
     popup: xdg_popup::XdgPopup,
+    /// Maps the scaled buffer onto the panel's logical size (stage 5).
+    surface_viewport: Option<wp_viewport::WpViewport>,
     buffer: Option<wl_buffer::WlBuffer>,
     pool: Option<wl_shm_pool::WlShmPool>,
     mapped: Option<Mapped>,
@@ -246,6 +263,7 @@ struct TooltipPopup {
     surface: wl_surface::WlSurface,
     xdg_surface: xdg_surface::XdgSurface,
     popup: xdg_popup::XdgPopup,
+    surface_viewport: Option<wp_viewport::WpViewport>,
     buffer: wl_buffer::WlBuffer,
     mapped: Mapped,
     width_px: u16,
@@ -491,6 +509,12 @@ fn parse_drop_text(text: &str, prefer_files: bool) -> DragData {
     }
 }
 
+/// `wp_fractional_scale_v1` reports the preferred scale in 120ths (120 = 1.0,
+/// 180 = 1.5).
+fn fractional_scale(value: u32) -> f32 {
+    value as f32 / 120.0
+}
+
 /// Map a `wl_data_source.action` value to the host's drop effect.
 fn dnd_effect(action: WEnum<wl_data_device_manager::DndAction>) -> DropEffect {
     let WEnum::Value(action) = action else {
@@ -536,6 +560,34 @@ struct WindowState {
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     seat: Option<wl_seat::WlSeat>,
     output: Option<wl_output::WlOutput>,
+    /// Stage 5: fractional scaling and the viewport that maps scaled buffers
+    /// onto logical surface sizes.
+    fractional_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    fractional_active: bool,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    viewport: Option<wp_viewport::WpViewport>,
+    /// Stage 4: text input (v3 preferred, v1 the WSLg fallback).
+    text_input_manager_v3: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+    text_input_manager_v1: Option<zwp_text_input_manager_v1::ZwpTextInputManagerV1>,
+    text_input_v3: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    text_input_v1: Option<zwp_text_input_v1::ZwpTextInputV1>,
+    text_input: TextInputState,
+    /// `enable`/`activate` was committed; the opposite request follows the
+    /// next focus change.
+    text_enabled: bool,
+    /// Commits issued on the v3 object (the `done` serial counts them).
+    text_commits: u32,
+    /// A focus/caret change needs a state flush outside the event callback.
+    text_state_dirty: bool,
+    /// The builder opted into an input method (`WindowBuilder::ime`).
+    ime_enabled: bool,
+    /// The Ui reports a focused painted editor that accepts IME text.
+    ime_active: bool,
+    /// Content-space caret rectangle (DIP) of the focused editor.
+    caret: Option<Rect>,
+    /// Clear the Ui composition once it leaves a text session.
+    clear_composition: bool,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     server_decorated: bool,
@@ -575,6 +627,7 @@ struct WindowState {
     menu_source: MenuSource,
     menu_deadline: Option<Instant>,
     type_ahead: TypeAhead,
+    output_px: Size,
     output_size: Size,
     buffers: [Option<Frame>; 2],
     last_frame: Option<usize>,
@@ -690,8 +743,11 @@ impl WindowState {
         qh: &QueueHandle<Self>,
     ) -> io::Result<()> {
         let (lw, lh) = total;
-        let width = ((lw as f32) * self.scale).round().max(1.0) as u16;
-        let height = ((lh as f32) * self.scale).round().max(1.0) as u16;
+        // Stage 5: the buffer is the logical size times the (possibly
+        // fractional) scale, rounded up; a `wp_viewport` destination maps it
+        // back onto the logical surface size.
+        let width = ((lw as f32) * self.scale).ceil().max(1.0) as u16;
+        let height = ((lh as f32) * self.scale).ceil().max(1.0) as u16;
         let title_px = if self.server_decorated {
             0
         } else {
@@ -729,9 +785,11 @@ impl WindowState {
         self.title_px = title_px;
         self.total = Size::new(lw as f32, lh as f32);
 
-        // The application lays out the content area below the title bar.
-        let content_px = (height as usize).saturating_sub(title_px as usize).max(1);
-        let size = Size::new(width as f32 / self.scale, content_px as f32 / self.scale);
+        // The application lays out the content area below the title bar. Use
+        // the logical configure size directly so a fractional scale's rounded
+        // buffer does not drift the content size.
+        let chrome = self.chrome_dip();
+        let size = Size::new(lw as f32, (lh as f32 - chrome).max(1.0));
         if size != self.size {
             self.size = size;
             let dpi = self.dpi;
@@ -815,6 +873,14 @@ impl WindowState {
         }
 
         if let Some(surface) = self.surface.as_ref() {
+            // The destination is the logical surface size; the buffer carries
+            // `scale` times as many pixels.
+            if let Some(viewport) = self.viewport.as_ref() {
+                viewport.set_destination(
+                    self.total.width.round().max(1.0) as i32,
+                    self.total.height.round().max(1.0) as i32,
+                );
+            }
             surface.attach(Some(&buffer), 0, 0);
             surface.damage_buffer(0, 0, width as i32, height as i32);
             surface.commit();
@@ -838,6 +904,204 @@ impl WindowState {
             return;
         };
         self.data_device = Some(manager.get_data_device(seat, qh, ()));
+    }
+
+    // ── text input (stage 4) ──────────────────────────────────────────────
+
+    /// Create the text-input object once both a manager and the seat exist.
+    /// `zwp_text_input_v3` wins; v1 is the WSLg fallback. Globals arrive in
+    /// one registry roundtrip, so a v1 object created before the v3 manager is
+    /// gracefully replaced while no text session has started.
+    fn ensure_text_input(&mut self, qh: &QueueHandle<Self>) {
+        let Some(seat) = self.seat.clone() else {
+            return;
+        };
+        if let Some(manager) = self.text_input_manager_v3.as_ref() {
+            if self.text_input_v3.is_none() {
+                if let Some(v1) = self.text_input_v1.take() {
+                    if self.text_enabled {
+                        self.text_input_v1 = Some(v1);
+                        return;
+                    }
+                    // v1 has no destructor request; dropping the handle is the
+                    // documented end of its use.
+                    drop(v1);
+                }
+                self.text_input_v3 = Some(manager.get_text_input(&seat, qh, ()));
+            }
+            return;
+        }
+        if self.text_input_v1.is_none() {
+            if let Some(manager) = self.text_input_manager_v1.as_ref() {
+                self.text_input_v1 = Some(manager.create_text_input(qh, ()));
+            }
+        }
+    }
+
+    /// The surface may own text input: the builder opted in, the Ui reports a
+    /// text session and (v3) the compositor sent `enter`.
+    fn text_input_should_enable(&self) -> bool {
+        if !self.ime_enabled || !self.ime_active {
+            return false;
+        }
+        if self.text_input_v3.is_some() {
+            return self.text_input.focused();
+        }
+        self.text_input_v1.is_some()
+    }
+
+    /// Enable/disable the input method and push the current state. Runs on the
+    /// event loop, never inside a host callback.
+    fn sync_text_input(&mut self) {
+        let enable = self.text_input_should_enable();
+        if enable != self.text_enabled {
+            self.text_enabled = enable;
+            if let Some(ti) = self.text_input_v3.as_ref() {
+                if enable {
+                    // The following state commit applies `enable` too.
+                    ti.enable();
+                } else {
+                    ti.disable();
+                    ti.commit();
+                    self.text_commits = self.text_commits.wrapping_add(1);
+                }
+            } else if let Some(ti) = self.text_input_v1.as_ref() {
+                if enable {
+                    if let (Some(seat), Some(surface)) =
+                        (self.seat.as_ref(), self.surface.as_ref())
+                    {
+                        ti.activate(seat, surface);
+                    }
+                } else if let Some(seat) = self.seat.as_ref() {
+                    ti.deactivate(seat);
+                }
+            }
+        }
+        if enable {
+            self.send_text_input_state();
+        }
+    }
+
+    /// The caret rectangle in surface-local coordinates (the protocol's
+    /// cursor rectangle is logical, not physical, pixels).
+    fn text_cursor_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        let rect = self.caret?;
+        let chrome = self.chrome_dip();
+        Some((
+            rect.left.round() as i32,
+            (rect.top + chrome).round() as i32,
+            rect.width().round().max(1.0) as i32,
+            rect.height().round().max(1.0) as i32,
+        ))
+    }
+
+    /// Send content type, surrounding text and the caret rectangle, followed
+    /// by a commit (v3) or `commit_state` (v1). Offsets on the wire are bytes.
+    fn send_text_input_state(&mut self) {
+        let surrounding = self
+            .with_host(|host, _| host.ime_surrounding())
+            .flatten();
+        let wire = surrounding.as_ref().map(|(text, cursor, anchor)| {
+            self.text_input.set_surrounding(text, *cursor, *anchor);
+            self.text_input.wire_surrounding()
+        });
+        let caret = self.text_cursor_rect();
+        if let Some(ti) = self.text_input_v3.as_ref() {
+            ti.set_content_type(
+                zwp_text_input_v3::ContentHint::None,
+                zwp_text_input_v3::ContentPurpose::Normal,
+            );
+            if let Some((text, cursor, anchor)) = wire {
+                ti.set_surrounding_text(text, cursor, anchor);
+            }
+            if let Some((x, y, width, height)) = caret {
+                ti.set_cursor_rectangle(x, y, width, height);
+            }
+            ti.commit();
+            self.text_commits = self.text_commits.wrapping_add(1);
+        } else if let Some(ti) = self.text_input_v1.as_ref() {
+            ti.set_content_type(
+                zwp_text_input_v1::ContentHint::None,
+                zwp_text_input_v1::ContentPurpose::Normal,
+            );
+            if let Some((text, cursor, anchor)) = wire {
+                ti.set_surrounding_text(text, cursor.max(0) as u32, anchor.max(0) as u32);
+            }
+            if let Some((x, y, width, height)) = caret {
+                ti.set_cursor_rectangle(x, y, width, height);
+            }
+            ti.commit_state(self.text_commits);
+            self.text_commits = self.text_commits.wrapping_add(1);
+        }
+    }
+
+    /// Apply the editing operations an input method asked for, in order.
+    fn apply_text_input(&mut self, requests: Vec<TextInputRequest>) {
+        if requests.is_empty() {
+            return;
+        }
+        if !self.ime_active {
+            return;
+        }
+        for request in requests {
+            match request {
+                TextInputRequest::Preedit { text, cursor } => {
+                    let _ = self
+                        .with_host(|host, window| host.ime_compose(&text, cursor, window));
+                }
+                TextInputRequest::Commit { text } => {
+                    let _ = self.with_host(|host, window| host.ime_commit(&text, window));
+                }
+                TextInputRequest::Delete { offset, count } => {
+                    let _ = self.with_host(|host, window| {
+                        host.ime_delete_surrounding(offset, count, window)
+                    });
+                }
+            }
+        }
+        // The editor text changed: resend surrounding/caret on the next flush.
+        self.text_state_dirty = true;
+    }
+
+    /// Focus and caret changes are reported from inside `host.event`; defer
+    /// the protocol work until the event loop can call `ime_surrounding`.
+    fn flush_text_input(&mut self) {
+        if std::mem::take(&mut self.clear_composition) {
+            let _ = self.with_host(|host, window| host.ime_compose("", 0, window));
+        }
+        if !std::mem::take(&mut self.text_state_dirty) {
+            return;
+        }
+        self.sync_text_input();
+    }
+
+    fn set_ime_active(&mut self, active: bool) {
+        if self.ime_active == active {
+            return;
+        }
+        self.ime_active = active;
+        if !active {
+            self.clear_composition = true;
+        }
+        self.text_state_dirty = true;
+    }
+
+    fn set_caret(&mut self, rect: Option<Rect>) {
+        self.caret = rect;
+        self.text_state_dirty = true;
+    }
+
+    fn text_input_enter(&mut self) {
+        self.text_input.enter();
+        self.text_state_dirty = true;
+    }
+
+    fn text_input_leave(&mut self) {
+        if self.text_input.leave() {
+            // The input method is gone; drop any visible composition.
+            let _ = self.with_host(|host, window| host.ime_compose("", 0, window));
+        }
+        self.text_state_dirty = true;
     }
 
     /// Deliver tray/dialog/AT-SPI work queued by D-Bus threads. The self-pipes
@@ -1014,6 +1278,9 @@ impl WindowState {
         while let Some(popup) = self.menu.pop() {
             popup.popup.destroy();
             popup.xdg_surface.destroy();
+            if let Some(viewport) = popup.surface_viewport {
+                viewport.destroy();
+            }
             popup.surface.destroy();
         }
         self.pointer_surface = None;
@@ -1068,6 +1335,9 @@ impl WindowState {
             if let Some(popup) = self.menu.pop() {
                 popup.popup.destroy();
                 popup.xdg_surface.destroy();
+                if let Some(viewport) = popup.surface_viewport {
+                    viewport.destroy();
+                }
                 popup.surface.destroy();
             }
         }
@@ -1141,6 +1411,10 @@ impl WindowState {
         );
         let parent = self.xdg_surface.clone();
         let surface = compositor.create_surface(qh, ());
+        let surface_viewport = self
+            .viewporter
+            .as_ref()
+            .map(|viewporter| viewporter.get_viewport(&surface, qh, ()));
         let xdg_surface = wm.get_xdg_surface(&surface, qh, PopupTag);
         let popup = xdg_surface.get_popup(parent.as_ref(), &positioner, qh, ());
         positioner.destroy();
@@ -1155,6 +1429,7 @@ impl WindowState {
             surface,
             xdg_surface,
             popup,
+            surface_viewport,
             buffer: None,
             pool: None,
             mapped: None,
@@ -1232,6 +1507,10 @@ impl WindowState {
                 .bits(),
         );
         let surface = compositor.create_surface(qh, ());
+        let surface_viewport = self
+            .viewporter
+            .as_ref()
+            .map(|viewporter| viewporter.get_viewport(&surface, qh, ()));
         let xdg_surface = wm.get_xdg_surface(&surface, qh, PopupTag);
         let popup = xdg_surface.get_popup(Some(&parent_xdg), &positioner, qh, ());
         positioner.destroy();
@@ -1246,6 +1525,7 @@ impl WindowState {
             surface,
             xdg_surface,
             popup,
+            surface_viewport,
             buffer: None,
             pool: None,
             mapped: None,
@@ -1273,8 +1553,8 @@ impl WindowState {
     fn ensure_menu_buffer(&mut self, index: usize, qh: &QueueHandle<Self>) -> io::Result<()> {
         let (width, height) = match self.menu.get(index) {
             Some(popup) => (
-                (popup.layout.size.width * self.scale).round().max(1.0) as u16,
-                (popup.viewport * self.scale).round().max(1.0) as u16,
+                (popup.layout.size.width * self.scale).ceil().max(1.0) as u16,
+                (popup.viewport * self.scale).ceil().max(1.0) as u16,
             ),
             None => return Ok(()),
         };
@@ -1365,6 +1645,12 @@ impl WindowState {
                 popup.highlighted,
                 popup.scroll,
                 popup.viewport,
+            );
+        }
+        if let Some(viewport) = popup.surface_viewport.as_ref() {
+            viewport.set_destination(
+                popup.layout.size.width.round().max(1.0) as i32,
+                popup.viewport.round().max(1.0) as i32,
             );
         }
         popup.surface.attach(Some(buffer), 0, 0);
@@ -1579,6 +1865,9 @@ impl WindowState {
         if let Some(tip) = self.tooltip_popup.take() {
             tip.popup.destroy();
             tip.xdg_surface.destroy();
+            if let Some(viewport) = tip.surface_viewport {
+                viewport.destroy();
+            }
             tip.surface.destroy();
             tip.buffer.destroy();
         }
@@ -1615,21 +1904,31 @@ impl WindowState {
         let px_h = (size.height * scale).ceil().clamp(1.0, u16::MAX as f32) as u16;
 
         let surface = compositor.create_surface(qh, ());
+        let surface_viewport = self
+            .viewporter
+            .as_ref()
+            .map(|viewporter| viewporter.get_viewport(&surface, qh, ()));
         let xdg_surface = wm_base.get_xdg_surface(&surface, qh, TooltipTag);
         let positioner = wm_base.create_positioner(qh, TooltipTag);
-        positioner.set_size(px_w as i32, px_h as i32);
+        // The positioner works in surface-local (logical) coordinates; the
+        // buffer below is `scale` times larger and mapped by the viewport.
+        positioner.set_size(
+            size.width.round().max(1.0) as i32,
+            size.height.round().max(1.0) as i32,
+        );
+        let chrome = self.chrome_dip();
         let (ax, ay, aw, ah) = match self.tooltip_anchor {
             TooltipAnchor::Pointer(point) => (
-                ((point.x + 8.0) * scale) as i32,
-                ((point.y + 14.0) * scale) as i32,
+                (point.x + 8.0).round() as i32,
+                (point.y + chrome + 14.0).round() as i32,
                 1,
                 1,
             ),
             TooltipAnchor::Widget(rect) => (
-                (rect.left * scale) as i32,
-                (rect.top * scale) as i32,
-                (rect.width() * scale).max(1.0) as i32,
-                (rect.height() * scale).max(1.0) as i32,
+                rect.left.round() as i32,
+                (rect.top + chrome).round() as i32,
+                rect.width().round().max(1.0) as i32,
+                rect.height().round().max(1.0) as i32,
             ),
         };
         positioner.set_anchor_rect(ax, ay, aw, ah);
@@ -1659,6 +1958,7 @@ impl WindowState {
             surface,
             xdg_surface,
             popup,
+            surface_viewport,
             buffer,
             mapped,
             width_px: px_w,
@@ -1708,6 +2008,12 @@ impl WindowState {
                     palette.text,
                 );
             }
+        }
+        if let Some(viewport) = tip.surface_viewport.as_ref() {
+            viewport.set_destination(
+                tip.size.width.round().max(1.0) as i32,
+                tip.size.height.round().max(1.0) as i32,
+            );
         }
         tip.surface.attach(Some(&tip.buffer), 0, 0);
         tip.surface
@@ -1832,9 +2138,13 @@ impl UiHost for WindowHandle<'_> {
         self.state.write_clipboard(text);
     }
 
-    fn set_caret_rect(&mut self, _rect: Option<Rect>) {}
+    fn set_caret_rect(&mut self, rect: Option<Rect>) {
+        self.state.set_caret(rect);
+    }
 
-    fn set_ime_active(&mut self, _active: bool) {}
+    fn set_ime_active(&mut self, active: bool) {
+        self.state.set_ime_active(active);
+    }
 }
 
 impl WindowHandle<'_> {
@@ -2491,9 +2801,24 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WindowState {
             }
             "wl_seat" if state.seat.is_none() => {
                 state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+                state.ensure_text_input(qh);
             }
             "wl_output" if state.output.is_none() => {
                 state.output = Some(registry.bind(name, version.min(3), qh, ()));
+            }
+            "zwp_text_input_manager_v3" if state.text_input_manager_v3.is_none() => {
+                state.text_input_manager_v3 = Some(registry.bind(name, 1, qh, ()));
+                state.ensure_text_input(qh);
+            }
+            "zwp_text_input_manager_v1" if state.text_input_manager_v1.is_none() => {
+                state.text_input_manager_v1 = Some(registry.bind(name, 1, qh, ()));
+                state.ensure_text_input(qh);
+            }
+            "wp_fractional_scale_manager_v1" if state.fractional_manager.is_none() => {
+                state.fractional_manager = Some(registry.bind(name, 1, qh, ()));
+            }
+            "wp_viewporter" if state.viewporter.is_none() => {
+                state.viewporter = Some(registry.bind(name, 1, qh, ()));
             }
             "wl_data_device_manager" if state.data_manager.is_none() => {
                 state.data_manager = Some(registry.bind(name, version.min(3), qh, ()));
@@ -2588,16 +2913,195 @@ impl Dispatch<wl_output::WlOutput, ()> for WindowState {
         match event {
             wl_output::Event::Mode { width, height, .. } => {
                 if width > 0 && height > 0 {
-                    state.output_size =
-                        Size::new(width as f32 / state.scale, height as f32 / state.scale);
+                    state.output_px = Size::new(width as f32, height as f32);
+                    state.output_size = Size::new(
+                        width as f32 / state.scale,
+                        height as f32 / state.scale,
+                    );
                 }
             }
             wl_output::Event::Scale { factor } => {
-                if factor > 0 {
+                // The fractional-scale protocol wins once it reports a scale;
+                // `wl_output.scale` stays the integer fallback on compositors
+                // without `wp_fractional_scale_manager_v1`.
+                if factor > 0 && !state.fractional_active {
                     state.scale = factor as f32;
                     state.dpi = 96.0 * state.scale;
+                    state.output_size = Size::new(
+                        state.output_px.width / state.scale,
+                        state.output_px.height / state.scale,
+                    );
                 }
             }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        _event: <wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            if scale > 0 {
+                // The protocol reports 120ths (120 = 1.0, 180 = 1.5).
+                let scale = fractional_scale(scale);
+                if (state.scale - scale).abs() > 0.001 {
+                    state.scale = scale;
+                    state.dpi = 96.0 * scale;
+                    state.fractional_active = true;
+                    state.output_size = Size::new(
+                        state.output_px.width / scale,
+                        state.output_px.height / scale,
+                    );
+                    // Force `ensure_buffer` to rebuild at the new scale.
+                    state.pixels_w = 0;
+                    state.pixels_h = 0;
+                    state.dirty.push(state.full_rect());
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wp_viewporter::WpViewporter, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_viewporter::WpViewporter,
+        _event: <wp_viewporter::WpViewporter as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_viewport::WpViewport, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_viewport::WpViewport,
+        _event: <wp_viewport::WpViewport as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zwp_text_input_manager_v3::ZwpTextInputManagerV3, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+        _event: <zwp_text_input_manager_v3::ZwpTextInputManagerV3 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zwp_text_input_v3::ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                if state.surface.as_ref() == Some(&surface) {
+                    state.text_input_enter();
+                }
+            }
+            zwp_text_input_v3::Event::Leave { .. } => state.text_input_leave(),
+            zwp_text_input_v3::Event::PreeditString {
+                text, cursor_begin, ..
+            } => state.text_input.v3_preedit(text, cursor_begin),
+            zwp_text_input_v3::Event::CommitString { text } => {
+                state.text_input.v3_commit(text);
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => state.text_input.v3_delete(before_length, after_length),
+            zwp_text_input_v3::Event::Done { serial } => {
+                // A repeated serial carries no new state; the compositor
+                // counts our commits.
+                if serial != state.text_input.last_serial() {
+                    let requests = state.text_input.v3_done(serial);
+                    state.apply_text_input(requests);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_text_input_manager_v1::ZwpTextInputManagerV1, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zwp_text_input_manager_v1::ZwpTextInputManagerV1,
+        _event: <zwp_text_input_manager_v1::ZwpTextInputManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zwp_text_input_v1::ZwpTextInputV1, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zwp_text_input_v1::ZwpTextInputV1,
+        event: zwp_text_input_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v1::Event::Enter { surface } => {
+                if state.surface.as_ref() == Some(&surface) {
+                    state.text_input_enter();
+                }
+            }
+            zwp_text_input_v1::Event::Leave => state.text_input_leave(),
+            zwp_text_input_v1::Event::PreeditCursor { index } => {
+                state.text_input.v1_preedit_cursor(index);
+            }
+            zwp_text_input_v1::Event::PreeditString { text, commit, .. } => {
+                let requests = state.text_input.v1_preedit(text, commit);
+                state.apply_text_input(requests);
+            }
+            zwp_text_input_v1::Event::CommitString { text, .. } => {
+                let requests = state.text_input.v1_commit(text);
+                state.apply_text_input(requests);
+            }
+            zwp_text_input_v1::Event::DeleteSurroundingText { index, length } => {
+                let requests = state.text_input.v1_delete(index, length);
+                state.apply_text_input(requests);
+            }
+            // `keysym` is for keys the input method did not handle; the raw
+            // `wl_keyboard` stream already covers them. Styling, language and
+            // panel-state events do not map onto the painted editor.
             _ => {}
         }
     }
@@ -3494,6 +3998,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
     let _ = a11y_wake_read.set_nonblocking(true);
     let _ = a11y_wake_write.set_nonblocking(true);
     let app_id = builder.app_id.clone();
+    let ime_enabled = builder.ime;
     let a11y = A11yBus::start(
         a11y_wake_write,
         app_id.clone().unwrap_or_default(),
@@ -3505,6 +4010,23 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         wm_base: None,
         seat: None,
         output: None,
+        fractional_manager: None,
+        fractional: None,
+        fractional_active: false,
+        viewporter: None,
+        viewport: None,
+        text_input_manager_v3: None,
+        text_input_manager_v1: None,
+        text_input_v3: None,
+        text_input_v1: None,
+        text_input: TextInputState::default(),
+        text_enabled: false,
+        text_commits: 0,
+        text_state_dirty: false,
+        ime_enabled,
+        ime_active: false,
+        caret: None,
+        clear_composition: false,
         decoration_manager: None,
         decoration: None,
         server_decorated: false,
@@ -3541,6 +4063,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         menu_source: MenuSource::Programmatic,
         menu_deadline: None,
         type_ahead: TypeAhead::default(),
+        output_px: Size::new(1280.0, 800.0),
         output_size: Size::new(1280.0, 800.0),
         buffers: [None, None],
         last_frame: None,
@@ -3605,6 +4128,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
     state.ensure_data_device(&qh);
     create_window(&mut state, &qh, &builder.app_id)?;
+    state.ensure_text_input(&qh);
 
     while state.running {
         if state.configured {
@@ -3658,6 +4182,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
                 queue
                     .dispatch_pending(&mut state)
                     .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+                state.flush_text_input();
                 state.dispatch_dbus_events();
                 continue;
             }
@@ -3688,6 +4213,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         queue
             .dispatch_pending(&mut state)
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+        state.flush_text_input();
         if ready > 0 {
             state.dispatch_dbus_events();
         } else {
@@ -3712,6 +4238,16 @@ fn create_window(
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "xdg_wm_base unavailable"))?;
 
     let surface = compositor.create_surface(qh, ());
+    // Stage 5: a viewport maps the scaled buffer onto the logical surface
+    // size; `wp_fractional_scale_v1` reports the preferred scale.
+    let viewport = state
+        .viewporter
+        .as_ref()
+        .map(|viewporter| viewporter.get_viewport(&surface, qh, ()));
+    let fractional = state
+        .fractional_manager
+        .as_ref()
+        .map(|manager| manager.get_fractional_scale(&surface, qh, ()));
     let xdg_surface = wm_base.get_xdg_surface(&surface, qh, ());
     let toplevel = xdg_surface.get_toplevel(qh, ());
     if let Some(manager) = state.decoration_manager.as_ref() {
@@ -3735,6 +4271,8 @@ fn create_window(
     state.surface = Some(surface);
     state.xdg_surface = Some(xdg_surface);
     state.toplevel = Some(toplevel);
+    state.viewport = viewport;
+    state.fractional = fractional;
     Ok(())
 }
 
@@ -3886,6 +4424,14 @@ mod tests {
             parse_drop_text("https://example.com/x\r\n", false),
             DragData::Text("https://example.com/x".to_string())
         );
+    }
+
+    #[test]
+    fn fractional_scale_uses_120ths() {
+        assert_eq!(fractional_scale(120), 1.0);
+        assert_eq!(fractional_scale(180), 1.5);
+        assert_eq!(fractional_scale(144), 1.2);
+        assert_eq!(fractional_scale(240), 2.0);
     }
 
     #[test]

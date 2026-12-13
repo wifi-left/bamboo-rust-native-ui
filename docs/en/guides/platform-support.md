@@ -40,7 +40,7 @@ calls remain neutral stubs so a cross-platform application compiles without
 | Window shortcuts | yes | yes | Same chord matching and `menu_bar_command` routing. |
 | UI Automation | yes | no | Windows provider; Linux exposes the same tree through AT-SPI. |
 | AT-SPI | no | yes (basic) | Root + node Accessible/Component/Action/Value served over the a11y bus; text elements also serve `Text` (character offsets, boundary navigation, caret/selection actions) and the tree is announced through the cache interface. Actions arrive as `Host::a11y_action`; refresh emits `StateChanged`/`PropertyChange`/`TextChanged`/`TextCaretMoved`/`TextSelectionChanged` and `a11y_announce` sends `Announcement`. Accessible attributes (`toolkit`, `accessible-id`), the container-membership relations derivable from the tree (`member-of`, `node-child-of`) and the process locale are served. |
-| IME composition | yes | yes (IBus engines) | `platform/linux/ibus.rs` is a direct `org.freedesktop.IBus` D-Bus client: the focused painted editor's keys go through `ProcessKeyEvent` per window on a background thread, the composition is drawn inline (`UpdatePreeditText` → `Ui::ime_compose`) and results insert through `CommitText` → `Ui::ime_commit`; `SetCursorLocation` follows the caret and `SetSurroundingText` carries the field text. IBus engines only (Ubuntu's default); fcitx5's X11 frontend is not covered, and a run with no IBus daemon keeps local key handling. |
+| IME composition | yes | yes (IBus engines; the Wayland host uses text-input v3/v1) | `platform/linux/ibus.rs` is a direct `org.freedesktop.IBus` D-Bus client: the focused painted editor's keys go through `ProcessKeyEvent` per window on a background thread, the composition is drawn inline (`UpdatePreeditText` → `Ui::ime_compose`) and results insert through `CommitText` → `Ui::ime_commit`; `SetCursorLocation` follows the caret and `SetSurroundingText` carries the field text. IBus engines only (Ubuntu's default); fcitx5's X11 frontend is not covered, and a run with no IBus daemon keeps local key handling. The Wayland host enables `zwp_text_input_v3` (v1 on WSLg) for the same editor sessions; the compositor forwards it to the desktop's input method. |
 | Drag and drop | yes (OLE) | yes (XDND) | Both directions: `text/uri-list` files or plain text, with a modal drag loop. `set_system_drag_enabled(false)` keeps the in-window session. |
 | Gamepad (XInput) | yes | yes (evdev) | Linux reads `/dev/input/event*`; needs the `input` group. |
 | `CustomBackend` (GPU present) | yes | no | Handles are exposed on both; only Windows presents. |
@@ -202,11 +202,15 @@ surface is either a D-Bus protocol or painted by the framework itself:
   and Qt's IBus modules speak; IBus engines only, which is Ubuntu's default).
   One process-wide signal pump routes each window's `InputContext`; a
   background thread answers keys, and a key the engine returns unconsumed is
-  dispatched locally in order. The Wayland host will use
-  `zwp_text_input_v3`, which the compositor forwards to IBus.
+  dispatched locally in order. On Wayland a shared `TextInputState` turns
+  `zwp_text_input_v3` events into the same `ime_compose`/`ime_commit`/
+  `ime_delete_surrounding` calls (v1 is the WSLg fallback); offsets convert
+  between the protocol's UTF-8 bytes and the Ui's characters.
 - **Wayland host** — opt-in, `--features wayland`: a working `xdg_toplevel`
   over a double-buffered `wl_shm` surface, `wl_seat` keyboard/pointer/wheel
-  input, output scale, and
+  input, integer output scale plus fractional scaling
+  (`wp_fractional_scale_v1` with `wp_viewporter`: buffers at the fractional
+  scale, destinations in logical pixels), and
   client-side decorations (title bar, close button, drag; server-side when the
   compositor offers `xdg-decoration`). Popup menus use `xdg_popup` with the
   shared menu layout and painting, including nested submenus and viewport
@@ -219,8 +223,8 @@ surface is either a D-Bus protocol or painted by the framework itself:
   approximate) and the portal + themed dialogs (a parentless toplevel until
   `xdg-foreign` export lands; a modal dialog drops the owner's input meanwhile).
   Tooltips are input-transparent `xdg_popup`s and window shortcuts are matched
-  by the host. Still to come on Wayland: `zwp_text_input_v3` IME and fractional
-  scale.
+  by the host. Pinyin/candidate-window behaviour still needs a real desktop
+  input method (the headless smoke has no engine; WSLg only speaks v1).
   Global hotkeys stay X11-only on Ubuntu 24.04's GNOME 46; the GlobalShortcuts
   portal arrives with GNOME 48 (KDE supports it earlier).
 - Richer drag payloads (XDND `DragData` carries text or files).

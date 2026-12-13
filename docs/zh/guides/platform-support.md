@@ -36,7 +36,7 @@ portal 文件选择器与主题化对话框、IBus 输入法、托盘图标（�
 | 窗口快捷键 | 是 | 是 | 相同的按键匹配与 `menu_bar_command` 路由。 |
 | UI Automation | 是 | 否 | Windows 提供者；Linux 通过 AT-SPI 暴露同一棵树。 |
 | AT-SPI | 否 | 是（基础） | 在无障碍总线上提供根/节点的 Accessible/Component/Action/Value；文本元素还提供 `Text`（字符偏移、边界导航、光标/选区动作），整棵树通过 cache 接口一次性通告。动作以 `Host::a11y_action` 到达；刷新时发出 `StateChanged`/`PropertyChange`/`TextChanged`/`TextCaretMoved`/`TextSelectionChanged`，`a11y_announce` 发送 `Announcement`。提供可访问属性（`toolkit`、`accessible-id`）、能从树推导的容器成员关系（`member-of`、`node-child-of`）以及进程 locale。 |
-| 输入法组合输入 | 是 | 是（IBus 引擎） | `platform/linux/ibus.rs` 是直接的 `org.freedesktop.IBus` D-Bus 客户端：焦点文本编辑器的按键在后台线程逐窗走 `ProcessKeyEvent`，组合串内联绘制（`UpdatePreeditText` → `Ui::ime_compose`），上屏走 `CommitText` → `Ui::ime_commit`；`SetCursorLocation` 跟随光标，`SetSurroundingText` 携带字段文本。只覆盖 IBus 引擎（Ubuntu 默认）；fcitx5 的 X11 前端不在范围内；没有 IBus 守护进程时保持本地按键处理。 |
+| 输入法组合输入 | 是 | 是（IBus 引擎；Wayland 宿主走 text-input v3/v1） | `platform/linux/ibus.rs` 是直接的 `org.freedesktop.IBus` D-Bus 客户端：焦点文本编辑器的按键在后台线程逐窗走 `ProcessKeyEvent`，组合串内联绘制（`UpdatePreeditText` → `Ui::ime_compose`），上屏走 `CommitText` → `Ui::ime_commit`；`SetCursorLocation` 跟随光标，`SetSurroundingText` 携带字段文本。只覆盖 IBus 引擎（Ubuntu 默认）；fcitx5 的 X11 前端不在范围内；没有 IBus 守护进程时保持本地按键处理。Wayland 宿主为同样的编辑会话启用 `zwp_text_input_v3`（WSLg 回退到 v1），由合成器转发给桌面的输入法。 |
 | 拖放 | 是（OLE） | 是（XDND） | 双向：`text/uri-list` 文件或纯文本，拖动期间运行模态循环；`set_system_drag_enabled(false)` 保留窗口内会话。 |
 | 手柄（XInput） | 是 | 是（evdev） | Linux 读取 `/dev/input/event*`，需要 `input` 组权限。 |
 | `CustomBackend`（GPU 呈现） | 是 | 否 | 两端都暴露句柄；只有 Windows 呈现。 |
@@ -175,10 +175,14 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
   没有 portal 的系统上选择器按“取消”返回。Windows 取色器的 16 个外壳
   自定义色格在 Linux 上没有对应物。
 - **IME** — X11 已完成：直接做 IBus D-Bus 客户端（与 GTK、Qt 的 IBus 模块是同一
-  协议；只覆盖 IBus 引擎，即 Ubuntu 默认）。Wayland 宿主使用
-  `zwp_text_input_v3`，由合成器转发给 IBus。
+  协议；只覆盖 IBus 引擎，即 Ubuntu 默认）。Wayland 宿主用共享的
+  `TextInputState` 把 `zwp_text_input_v3` 事件转成同样的 `ime_compose`/
+  `ime_commit`/`ime_delete_surrounding` 调用（WSLg 回退到 v1），并在协议的
+  UTF-8 字节与 Ui 的字符偏移之间换算。
 - **Wayland 宿主**：选择性启用，`--features wayland`——在双缓冲 `wl_shm` 上跑通的
-  `xdg_toplevel`、`wl_seat` 键鼠/滚轮输入、输出缩放，以及客户端装饰（标题栏、
+  `xdg_toplevel`、`wl_seat` 键鼠/滚轮输入、整数输出缩放与分数缩放
+  （`wp_fractional_scale_v1` + `wp_viewporter`：缓冲按分数比例，destination 用
+  逻辑像素），以及客户端装饰（标题栏、
   关闭按钮、拖动；合成器提供 `xdg-decoration` 时改用服务端装饰）。弹窗菜单
   走 `xdg_popup`，复用共享的菜单布局与绘制，支持嵌套子菜单和视口裁剪/滚动。
   文本剪贴板的复制/粘贴与拖放都走 `wl_data_device`——文本与 `text/uri-list`
@@ -187,9 +191,9 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
   StatusNotifier 托盘、AT-SPI（窗口相对 extents——Wayland 没有全局坐标，读屏
   几何是近似的）以及 portal + 主题化对话框（在 `xdg-foreign` 导出落地前是无父
   toplevel；模态对话框期间宿主丢弃 owner 的输入）。tooltip 是输入穿透的
-  `xdg_popup`，窗口快捷键由宿主匹配。Wayland 待补：`zwp_text_input_v3`
-  输入法、分数缩放。Ubuntu 24.04 的 GNOME 46 上全局热键仍只在 X11 可用；
-  GlobalShortcuts portal 要 GNOME 48（KDE 更早支持）。
+  `xdg_popup`，窗口快捷键由宿主匹配。拼音与候选窗口仍需真机桌面输入法验证
+  （无头冒烟没有引擎，WSLg 只有 v1）。Ubuntu 24.04 的 GNOME 46 上全局热键
+  仍只在 X11 可用；GlobalShortcuts portal 要 GNOME 48（KDE 更早支持）。
 - 更丰富的拖放负载（XDND 的 `DragData` 只有文本或文件）。
 - 内置 Vulkan 呈现只在应用明确提出时重新评估；当前的 GPU 方案是
   [`CustomBackend`](custom-backend.md) 接口。

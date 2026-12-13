@@ -95,4 +95,6 @@ zbus = "4.4"
 serde = { version = "1", features = ["derive"] }
 # P5k: pure-Rust Wayland protocol stack (only with `--features wayland`).
 wayland-client = { version = "0.31", optional = true }
-wayland-protocols = { version = "0.31", features = ["client", "unstable"], optional = true }
+# `staging` adds wp_fractional_scale_v1 (stage 5); `unstable` adds the
+# text-input v1/v3 protocols (stage 4).
+wayland-protocols = { version = "0.31", features = ["client", "unstable", "staging"], optional = true }
