@@ -12,8 +12,10 @@ thread hosts the native dialog, and the answer is delivered to
 never enters the dialog's nested message loop, so paints and timers keep working.
 
 `Dialog` is the request enum; `MessageDialog`, `FileDialog`, `FontDialog`,
-`ColorDialog` and `ColorWindow` each convert into it. The native bodies are
-Windows-only; the request/result types compile on every target.
+`ColorDialog` and `ColorWindow` each convert into it. Windows uses the shell
+bodies; Linux/X11 and the Wayland host use the XDG portal for files/folders and
+framework-painted message/font/color windows. The request/result types compile
+on every target.
 
 ## Key types
 
@@ -145,9 +147,10 @@ fn dialog_finished(
 
 ## Notes and limits
 
-- The native dialog bodies (`MessageBox`, the shell file picker, the
-  font/color choosers, the task dialog) are Windows-only. The builders and
-  results compile everywhere.
+- Windows uses `MessageBox`, the shell pickers and the task dialog. Linux uses
+  `org.freedesktop.portal.FileChooser` for files/folders (without a portal the
+  picker reports a cancellation) and the framework's themed message/font/color
+  windows. The builders and results compile everywhere.
 - A modal dialog disables its owner across thread boundaries; the framework's UI
   thread always pumps, so both loops stay responsive. A parallel dialog passes no
   owner and brings itself to the foreground.

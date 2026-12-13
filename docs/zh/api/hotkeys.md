@@ -10,7 +10,9 @@
 `A` 快捷键会在任何地方吞掉普通输入。
 
 `Hotkey`、`HotkeyModifiers` 模型和 `parse`/`label` 跨平台。注册、捕获和
-`Host`/`WindowHandle` 回调仅限 Windows。
+`Host`/`WindowHandle` 回调在 Windows 与 Linux/X11 上都可用（`RegisterHotKey` 与
+`XGrabKey`）。Wayland 宿主只支持窗口快捷键；全局热键需要 GlobalShortcuts portal
+（GNOME 48+/KDE），尚未实现。
 
 ## 关键类型
 
@@ -127,7 +129,8 @@ fn hotkey_captured(&mut self, hotkey: Option<Hotkey>, window: &mut WindowHandle<
   `cancel_hotkey_capture`。该结果**不会**自动注册。
 - 请持久化 `hotkey.label()` 字符串；在检查 `bool` 结果后（系统可能已拥有该组合键）用
   `register_hotkey` 恢复。
-- 所有注册与捕获仅限 Windows；解析/标注模型跨平台。
+- 注册与捕获在 Windows（RegisterHotKey）和 Linux/X11（XGrabKey 加宿主匹配的窗口快捷键）
+  上都可用。Wayland 宿主只有窗口快捷键；解析/标注模型跨平台。
 
 ## 另见
 

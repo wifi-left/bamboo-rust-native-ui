@@ -14,9 +14,10 @@ callbacks into `Host` methods (`drag_enter` / `drag_over` / `drag_leave` /
 `drag_drop`) with client DIP coordinates, exactly like pointer events. The
 container routes them to widget-registered sources, targets and hover callbacks.
 
-`DragData` and `DropEffect` are cross-platform models; the OLE transport,
-`WindowHandle::start_drag` and the host's system-drag callbacks are Windows-only.
-Without OLE the container keeps an in-window fallback drag session.
+`DragData` and `DropEffect` are cross-platform models. The system transport is
+Windows OLE, Linux/X11 XDND or Wayland `wl_data_device`;
+`WindowHandle::start_drag` and the host system-drag callbacks are implemented on
+all three. `set_system_drag_enabled(false)` keeps the in-window fallback session.
 
 ## Key types
 
@@ -119,9 +120,10 @@ fn export(window: &mut WindowHandle<'_>, path: std::path::PathBuf) -> bool {
 
 ## Notes and limits
 
-- System drags are Windows-only (OLE). `DragData` and `DropEffect` compile
-  everywhere, and the container keeps an in-window fallback drag session when OLE
-  is unavailable (tests, automated runs).
+- System drags use OLE on Windows, XDND on Linux/X11 and `wl_data_device` on
+  Wayland. `DragData` and `DropEffect` compile everywhere, and the container
+  keeps an in-window fallback session when system drag is disabled (tests,
+  automated runs). Cross-application drag needs a manual check.
 - The payload is text or a file list only; it must survive crossing to another
   process. Encode richer data into the text.
 - A painted text field registered with `set_text_drag_source` starts a drag only

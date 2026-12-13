@@ -20,8 +20,8 @@ Most methods take a sink: `&mut impl Invalidator` accepts dirty rectangles
 (`WindowHandle` implements it), and `&mut impl UiHost` adds the native-editor,
 tooltip, clipboard, context-menu and drag hooks. Every `UiHost` method except
 `invalidate` has a no-op default, so a test sink is `impl UiHost for Sink {}`.
-`Ui` is platform-neutral; `UiHost`, `WindowHandle` and the window are
-Windows-only. `paint` needs a `PaintCtx` (see
+`Ui` is platform-neutral; `UiHost`, `WindowHandle` and the window exist on every
+target. `paint` needs a `PaintCtx` (see
 [Host and window](./host-and-window.md)).
 
 ## Key types

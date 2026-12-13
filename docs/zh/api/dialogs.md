@@ -10,7 +10,9 @@ UI 线程上交付给 `Host::dialog_finished`。UI 线程从不进入对话框�
 计时器继续工作。
 
 `Dialog` 是请求枚举；`MessageDialog`、`FileDialog`、`FontDialog`、`ColorDialog` 和
-`ColorWindow` 各自转换为其形式。原生实现仅限 Windows；请求/结果类型在所有目标上都能编译。
+`ColorWindow` 各自转换为其形式。Windows 使用 Shell 实现；Linux/X11 与 Wayland 宿主用
+XDG portal 处理文件/文件夹，消息/字体/颜色是框架自绘窗口。请求/结果类型在所有目标上都能
+编译。
 
 ## 关键类型
 
@@ -138,8 +140,9 @@ fn dialog_finished(
 
 ## 说明与限制
 
-- 原生对话框实现（`MessageBox`、Shell 文件选择器、字体/颜色选择器、任务对话框）仅限
-  Windows。构建方法与结果在所有平台都能编译。
+- Windows 使用 `MessageBox`、Shell 选择器和任务对话框。Linux 用
+  `org.freedesktop.portal.FileChooser` 处理文件/文件夹（没有 portal 时报告取消），
+  消息/字体/颜色是框架自绘窗口。构建方法与结果在所有平台都能编译。
 - 模态对话框会跨线程边界禁用其属主；框架的 UI 线程始终泵送消息，因此两个循环都保持响应。
   并行对话框不传递属主，并将自身带到前台。
 - `dialog_finished` 在对话框线程结束后于 UI 线程上运行，因此更新 UI 是安全的，且模态属主

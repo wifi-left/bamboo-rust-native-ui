@@ -12,9 +12,10 @@ paint pass and cross into a screen reader.
 Authoring happens in two places: a widget returns an `A11yInfo` describing its
 role, name, value and published children; the application wires the host by
 returning the snapshot from `Host::a11y_nodes` and applying incoming
-`A11yAction`s through `Ui::apply_a11y`. The UIA provider is Windows-only
-(`platform::uia`), but the model in `a11y` and the `A11yRole` vocabulary are
-cross-platform.
+`A11yAction`s through `Ui::apply_a11y`. Windows exposes the tree through UI
+Automation (`platform::uia`); Linux/X11 and the opt-in Wayland host expose the
+same snapshot through AT-SPI. The model in `a11y` and the `A11yRole` vocabulary
+are cross-platform.
 
 ## Key types
 
@@ -193,9 +194,10 @@ would produce, so there is no separate code path.
 
 ## Notes and limits
 
-- The UIA provider is Windows-only (`#[cfg(windows)]`, `platform::uia`). The
-  model and role vocabulary compile everywhere; only the provider and
-  `WindowHandle::a11y_*` are Windows-gated.
+- The UIA provider is Windows-only (`#[cfg(windows)]`, `platform::uia`); on
+  Linux/X11 and Wayland the same snapshot is served over AT-SPI
+  (`a11y_refresh`/`a11y_focus`/`a11y_announce*`). The model and role
+  vocabulary compile everywhere, and `WindowHandle::a11y_*` exists on both.
 - `Host::a11y_nodes` defaults to an empty tree; a host that does not implement it
   exposes nothing. `Ui::a11y_nodes` is the usual body.
 - Call `WindowHandle::a11y_refresh` after a page rebuild or layout change so the

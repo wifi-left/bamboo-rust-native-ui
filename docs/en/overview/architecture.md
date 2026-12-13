@@ -9,7 +9,7 @@ The repository is a Cargo workspace with five members.
 
 | Crate | Package | Role |
 |---|---|---|
-| `crates/native-ui` | `bamboo-native-ui` | The framework: widgets, the `Ui<M>` container, the painter and backend traits, and the platform host (`WindowBuilder`, `WindowHandle` — Windows and Linux/X11). |
+| `crates/native-ui` | `bamboo-native-ui` | The framework: widgets, the `Ui<M>` container, the painter and backend traits, and the platform host (`WindowBuilder`, `WindowHandle` — Windows, Linux/X11 and the opt-in Wayland host). |
 | `crates/layout-core` | `bamboo-native-ui-layout-core` | The platform-neutral `.buixml` / `.buitheme` model, value types, canonical writer and generation hash. The XML reader is behind its `parse` feature. |
 | `crates/layout-codegen` | `bamboo-native-ui-layout-codegen` | Library plus CLI that turns a `.buixml` document into an ordinary Rust module (a `CompiledLayout` static and an `install` function). |
 | `crates/layout-macros` | `bamboo-native-ui-layout-macros` | The `layout_xml!` proc macro: expands the codegen output at compile time, with no separate generation step. |
@@ -56,15 +56,16 @@ used from a build script or a tool.
   └────────────────────────────────────┘
 ```
 
-The host boundary is split by target: `platform/windows` (Win32/GDI/Direct2D)
-and `platform/linux` (`x11rb`, the software canvas and cosmic-text) implement
-the same `Host`/`WindowHandle` surface. The `windows` and X11/D-Bus
-(`x11rb`, `zbus`) crates are target-specific dependencies; everything above
+The host boundary is split by target: `platform/windows` (Win32/GDI/Direct2D),
+`platform/linux` (`x11rb`, the software canvas and cosmic-text) and the opt-in
+`platform/wayland` (`--features wayland`) implement the same
+`Host`/`WindowHandle` surface. The `windows`, X11/D-Bus (`x11rb`, `zbus`) and
+Wayland client crates are target-specific dependencies; everything above
 `Painter`/`Canvas` stays portable, which is what lets the widget tests run
-without a window. Native menus, dialogs, tray and IME are implemented on both
-targets (GTK-free on Linux); UI Automation is Windows-only and Linux serves
-AT-SPI instead, while a few Windows-only `WindowHandle` calls stay documented
-stubs (see [Platform support](../guides/platform-support.md)).
+without a window. Menus, dialogs, tray and IME are implemented on every target
+(GTK-free on Linux); Windows uses UI Automation while Linux serves AT-SPI, and
+a few Windows-only `WindowHandle` calls stay documented stubs (see
+[Platform support](../guides/platform-support.md)).
 
 ## Message flow
 

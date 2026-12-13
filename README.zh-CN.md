@@ -20,10 +20,10 @@ Music Player 构建。Windows 使用 GDI + 脏矩形渲染，Linux 使用便携�
 - 禁止绘制路径上的分配；画刷、字体和转换后的图像在
   窗口的整个生命周期内缓存。
 - 公共类型是平台中立的。Windows 用 GDI/Direct2D 绘制；Linux/X11 宿主使用
-  便携的 BGRA 软件画板与 cosmic-text。原生菜单、对话框、托盘、UI
-  Automation 与 IME 仍仅限 Windows；在 Linux 上同名 `WindowHandle` 方法是
-  有文档的空桩，跨平台代码无需写 `cfg`。见
-  [平台支持](docs/zh/guides/platform-support.md)。
+  便携的 BGRA 软件画板与 cosmic-text，可选的 Wayland 宿主复用同一画板。
+  Windows 使用 UI Automation；Linux 通过 AT-SPI 暴露同一棵树，并用
+  D-Bus/XDG 协议实现菜单、对话框、托盘、通知与输入法，跨平台代码无需写
+  `cfg`。见[平台支持](docs/zh/guides/platform-support.md)。
 
 ## 特性
 
@@ -39,9 +39,15 @@ Music Player 构建。Windows 使用 GDI + 脏矩形渲染，Linux 使用便携�
 - `.buitheme` 主题文档，用于声明整个调色板（`theme-xml`）。
 - GDI 默认，Direct2D 软件/硬件后端。
 - Linux/X11 核心：窗口宿主、BGRA 软件画板 + cosmic-text、MIT-SHM 呈现
-  （PutImage 回退）、剪贴板与框架绘制的文本编辑器、全局（`XGrabKey`）与窗口
-  热键、XDND 拖放、D-Bus 通知与带菜单的托盘图标、基础 AT-SPI 无障碍、
-  evdev 手柄。原生菜单/对话框/UIA/IME 仍仅限 Windows。
+  （PutImage 回退）、剪贴板与框架绘制的文本编辑器、自绘弹出菜单与 tooltip、
+  XDG portal + 主题化对话框、IBus 输入法、全局（`XGrabKey`）与窗口热键、
+  XDND 拖放、D-Bus 通知与带 DBusMenu 的 StatusNotifier 托盘图标、AT-SPI
+  无障碍、evdev 手柄。
+- 可选的 Wayland 宿主（`--features wayland`）：`xdg-shell` + 客户端装饰、
+  `xdg_popup` 菜单、`wl_data_device` 剪贴板与拖放、`zwp_text_input_v3`
+  （v1 回退）输入法、`wp_fractional_scale_v1` + `wp_viewporter` 缩放、
+  xdg-foreign 对话框父窗口，以及与 X11 相同的 D-Bus 表面。GNOME 46 上全局
+  热键仍只在 X11 可用。
 - 通过 `custom-backend` 提供应用侧 GPU/Vulkan 呈现器（独立 wgpu 示例位于
   `examples/custom-backend-wgpu`；主 crate 永不依赖 wgpu）。
 

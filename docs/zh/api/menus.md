@@ -12,7 +12,10 @@
 弹出菜单（上下文菜单、chrome 菜单、托盘菜单、程序化打开以及菜单栏）的通用生命周期钩子。
 
 `Menu`、`MenuItem`、`MenuEntry`、`Submenu`、`MenuPath` 和 `MnemonicLabel` 模型是跨平台的
-纯数据；原生弹出菜单、系统菜单栏以及 `WindowHandle` 方法仅限 Windows。
+纯数据。Windows 绘制原生弹出菜单和系统菜单栏；Linux/X11 与可选的 Wayland 宿主用应用主题
+自绘弹出菜单（Wayland 走 `xdg_popup`），生命周期与 `MenuEvent`/`Host::menu_command` 路径
+相同。系统菜单栏仅限 Windows：其他平台只保存模型，由应用绘制 `MenuBar` 控件，其下拉菜单
+走同一弹出路径。
 
 ## 关键类型
 
@@ -170,8 +173,9 @@ fn menu_event(
   事件上返回 `MenuDecision::Handled` 会取消弹出菜单；在 `Selected` 事件上则抑制默认回放。
 - 打开的弹出菜单保留其构建时所用的模型；`Ui::set_menu` 的编辑应用于下一次打开。在 `Opened`
   期间调用 `Host::menu_event` 以及 `WindowHandle::edit_open_menu` 会关闭并重建活动弹出菜单。
-- 原生弹出菜单和系统菜单栏仅限 Windows，并遵循系统颜色/DPI。菜单栏的 `&` 访问键由 Shell
-  处理；`MenuBarModel::mnemonic_index` 为所有者绘制的标题解析 `Alt+键`。
+- Windows 弹出菜单遵循系统颜色/DPI；Linux 弹出菜单用应用主题自绘（并像原生菜单一样抓取
+  输入）。系统菜单栏仅限 Windows（其他平台保存模型、由 `MenuBar` 控件绘制）；Windows 上
+  `&` 访问键由 Shell 处理，`MenuBarModel::mnemonic_index` 为所有者绘制的标题解析 `Alt+键`。
 - 绘制的标签（按钮、菜单栏控件）使用 `MnemonicLabel::parse("&File")`，它会去掉标记并报告
   该键；`Widget::mnemonic` 公开它，`Ui` 负责路由 `Alt+键`。
 - 在模型安装期间，菜单栏菜单项的加速键会自动成为窗口加速键（`MenuBarModel::hotkeys`）；

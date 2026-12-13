@@ -63,13 +63,15 @@ application that wants an animation installs a timer with
 Consequence: an idle window consumes no CPU for painting. A progress bar that
 updates once per second causes one paint per second, not sixty.
 
-### Public types are platform-neutral, the host boundary is Windows-only
+### Public types are platform-neutral, the host boundary is per-target
 
 `Rect`, `Size`, `Point`, `Color`, `Event`, `KeyCode`, `Palette`, `WidgetId`,
-`Canvas` and `Painter` are plain Rust types. The GDI/Direct2D backend and the
-window host live behind `#[cfg(windows)]`; `Host`, `PaintCtx`, `WindowBuilder`
-and `WindowHandle` are exported only on Windows. Only the platform layer touches
-the `windows` crate.
+`Canvas` and `Painter` are plain Rust types. Each window host lives behind its
+target's `#[cfg]` (`platform/windows`, `platform/linux`, or the opt-in
+`platform/wayland`); `Host`, `PaintCtx`, `WindowBuilder` and `WindowHandle` are
+exported on every target. Only the platform layer touches the `windows` crate
+(on Windows), `x11rb`/`zbus` (on Linux), or the Wayland protocols (with
+`--features wayland`).
 
 Consequence: widget code and tests compile without a window, and a future
 backend can be added without changing a call site.

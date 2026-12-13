@@ -36,9 +36,9 @@
 
 结果：空闲窗口不消耗任何用于绘制的 CPU。每秒更新一次的进度条每秒只造成一次绘制，而不是六十次。
 
-### 公共类型平台中立，宿主边界仅限 Windows
+### 公共类型平台中立，宿主边界按目标划分
 
-`Rect`、`Size`、`Point`、`Color`、`Event`、`KeyCode`、`Palette`、`WidgetId`、`Canvas` 和 `Painter` 都是普通的 Rust 类型。GDI/Direct2D 后端和窗口宿主位于 `#[cfg(windows)]` 之后；`Host`、`PaintCtx`、`WindowBuilder` 和 `WindowHandle` 仅在 Windows 上导出。只有平台层触及 `windows` crate。
+`Rect`、`Size`、`Point`、`Color`、`Event`、`KeyCode`、`Palette`、`WidgetId`、`Canvas` 和 `Painter` 都是普通的 Rust 类型。每个窗口宿主位于对应目标的 `#[cfg]` 之后（`platform/windows`、`platform/linux`，或可选启用的 `platform/wayland`）；`Host`、`PaintCtx`、`WindowBuilder` 和 `WindowHandle` 在每个目标上都导出。只有平台层触及 `windows` crate（Windows）、`x11rb`/`zbus`（Linux），或 Wayland 协议（`--features wayland`）。
 
 结果：控件代码和测试可以在没有窗口的情况下编译，未来的后端可以在不更改调用点的情况下添加。
 

@@ -1,14 +1,17 @@
 # Host and window
 
-> The Windows-only application side: `Host` callbacks, the paint context, and the `WindowBuilder` / `WindowHandle` API.
+> The application side: `Host` callbacks, the paint context, and the `WindowBuilder` / `WindowHandle` API on every target.
 
 ## Overview
 
-Everything here is Windows-only: `host` and `platform` are `#[cfg(windows)]`
-modules, and `Host`, `PaintCtx`, `CloseReason`, `WindowVisualState`,
-`WindowBuilder` and `WindowHandle` are re-exported from the crate root only on
-Windows. The widget, painter and event layers stay platform-neutral; Win32 is
-confined to the backend and this host layer.
+`host` is always compiled; `platform` selects the target backend (Windows
+Win32/GDI/D2D, Linux/X11 with `x11rb`, or the opt-in Wayland host with
+`--features wayland`). `Host`, `PaintCtx`, `CloseReason`, `WindowVisualState`,
+`WindowBuilder` and `WindowHandle` are re-exported from the crate root on every
+target. The widget, painter and event layers stay platform-neutral; each
+backend confines its platform calls to `backend/` and the host layer. The
+`RunResult` type differs: `windows::core::Result` on Windows and
+`std::io::Result` on Linux.
 
 The application implements `Host` and never sees a `WM_*` message. The window
 turns messages into normalized `Event`s and lifecycle callbacks, calls
@@ -240,9 +243,11 @@ fn main() -> windows::core::Result<()> {
 
 ## Notes and limits
 
-- Windows-only: `Host`, `PaintCtx`, `WindowBuilder`, `WindowHandle`,
-  `CloseReason` and `WindowVisualState` do not exist in a non-Windows build;
-  the portable part (`Ui`, `Widget`, `Painter`, `Canvas`, `Event`) does.
+- `Host`, `PaintCtx`, `WindowBuilder`, `WindowHandle`, `CloseReason` and
+  `WindowVisualState` exist on every target. Platform differences live behind
+  the host: Win32/GDI/D2D and UIA on Windows, `x11rb`/AT-SPI/IBus on Linux/X11,
+  and the opt-in Wayland protocols (see
+  [Platform support](../guides/platform-support.md)).
 - `paint` may draw only inside `ctx.dirty`; use `ctx.hits(rect)` to skip
   widgets cheaply.
 - Do not run a modal loop inside `Host::event`: menus and dialogs are deferred,

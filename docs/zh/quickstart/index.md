@@ -34,7 +34,9 @@
 
 ## 开始之前
 
-- **操作系统：** x64 上的 Windows 10 或 Windows 11，这是框架测试所用的配置。窗口宿主仅限 Windows；其他教程仍需它来运行结果。
+- **操作系统：** x64 上的 Windows 10/11 是参考配置。Linux/X11 通过默认 Linux 宿主
+  运行同一批教程；`--features wayland` 的 Wayland 宿主也能运行。仅限 Windows 的
+  示例（原生 `EDIT`、UIA、Shell 对话框）会在对应页面注明。
 - **Rust：** 支持 edition 2024 的稳定工具链（Rust 1.85 或更新）。从 <https://rustup.rs> 安装，并确保 MSVC 目标已激活：
   `rustup show`。
 - **C++ 构建工具：** 带有 **使用 C++ 的桌面开发** 工作负载的 Visual Studio 2022 Build Tools，它提供 `link.exe` 和 Windows SDK。

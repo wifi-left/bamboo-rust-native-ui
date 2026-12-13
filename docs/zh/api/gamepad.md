@@ -14,7 +14,8 @@ Shift+Tab，**Y** 打开聚焦控件的上下文菜单（`Shift+F10`），**X** 
 点按。
 
 `Gamepad`、`PadButtons`、`PadState` 模型和 `update` 的纯函数部分跨平台，不需要硬件即可
-测试；`read_state` 是唯一的平台调用，在非 Windows 上返回 `None`。软键盘仅限 Windows。
+测试。`read_state` 是唯一的平台调用：Windows 用 XInput，Linux 用 evdev
+（`/dev/input/event*`，需要 `input` 组）。软键盘仅限 Windows。
 
 ## 关键类型
 
@@ -114,9 +115,10 @@ fn timer(&mut self, window: &mut WindowHandle<'_>) {
 - 合成按键携带 `vk: 0`；请与 `KeyEvent::code` 比较，而非 `vk`。
 - 手柄打开文本字段时，`pad_key` 会唤起屏幕键盘。键盘弹出期间它接管手柄，按键不会被转发；
   **A** 重新唤起被关闭的键盘，**B** 关闭它并离开该字段（提交）。
-- 没有 XInput 的平台从 `read_state` 返回 `None`；纯函数的 `update` 路径仍可用于测试和
-  合成输入。
-- 轮询和软键盘仅限 Windows；模型在所有平台都能编译。
+- 没有可读手柄的平台（Windows 无 XInput、Linux 无 `/dev/input/event*` 权限）从
+  `read_state` 返回 `None`；纯函数的 `update` 路径仍可用于测试和合成输入。
+- 轮询在 Windows（XInput）与 Linux（evdev）上运行；软键盘仅限 Windows。模型在所有
+  平台都能编译。
 
 ## 另见
 

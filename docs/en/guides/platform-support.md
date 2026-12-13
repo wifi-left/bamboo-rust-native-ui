@@ -9,9 +9,11 @@ default, with an opt-in Wayland backend (`--features wayland`) — for the
 container, the widgets, the painter and the software canvas, and it
 covers the desktop shell surfaces without GTK: self-painted menus, portal file
 pickers plus themed dialogs, IBus input methods, tray icons (with their menus),
-desktop notifications and an AT-SPI accessibility tree. A few Windows-only
-calls remain neutral stubs so a cross-platform application compiles without
-`#[cfg]` (the wayland host is still planned).
+desktop notifications and an AT-SPI accessibility tree. The Wayland host adds
+`xdg-shell`/client-side decorations, `xdg_popup` menus, `wl_data_device`
+clipboard and drag and drop, `zwp_text_input_v3`/v1 IME, fractional scaling and
+xdg-foreign dialog parents. A few Windows-only calls remain neutral stubs so a
+cross-platform application compiles without `#[cfg]`.
 
 ## At a glance
 
@@ -168,11 +170,11 @@ the manual check for the real RDP input path.
 opens the showcase (startup smoke); `ubuntu-latest` builds, tests, compiles the
 opt-in Wayland host and runs the TCP-Xvfb smoke. There are no GPU tests in M8.
 
-## What is planned
+## Linux parity status (P5)
 
-Linux parity continues in later milestones (P5) **without GTK**. GTK, GLib
-and Cairo stay out of the dependency tree on every target; each remaining
-surface is either a D-Bus protocol or painted by the framework itself:
+Linux parity landed in P5 **without GTK**. GTK, GLib and Cairo stay out of the
+dependency tree on every target; each surface is either a D-Bus protocol or
+painted by the framework itself:
 
 - **AT-SPI relations, attributes and locale** — done: the snapshot serves
   accessible attributes (`toolkit`, `accessible-id`), the container-membership
@@ -183,10 +185,10 @@ surface is either a D-Bus protocol or painted by the framework itself:
 - **Menus** — done: self-painted X11 popups (override-redirect windows with
   pointer and keyboard grabs, theme fonts and colors), shared by the context,
   chrome, programmatic and `MenuBar` drop-down paths. The menu content is a
-  surface-independent module that the later Wayland host reuses through
+  surface-independent module that the Wayland host reuses through
   `xdg_popup`. Tooltips reuse the painted popup (no grabs); the top-level
-  `set_menu_bar` model stays Windows-only (a Linux application uses the
-  `MenuBar` widget). A menu taller than the work area is clamped and scrolls
+  window menu bar stays Windows-only (`set_menu_bar` stores the model; a Linux
+  application draws the `MenuBar` widget). A menu taller than the work area is clamped and scrolls
   (wheel, keyboard, ▴/▾ bands); printable characters extend a 700 ms prefix and
   highlight the next matching label, with `&` access keys as the single-key
   fallback.
@@ -230,6 +232,9 @@ surface is either a D-Bus protocol or painted by the framework itself:
   input method (the headless smoke has no engine; WSLg only speaks v1).
   Global hotkeys stay X11-only on Ubuntu 24.04's GNOME 46; the GlobalShortcuts
   portal arrives with GNOME 48 (KDE supports it earlier).
+
+## Deferred
+
 - Richer drag payloads (XDND `DragData` carries text or files).
 - A built-in Vulkan presenter is re-evaluated only if an application asks; the
   current GPU story is the [`CustomBackend`](custom-backend.md) seam.

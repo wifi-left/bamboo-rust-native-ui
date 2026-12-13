@@ -16,8 +16,9 @@ field, and routes the pad to that keyboard while it is up. Held directions repea
 (400 ms delay, then every 90 ms) so a long list scrolls without re-tapping.
 
 The `Gamepad`, `PadButtons`, `PadState` models and the pure `update` half are
-cross-platform and testable without hardware; `read_state` is the only platform
-call and returns `None` off Windows. The soft keyboard is Windows-only.
+cross-platform and testable without hardware. `read_state` is the only platform
+call: XInput on Windows, evdev (`/dev/input/event*`, needs the `input` group) on
+Linux. The soft keyboard is Windows-only.
 
 ## Key types
 
@@ -123,9 +124,11 @@ goes away, drop it and the slow watch tick can re-attach it later.
 - `pad_key` raises the on-screen keyboard when the pad opens a text field. While
   the keyboard is up it owns the pad and keys are not forwarded; **A** re-raises
   a dismissed keyboard, **B** closes it and leaves the field (committing).
-- A platform without XInput returns `None` from `read_state`; the pure `update`
+- A platform with no readable pad (XInput unavailable on Windows, no
+  `/dev/input/event*` permission on Linux) returns `None`; the pure `update`
   path still works for tests and synthetic input.
-- Polling and the soft keyboard are Windows-only; the models compile everywhere.
+- Polling runs on Windows (XInput) and Linux (evdev); the soft keyboard is
+  Windows-only. The models compile everywhere.
 
 ## See also
 

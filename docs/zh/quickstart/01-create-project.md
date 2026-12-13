@@ -25,7 +25,9 @@
 
 ### 操作系统
 
-Windows 10 或 Windows 11。框架的窗口宿主仅限 Windows（`#[cfg(windows)]`）；框架本身可在其他平台编译以便测试，但本教程运行真实窗口。
+Windows 10/11 用于 GDI/Direct2D 与 UI Automation 路径。同一教程也能在 Linux/X11
+（默认 Linux 宿主）和 `--features wayland` 的可选 Wayland 宿主上运行；只有平台专属
+示例（原生 `EDIT`、UIA、Shell 对话框）仅限 Windows。
 
 ### Rust 工具链
 

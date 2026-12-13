@@ -150,11 +150,10 @@ Wayland 宿主用 `--features wayland` 构建，CI 只编译、不跑合成器�
 showcase（启动冒烟）；`ubuntu-latest` 构建、测试、编译选择性启用的 Wayland
 宿主并运行 TCP-Xvfb 冒烟。M8 不跑 GPU 测试。
 
-## 后续计划
+## Linux 对等现状（P5）
 
-Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK**：GTK、GLib
-与 Cairo 不会进入任何目标的依赖树，剩余功能要么走 D-Bus 协议，要么由框架
-自己绘制。
+Linux 对等能力已在 P5 落地，**全程不使用 GTK**：GTK、GLib 与 Cairo 不会进入任何
+目标的依赖树，各项功能要么走 D-Bus 协议，要么由框架自己绘制。
 
 - **AT-SPI 的关系、属性与 locale**：已完成——快照提供可访问属性（`toolkit`、
   `accessible-id`）、能从树推导的容器成员关系（行/选项/单元格的 `member-of`、
@@ -163,11 +162,11 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
   优雅降级。
 - **菜单**：已完成——自绘 X11 弹窗（override-redirect 窗口 + 指针/键盘
   grab，主题字体与配色），上下文菜单、控件下拉、程序化打开和 `MenuBar`
-  下拉共用。菜单内容是与“表面”无关的模块，后续 Wayland 宿主用 `xdg_popup`
+  下拉共用。菜单内容是与“表面”无关的模块，Wayland 宿主用 `xdg_popup`
   复用它；工具提示复用同一套自绘弹窗（不抓取输入）。高于工作区的菜单会截断并
   可滚动（滚轮、键盘、▴/▾ 指示条）；可打印字符在 700 ms 内累积前缀并高亮下一个
-  匹配项，单字符时回退到 `&` 访问键。顶层 `set_menu_bar` 模型保持
-  Windows only（Linux 应用使用 `MenuBar` widget）。
+  匹配项，单字符时回退到 `&` 访问键。顶层窗口菜单栏仍仅 Windows 绘制
+  （`set_menu_bar` 会保存模型；Linux 应用绘制 `MenuBar` widget）。
 - **对话框** — 已完成：文件/文件夹走 XDG Desktop Portal
   （`org.freedesktop.portal.FileChooser`，含多选、目录模式、过滤器、
   `x11:<xid>` 父窗口，且在调用前先订阅请求）；消息/字体/取色是框架自己的
@@ -197,6 +196,9 @@ Linux 对等能力在后续里程碑（P5）继续推进，**全程不使用 GTK
   `xdg_popup`，窗口快捷键由宿主匹配。拼音与候选窗口仍需真机桌面输入法验证
   （无头冒烟没有引擎，WSLg 只有 v1）。Ubuntu 24.04 的 GNOME 46 上全局热键
   仍只在 X11 可用；GlobalShortcuts portal 要 GNOME 48（KDE 更早支持）。
+
+## 暂缓
+
 - 更丰富的拖放负载（XDND 的 `DragData` 只有文本或文件）。
 - 内置 Vulkan 呈现只在应用明确提出时重新评估；当前的 GPU 方案是
   [`CustomBackend`](custom-backend.md) 接口。

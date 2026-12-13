@@ -167,7 +167,8 @@ fn repaint_two_widgets() {
   `Canvas::scale` 报告比例。值类型是 `Copy` 且没有身份——控件身份是
   `WidgetId`（见[控件 trait](./widget-trait.md)）。
 - `Color` 没有 alpha；在需要透明度的地方使用 `Rgba`。
-  `to_colorref`/`from_colorref` 仅限 Windows（`#[cfg(windows)]`，BGR 顺序）。
+  `to_colorref`/`from_colorref` 与 Win32 的 `0x00BBGGRR` 字节序互转，且跨平台可用
+  （Linux 后端和对话框自定义色槽也使用它们）。
 - 超过 `cap` 后被合并的损伤列表会变成一个包围矩形；`Ui` 通过
   `mark_dirty` / `flush_damage` 将其输入（见
   [Ui 容器](./ui-container.md)）。

@@ -15,8 +15,8 @@
 4. 一个屏幕阅读器请求会以 `A11yAction` 返回，`Ui::apply_a11y`
    将其转成与用户操作相同的输入。
 
-该模型是平台中立的；只有 UIA provider 和
-`WindowHandle::a11y_*` 仅限 Windows。
+该模型是平台中立的。Windows 通过 UI Automation 发布；Linux 宿主通过 AT-SPI 发布同一
+快照，因此 `WindowHandle::a11y_*` 在每个目标上都存在。
 
 ## 步骤
 

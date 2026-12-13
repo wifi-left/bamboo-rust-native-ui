@@ -36,9 +36,10 @@ of this page `cargo run` prints `Hello, world!`; the window arrives in
 
 ### Operating system
 
-Windows 10 or Windows 11. The framework's window host is Windows-only
-(`#[cfg(windows)]`); the framework itself compiles elsewhere for tests, but this
-tutorial runs a real window.
+Windows 10 or Windows 11 for the GDI/Direct2D and UI Automation path. The same
+tutorial runs on Linux/X11 (the default Linux host) and on the opt-in Wayland
+host with `--features wayland`; only the platform-specific examples (native
+`EDIT`, UIA, shell dialogs) are Windows-only.
 
 ### Rust toolchain
 

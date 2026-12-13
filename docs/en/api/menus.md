@@ -15,8 +15,11 @@ bar. `MenuEvent` is the common lifecycle hook for every popup the framework open
 (context menus, chrome menus, the tray menu, programmatic opens and the menu bar).
 
 The `Menu`, `MenuItem`, `MenuEntry`, `Submenu`, `MenuPath` and `MnemonicLabel`
-models are cross-platform plain data; the native popup, the system menu bar and
-`WindowHandle` methods are Windows-only.
+models are cross-platform plain data. Windows draws the native popup and system
+menu bar; Linux/X11 and the opt-in Wayland host draw theme-painted popups
+(`xdg_popup` on Wayland) through the same `MenuEvent`/`Host::menu_command`
+path. The system menu bar is Windows-only: off Windows the model is stored and
+the application draws a `MenuBar` widget, whose drop-downs use the popup path.
 
 ## Key types
 
@@ -177,8 +180,10 @@ fn menu_event(
 - An open popup keeps the model it was built from; `Ui::set_menu` edits apply to
   the next open. `Host::menu_event` during `Opened` and
   `WindowHandle::edit_open_menu` close and rebuild the live popup.
-- The native popup and the system menu bar are Windows-only and follow system
-  colors/DPI. The menu bar's `&` access keys are handled by the shell;
+- Windows popups follow system colors/DPI; Linux popups are self-painted with
+  the application theme (and input-grabbed like a native menu). The system menu
+  bar is Windows-only (off Windows the model is stored and the `MenuBar` widget
+  draws it); on Windows the shell handles its `&` access keys, and
   `MenuBarModel::mnemonic_index` resolves `Alt+key` for owner-drawn titles.
 - Painted labels (buttons, menu-bar widgets) use `MnemonicLabel::parse("&File")`
   which strips the marker and reports the key; `Widget::mnemonic` exposes it and

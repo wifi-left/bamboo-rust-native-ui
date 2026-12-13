@@ -14,16 +14,18 @@ and the source disagree, the source wins.
 - Paint-path allocations are forbidden: borrow text/dirty rects, cache fonts,
   brushes and converted images for the window lifetime.
 - Public types are platform-neutral. The host boundary is split by target:
-  `platform/windows` (Win32/GDI/D2D) and `platform/linux` (`x11rb`, software
-  canvas, cosmic-text) implement the same `WindowBuilder`/`WindowHandle`
-  surface. Menus, dialogs, tray, notifications, UI Automation and IME are
-  Windows only; on Linux the same `WindowHandle` methods exist as documented
-  stubs (neutral return values, no effect). Linux does implement global
-  (`XGrabKey`) and window hotkeys, XDND drag and drop (source and target),
-  tray icons (StatusNotifier with a DBusMenu), desktop notifications
-  (freedesktop D-Bus), a basic AT-SPI tree (Accessible/Component/Action/Value,
-  `Text` on entries and labels, and the cache interface, with
-  state/property/text/announcement events), and evdev gamepads; IME is still missing.
+  `platform/windows` (Win32/GDI/D2D), `platform/linux` (`x11rb`, software
+  canvas, cosmic-text) and the opt-in `platform/wayland` host
+  (`--features wayland`); they implement the same `WindowBuilder`/
+  `WindowHandle` surface. Windows uses UI Automation; Linux exposes the same
+  tree over AT-SPI. Linux/X11 implements theme-painted popup menus, the XDG
+  portal plus themed dialogs, IBus IME, a StatusNotifier tray with DBusMenu,
+  freedesktop notifications, global (`XGrabKey`) and window hotkeys, XDND drag
+  and drop, and evdev gamepads. The Wayland host reuses the D-Bus surfaces and
+  adds `xdg_popup` menus, `wl_data_device` clipboard/drag and drop,
+  `zwp_text_input_v3` (v1 fallback) IME, fractional scaling and xdg-foreign
+  dialog parents; global hotkeys stay X11-only on GNOME 46. A few Windows-only
+  calls remain harmless stubs on Linux (see `docs/en/guides/platform-support.md`).
 - Messages: widgets return `Option<M>` from `input`, where `M` is the
   application's message enum. `ui.drain_messages()` yields `Vec<M>`.
 
@@ -491,9 +493,10 @@ build inert and are seeded by their child list.
 7. The dynamic XML path rejects `rust:` values; compiled mode accepts them.
 8. `clear_layout` does not restore rectangles, scroll viewports or content.
 9. Scrolling is `ScrollView` managed by `Ui`, not a widget.
-10. Windows-only methods exist on Linux as stubs (e.g. `register_hotkey`
-    returns `false`, `show_dialog` returns `DialogId(0)`); do not treat their
-    neutral return as success. See `docs/en/guides/platform-support.md`.
+10. Most Windows APIs have a Linux implementation now (menus, dialogs, tray,
+    notifications, hotkeys, drag and drop, AT-SPI, IME). The remaining
+    Windows-only calls are harmless stubs off Windows; do not treat a neutral
+    return as success. See `docs/en/guides/platform-support.md`.
 
 ## Where to look next
 

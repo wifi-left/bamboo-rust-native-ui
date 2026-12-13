@@ -1,14 +1,15 @@
 # 宿主与窗口
 
-> 仅限 Windows 的应用侧：`Host` 回调、绘制上下文，以及 `WindowBuilder` / `WindowHandle` API。
+> 应用侧：`Host` 回调、绘制上下文，以及每个目标上的 `WindowBuilder` / `WindowHandle` API。
 
 ## 概述
 
-这里的一切都仅限 Windows：`host` 和 `platform` 是 `#[cfg(windows)]`
-模块，而 `Host`、`PaintCtx`、`CloseReason`、`WindowVisualState`、
-`WindowBuilder` 和 `WindowHandle` 仅在
-Windows 上从 crate 根部重导出。控件、绘制器和事件层保持平台无关；Win32 被
-限制在后端和这个宿主层中。
+`host` 模块始终参与编译；`platform` 按目标选择后端（Windows 的 Win32/GDI/D2D、
+Linux/X11 的 `x11rb`，或 `--features wayland` 的可选 Wayland 宿主）。`Host`、
+`PaintCtx`、`CloseReason`、`WindowVisualState`、`WindowBuilder` 和 `WindowHandle`
+在每个目标上都从 crate 根部重导出。控件、绘制器和事件层保持平台无关；各后端把自己的
+平台调用限制在 `backend/` 和宿主层。`RunResult` 类型按目标不同：Windows 是
+`windows::core::Result`，Linux 是 `std::io::Result`。
 
 应用实现 `Host`，永远看不到 `WM_*` 消息。窗口
 将消息转换成规范化的 `Event` 和生命周期回调，以一个借用的脏矩形列表调用
@@ -239,9 +240,10 @@ fn main() -> windows::core::Result<()> {
 
 ## 说明与限制
 
-- 仅限 Windows：`Host`、`PaintCtx`、`WindowBuilder`、`WindowHandle`、
-  `CloseReason` 和 `WindowVisualState` 在非 Windows 构建中不存在；
-  可移植部分（`Ui`、`Widget`、`Painter`、`Canvas`、`Event`）存在。
+- `Host`、`PaintCtx`、`WindowBuilder`、`WindowHandle`、`CloseReason` 和
+  `WindowVisualState` 在每个目标上都存在。平台差异藏在宿主之后：Windows 用
+  Win32/GDI/D2D 与 UIA，Linux/X11 用 `x11rb`/AT-SPI/IBus，可选的 Wayland 宿主用
+  Wayland 协议（见[平台支持](../guides/platform-support.md)）。
 - `paint` 只能在 `ctx.dirty` 内绘制；使用 `ctx.hits(rect)` 廉价地跳过
   控件。
 - 不要在 `Host::event` 内运行模态循环：菜单和对话框都是延迟的，

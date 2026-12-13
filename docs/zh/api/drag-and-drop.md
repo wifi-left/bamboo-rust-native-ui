@@ -12,8 +12,9 @@ URL、id）中，而不是使用进程本地的值。
 （`drag_enter` / `drag_over` / `drag_leave` / `drag_drop`），并附带客户区 DIP 坐标，
 和指针事件完全一样。容器将它们路由到控件注册的源、目标和悬停回调。
 
-`DragData` 和 `DropEffect` 是跨平台模型；OLE 传输、`WindowHandle::start_drag` 以及宿主的
-系统拖拽回调仅限 Windows。没有 OLE 时，容器会保留一个窗口内回退拖拽会话。
+`DragData` 和 `DropEffect` 是跨平台模型。系统传输在 Windows 是 OLE、Linux/X11 是 XDND、
+Wayland 是 `wl_data_device`；`WindowHandle::start_drag` 与宿主的系统拖拽回调在三个后端都
+已实现。`set_system_drag_enabled(false)` 会保留窗口内回退会话。
 
 ## 关键类型
 
@@ -113,8 +114,9 @@ fn export(window: &mut WindowHandle<'_>, path: std::path::PathBuf) -> bool {
 
 ## 说明与限制
 
-- 系统拖拽仅限 Windows（OLE）。`DragData` 和 `DropEffect` 在所有平台都能编译，OLE 不可
-  用时（测试、自动化运行），容器会保留一个窗口内回退拖拽会话。
+- 系统拖拽在 Windows 用 OLE、Linux/X11 用 XDND、Wayland 用 `wl_data_device`。
+  `DragData` 和 `DropEffect` 在所有平台都能编译；禁用系统拖拽时（测试、自动化运行），
+  容器会保留一个窗口内回退会话。跨应用拖拽需要手动验证。
 - 负载只能是文本或文件列表；它必须能跨越到另一个进程后仍然存活。请将更丰富的数据编码进
   文本。
 - 用 `set_text_drag_source` 注册的绘制文本字段，仅当按下发生在未折叠选区内部时才启动拖拽；

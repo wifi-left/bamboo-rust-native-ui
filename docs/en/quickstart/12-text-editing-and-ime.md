@@ -15,8 +15,9 @@ focused painted editor.
 ## Prerequisites
 
 - The project from [03](03-first-window.md) builds and runs.
-- No extra feature. The native editor and IME callbacks are Windows-only; the
-  painted editor works on every target that can paint.
+- No extra feature. The native editor is Windows-only; the painted editor works
+  on every target, and Linux drives it with IBus (X11) or text-input v3/v1
+  (Wayland).
 
 ## New terms on this page
 

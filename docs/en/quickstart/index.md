@@ -39,9 +39,10 @@ explained in context.
 
 ## Before you start
 
-- **Operating system:** Windows 10 or Windows 11 on x64, which is the
-  configuration the framework is tested on. The window host is Windows-only;
-  the other tutorials still require it to run the result.
+- **Operating system:** Windows 10/11 on x64 is the reference configuration.
+  Linux/X11 runs the same tutorials through the default Linux host; the opt-in
+  Wayland host (`--features wayland`) runs them too. Windows-only examples
+  (native `EDIT`, UIA, shell dialogs) are called out on their pages.
 - **Rust:** a stable toolchain that supports edition 2024 (Rust 1.85 or newer).
   Install it from <https://rustup.rs> and make sure the MSVC target is active:
   `rustup show`.

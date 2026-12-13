@@ -8,15 +8,16 @@
 - 框架（`Ui<M>`）持有保留式控件树、命中测试、焦点、悬停/按下状态以及脏区追踪。它只绘制脏矩形。
 - 每个窗口一个持久的后台缓冲；只块传送脏包围盒。**空闲即零绘制。** 没有定时器就不进行周期性重绘。
 - 绘制路径上禁止分配：借用文本/脏矩形，按窗口生命周期缓存字体、画刷和转换后的图像。
-- 公开类型与平台无关。宿主边界按目标拆分：`platform/windows`（Win32/GDI/D2D）
-  与 `platform/linux`（`x11rb`、软件画板、cosmic-text）实现同一套
-  `WindowBuilder`/`WindowHandle` 接口。菜单、对话框、托盘、通知、
-  UI Automation 与 IME 仅限 Windows；在 Linux 上同名 `WindowHandle` 方法是有
-  文档的空桩（中性返回值、无效果）。Linux 已实现全局（`XGrabKey`）与窗口
-  热键、XDND 双向拖放、托盘图标（StatusNotifier + DBusMenu）、D-Bus 桌面
-  通知、基础 AT-SPI 树（Accessible/Component/Action/Value，输入框与标签的
-  `Text`，以及 cache 接口，含状态/属性/文本/播报事件）与 evdev 手柄；
-  输入法仍缺。
+- 公开类型与平台无关。宿主边界按目标拆分：`platform/windows`（Win32/GDI/D2D）、
+  `platform/linux`（`x11rb`、软件画板、cosmic-text）以及可选的
+  `platform/wayland`（`--features wayland`）实现同一套 `WindowBuilder`/
+  `WindowHandle` 接口。Windows 使用 UI Automation；Linux 通过 AT-SPI 暴露同一棵树。
+  Linux/X11 实现自绘弹出菜单、XDG portal + 主题化对话框、IBus 输入法、
+  StatusNotifier 托盘（DBusMenu）、freedesktop 通知、全局（`XGrabKey`）与窗口热键、
+  XDND 双向拖放与 evdev 手柄。Wayland 宿主复用 D-Bus 表面，并增加 `xdg_popup` 菜单、
+  `wl_data_device` 剪贴板/拖放、`zwp_text_input_v3`（v1 回退）输入法、分数缩放与
+  xdg-foreign 对话框父窗口；GNOME 46 上全局热键仍只在 X11 可用。少数仅 Windows 的
+  调用在 Linux 上仍是无害空桩（见 `docs/zh/guides/platform-support.md`）。
 - 消息：控件从 `input` 返回 `Option<M>`，其中 `M` 是应用的消息枚举。`ui.drain_messages()` 产出 `Vec<M>`。
 
 ## Crate 与依赖
@@ -454,9 +455,9 @@ ui.set_widget_registry(registry);
 7. 动态 XML 路径拒绝 `rust:` 值；编译模式接受它们。
 8. `clear_layout` 不会恢复矩形、滚动视口或内容。
 9. 滚动是由 `Ui` 管理的 `ScrollView`，而非一个控件。
-10. Windows-only 方法在 Linux 上以空桩存在（例如 `register_hotkey` 返回
-    `false`、`show_dialog` 返回 `DialogId(0)`）；不要把中性返回值当作成功。
-    见 `docs/en/guides/platform-support.md`。
+10. 大多数 Windows API 现在在 Linux 上都有实现（菜单、对话框、托盘、通知、热键、
+    拖放、AT-SPI、输入法）。仍仅 Windows 的调用在其他平台是无害空桩；不要把中性
+    返回值当作成功。见 `docs/zh/guides/platform-support.md`。
 
 ## 接下来看哪里
 

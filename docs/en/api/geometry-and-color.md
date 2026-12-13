@@ -172,7 +172,9 @@ fn repaint_two_widgets() {
   `Canvas::scale`. Value types are `Copy` with no identity — widget identity is
   `WidgetId` (see [The widget trait](./widget-trait.md)).
 - `Color` has no alpha; use `Rgba` where transparency matters.
-  `to_colorref`/`from_colorref` are Windows-only (`#[cfg(windows)]`, BGR order).
+  `to_colorref`/`from_colorref` convert to/from the Win32 `0x00BBGGRR` byte order
+  and are portable (the Linux backends and the dialog custom-color wells use
+  them too).
 - A damage list merged past `cap` becomes one bounding rectangle; `Ui` feeds it
   through `mark_dirty` / `flush_damage` (see
   [The Ui container](./ui-container.md)).

@@ -18,8 +18,9 @@ unpackaged app without a registered AUMID, or the platform unavailable), the
 window falls back to a tray-icon balloon when one is installed.
 
 `TrayIcon`, `Menu`, `Notification` and `NotificationResult` are cross-platform
-models; the tray registration, `notify` and `WindowHandle` methods are
-Windows-only.
+models. On Linux/X11 and the Wayland host the same `WindowHandle` methods serve
+`org.freedesktop.Notifications` and a StatusNotifierItem (with its menu as a
+DBusMenu); clicks arrive as `TrayEvent` on the UI thread, like Windows.
 
 ## Key types
 
@@ -140,8 +141,11 @@ fn track_changed(&mut self, title: &str, window: &mut WindowHandle<'_>) {
 
 ## Notes and limits
 
-- The tray registration and `notify` are Windows-only. `TrayIcon`,
-  `Notification` and `NotificationResult` are plain models available everywhere.
+- Tray and notifications are real on Windows (shell / WinRT) and Linux (D-Bus:
+  StatusNotifierItem + `org.freedesktop.Notifications`). A missing session bus,
+  notification daemon or StatusNotifierWatcher reports `Failed`/`false`.
+  `TrayIcon`, `Notification` and `NotificationResult` are plain models available
+  everywhere.
 - `set_tray_icon` / `set_tray_icon_at` update an existing icon in place; pass
   `None` to remove it. Icons are removed when the window is destroyed and
   re-added if Explorer restarts.

@@ -15,8 +15,9 @@
 4. A screen-reader request comes back as an `A11yAction`, which
    `Ui::apply_a11y` turns into the same input a user would produce.
 
-The model is platform-neutral; only the UIA provider and
-`WindowHandle::a11y_*` are Windows-only.
+The model is platform-neutral. Windows publishes it through UI Automation; the
+Linux hosts publish the same snapshot through AT-SPI, so
+`WindowHandle::a11y_*` exists on every target.
 
 ## Steps
 

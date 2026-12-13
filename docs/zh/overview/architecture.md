@@ -8,7 +8,7 @@
 
 | crate | 包 | 作用 |
 |---|---|---|
-| `crates/native-ui` | `bamboo-native-ui` | 框架：控件、`Ui<M>` 容器、绘制器与后端 trait，以及平台宿主（`WindowBuilder`、`WindowHandle`，Windows 与 Linux/X11）。 |
+| `crates/native-ui` | `bamboo-native-ui` | 框架：控件、`Ui<M>` 容器、绘制器与后端 trait，以及平台宿主（`WindowBuilder`、`WindowHandle`，Windows、Linux/X11 与可选的 Wayland 宿主）。 |
 | `crates/layout-core` | `bamboo-native-ui-layout-core` | 平台中立的 `.buixml` / `.buitheme` 模型、值类型、规范写入器和生成哈希。XML 读取器位于其 `parse` 特性之后。 |
 | `crates/layout-codegen` | `bamboo-native-ui-layout-codegen` | 库加 CLI，将 `.buixml` 文档转换为普通 Rust 模块（一个 `CompiledLayout` 静态量和 `install` 函数）。 |
 | `crates/layout-macros` | `bamboo-native-ui-layout-macros` | `layout_xml!` 过程宏：在编译期展开代码生成输出，无需单独的生成步骤。 |
@@ -54,11 +54,14 @@
   └────────────────────────────────────┘
 ```
 
-宿主边界按目标拆分：`platform/windows`（Win32/GDI/Direct2D）与
-`platform/linux`（`x11rb`、软件画板与 cosmic-text）实现同一套
-`Host`/`WindowHandle` 接口。`windows` 与 X11/D-Bus（`x11rb`、`zbus`）crate 都是
-按目标引入的依赖；`Painter`/`Canvas` 之上的内容保持可移植，这正是控件测试
-可以在没有窗口的情况下运行的原因。原生菜单、对话框、托盘与 IME 在两端都已实现（Linux 为无 GTK 实现）；UI Automation 仅限 Windows，Linux 改为提供 AT-SPI，另有少数 Windows 专属 `WindowHandle` 调用是有文档的空桩（见[平台支持](../guides/platform-support.md)）。
+宿主边界按目标拆分：`platform/windows`（Win32/GDI/Direct2D）、
+`platform/linux`（`x11rb`、软件画板与 cosmic-text）以及可选的
+`platform/wayland`（`--features wayland`）实现同一套 `Host`/`WindowHandle` 接口。
+`windows`、X11/D-Bus（`x11rb`、`zbus`）与 Wayland 客户端 crate 都是按目标引入的
+依赖；`Painter`/`Canvas` 之上的内容保持可移植，这正是控件测试可以在没有窗口的
+情况下运行的原因。菜单、对话框、托盘与 IME 在每个目标上都已实现（Linux 为无 GTK
+实现）；Windows 用 UI Automation，Linux 提供 AT-SPI，另有少数 Windows 专属
+`WindowHandle` 调用是有文档的空桩（见[平台支持](../guides/platform-support.md)）。
 
 ## 消息流程
 

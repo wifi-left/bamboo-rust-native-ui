@@ -16,11 +16,13 @@
 | `layout-compiled` | 否 | 对生成 Rust 的运行时支持：`layout_xml::compiled::CompiledLayout`、`Ui::apply_compiled`。无 XML 解析器。 | 无 |
 | `debug-form` | 否 | `Ui::debug_snapshot`、`DebugSnapshot`、`PaintStats` 和诊断环形缓冲区。 | 无直接依赖；**隐含 `layout-xml`** |
 | `custom-backend` | 否 | `CustomBackend`、`SurfaceInfo`、`FrameInfo` 与 `WindowBuilder::custom_backend`，用于应用侧 GPU/Vulkan 呈现器。 | `raw-window-handle` 0.6（可选） |
+| `wayland` | 否 | 用 Wayland 宿主替换 Linux/X11 宿主（`xdg-shell`、`xdg_popup`、`wl_data_device`、text input、分数缩放）。仅 Linux。 | `wayland-client`、`wayland-protocols`（Linux 目标） |
 
 `gdi` 在 Linux 上不生效：crate 会编译 `platform/linux`（X11 宿主、软件画板、
 cosmic-text 与 freedesktop 通知），并引入 `x11rb`、`cosmic-text`、`libc`、
-`zbus`。`x11`/`software` 特性名保留给将来的裁剪；Linux 后端始终存在，默认
-构建就能打开窗口。
+`zbus`；`--features wayland` 会把该宿主替换为 `platform/wayland` 并加入
+Wayland 客户端 crate。`x11`/`software` 特性名保留给将来的裁剪；Linux 后端
+始终存在，默认构建就能打开窗口。
 
 控件声明的皮肤类型（`SkinAttrDecl`、`SkinValue`、`SkinElement`）
 以及 `Widget` 皮肤方法是**无条件**编译的。第三方

@@ -10,8 +10,8 @@
 
 编写发生在两处：控件返回 `A11yInfo` 描述其角色、名称、值和已发布的子项；应用则从
 `Host::a11y_nodes` 返回该快照，并用 `Ui::apply_a11y` 应用传入的 `A11yAction`，接通
-宿主。UIA 提供程序仅限 Windows（`platform::uia`），但 `a11y` 中的模型以及 `A11yRole`
-词汇表跨平台。
+宿主。Windows 通过 UIA（`platform::uia`）暴露这棵树；Linux/X11 与可选的 Wayland 宿主
+通过 AT-SPI 暴露同一快照。`a11y` 中的模型以及 `A11yRole` 词汇表跨平台。
 
 ## 关键类型
 
@@ -183,8 +183,9 @@ fn a11y_action(&mut self, action: A11yAction, window: &mut WindowHandle<'_>) {
 
 ## 说明与限制
 
-- UIA 提供程序仅限 Windows（`#[cfg(windows)]`，`platform::uia`）。模型与角色词汇表在所有
-  平台都能编译；只有提供程序和 `WindowHandle::a11y_*` 受 Windows 门控。
+- UIA 提供程序仅限 Windows（`#[cfg(windows)]`，`platform::uia`）；Linux/X11 与 Wayland
+  通过 AT-SPI 提供同一快照（`a11y_refresh`/`a11y_focus`/`a11y_announce*`）。模型与角色
+  词汇表在所有平台都能编译，`WindowHandle::a11y_*` 在两个平台都存在。
 - `Host::a11y_nodes` 默认返回空树；未实现它的宿主不会公开任何内容。`Ui::a11y_nodes` 是
   常规实现体。
 - 在页面重建或布局变化后调用 `WindowHandle::a11y_refresh`，以便下一次屏幕阅读器请求重建

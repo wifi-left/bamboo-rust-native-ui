@@ -11,8 +11,10 @@ registration). Plain printable keys require a modifier: `parse` rejects a bare
 `A` because a global `A` shortcut would swallow ordinary typing everywhere.
 
 The `Hotkey` and `HotkeyModifiers` models plus `parse`/`label` are
-cross-platform. Registration, capture and the `Host`/`WindowHandle` callbacks are
-Windows-only.
+cross-platform. Registration, capture and the `Host`/`WindowHandle` callbacks
+run on Windows and Linux/X11 (`RegisterHotKey` and `XGrabKey`). The Wayland
+host registers window shortcuts only; global hotkeys need the
+GlobalShortcuts portal (GNOME 48+/KDE) and are not implemented.
 
 ## Key types
 
@@ -137,8 +139,9 @@ fn hotkey_captured(&mut self, hotkey: Option<Hotkey>, window: &mut WindowHandle<
   automatically.
 - Persist `hotkey.label()` strings; restore with `register_hotkey` after checking
   the `bool` result (the system may already own the chord).
-- All registration and capture are Windows-only; the parse/label models are
-  cross-platform.
+- Registration and capture run on Windows (RegisterHotKey) and Linux/X11
+  (XGrabKey plus host-matched window shortcuts). The Wayland host has window
+  shortcuts only; the parse/label models are cross-platform.
 
 ## See also
 

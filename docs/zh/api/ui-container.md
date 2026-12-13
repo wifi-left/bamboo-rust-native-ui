@@ -17,9 +17,8 @@
 （`WindowHandle` 实现了它），而 `&mut impl UiHost` 会添加原生编辑器、
 工具提示、剪贴板、上下文菜单和拖动钩子。除了
 `invalidate` 之外，每个 `UiHost` 方法都有空操作（no-op）默认实现，因此测试用的 sink 就是 `impl UiHost for Sink {}`。
-`Ui` 是平台无关的；`UiHost`、`WindowHandle` 和窗口则
-仅限 Windows。`paint` 需要一个 `PaintCtx`（见
-[宿主与窗口](./host-and-window.md)）。
+`Ui` 是平台无关的；`UiHost`、`WindowHandle` 和窗口在每个目标上都存在。`paint`
+需要一个 `PaintCtx`（见[宿主与窗口](./host-and-window.md)）。
 
 ## 关键类型
 

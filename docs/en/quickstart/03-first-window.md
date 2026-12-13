@@ -57,8 +57,10 @@ every later quickstart modifies.
 - **`WindowBuilder`** creates the native window, runs the message loop and owns
   the back buffer. `WindowBuilder::new(host)` takes your `Host` by value; the
   chain ends in `run()`, which blocks until the window closes. The Windows
-  host paints with GDI/Direct2D; Linux/X11 uses the software canvas. Native
-  menus, dialogs, tray, UI Automation and IME remain Windows-only.
+  host paints with GDI/Direct2D; Linux/X11 uses the software canvas, and the
+  opt-in Wayland host (`--features wayland`) paints through the same software
+  canvas. Windows uses UIA; Linux exposes the tree through AT-SPI, implements
+  menus, dialogs, tray, notifications and IME over D-Bus/XDG protocols.
 - **`Host`** is the application side of the window. It is a trait, which in Rust
   means an interface: a set of methods with signatures. You write
   `impl Host for App` and fill in the callbacks. Only `paint` is required; the

@@ -13,8 +13,9 @@ id 的 `TrayEvent` 在 UI 线程上到达。
 （WinRT `ToastNotificationManager`）投递它。Toast 无法显示时（未注册 AUMID 的未打包
 应用，或平台不可用），若已安装托盘图标，窗口会回退到托盘图标气泡。
 
-`TrayIcon`、`Menu`、`Notification` 和 `NotificationResult` 是跨平台模型；托盘注册、
-`notify` 以及 `WindowHandle` 方法仅限 Windows。
+`TrayIcon`、`Menu`、`Notification` 和 `NotificationResult` 是跨平台模型。在 Linux/X11
+与 Wayland 宿主上，同名 `WindowHandle` 方法投递 `org.freedesktop.Notifications` 并注册
+StatusNotifierItem（菜单走 DBusMenu）；点击同样以 `TrayEvent` 在 UI 线程到达。
 
 ## 关键类型
 
@@ -133,8 +134,10 @@ fn track_changed(&mut self, title: &str, window: &mut WindowHandle<'_>) {
 
 ## 说明与限制
 
-- 托盘注册和 `notify` 仅限 Windows。`TrayIcon`、`Notification` 和 `NotificationResult` 是
-  可在任何地方使用的纯模型。
+- 托盘与通知在 Windows（Shell / WinRT）和 Linux（D-Bus：StatusNotifierItem +
+  `org.freedesktop.Notifications`）上都是真实实现。缺少会话总线、通知守护进程或
+  StatusNotifierWatcher 时返回 `Failed`/`false`。`TrayIcon`、`Notification` 和
+  `NotificationResult` 是可在任何地方使用的纯模型。
 - `set_tray_icon` / `set_tray_icon_at` 会就地更新现有图标；传入 `None` 可移除它。窗口销毁时
   图标会被移除，并在资源管理器重启后重新添加。
 - 在 `TrayEvent::Action { RightClick }` 之后，右键点击仍会显示该图标的菜单；该通知让应用得

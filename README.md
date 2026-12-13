@@ -21,10 +21,11 @@ framework keeps the opposite contract:
 - Paint-path allocations are forbidden; brushes, fonts and converted images are
   cached for the lifetime of the window.
 - Public types are platform-neutral. Windows paints with GDI/Direct2D; the
-  Linux/X11 host uses a portable BGRA software canvas and cosmic-text. Native
-  menus, dialogs, tray, UI Automation and IME remain Windows-only; on Linux the
-  same `WindowHandle` methods are documented stubs, so cross-platform code
-  compiles without `cfg`. See
+  Linux/X11 host uses a portable BGRA software canvas and cosmic-text, and the
+  opt-in Wayland host paints through the same canvas. Windows uses UI
+  Automation; Linux exposes the tree through AT-SPI and implements menus,
+  dialogs, tray, notifications and IME over D-Bus/XDG protocols, so
+  cross-platform code compiles without `cfg`. See
   [Platform support](docs/en/guides/platform-support.md).
 
 ## Features
@@ -41,10 +42,16 @@ framework keeps the opposite contract:
 - `.buitheme` theme documents that declare a whole palette (`theme-xml`).
 - GDI default, Direct2D software/hardware backends.
 - Linux/X11 core: window host, BGRA software canvas + cosmic-text, MIT-SHM
-  presentation (PutImage fallback), clipboard and painted text editors, global
-  (`XGrabKey`) and window hotkeys, XDND drag and drop, D-Bus notifications and
-  tray icons with menus, basic AT-SPI accessibility, evdev gamepads. The
-  native menus/dialogs/UIA/IME remain Windows-only.
+  presentation (PutImage fallback), clipboard and painted text editors,
+  self-painted popup menus and tooltips, XDG portal + themed dialogs, IBus IME,
+  global (`XGrabKey`) and window hotkeys, XDND drag and drop, D-Bus
+  notifications and StatusNotifier tray icons with DBusMenu, AT-SPI
+  accessibility, evdev gamepads.
+- Opt-in Wayland host (`--features wayland`): `xdg-shell` + client-side
+  decorations, `xdg_popup` menus, `wl_data_device` clipboard and drag and drop,
+  `zwp_text_input_v3` (v1 fallback) IME, `wp_fractional_scale_v1` +
+  `wp_viewporter` scaling, xdg-foreign dialog parents, and the same D-Bus
+  surfaces as X11. Global hotkeys stay X11-only on GNOME 46.
 - Application-provided GPU/Vulkan presenters through `custom-backend` (the
   standalone wgpu example lives in `examples/custom-backend-wgpu`; the main
   crate never depends on wgpu).
