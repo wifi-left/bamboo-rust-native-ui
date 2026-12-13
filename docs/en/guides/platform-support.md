@@ -210,8 +210,10 @@ surface is either a D-Bus protocol or painted by the framework itself:
   client-side decorations (title bar, close button, drag; server-side when the
   compositor offers `xdg-decoration`). Popup menus use `xdg_popup` with the
   shared menu layout and painting, including nested submenus and viewport
-  clamping/scrolling. Text clipboard copy/paste uses `wl_data_device`; still to
-  come on Wayland: drag and drop, `zwp_text_input_v3` IME, and fractional scale.
+  clamping/scrolling. Text clipboard copy/paste and drag and drop use
+  `wl_data_device` — text and `text/uri-list` files in both directions, with the
+  source serving the payload at drop time. Still to come on Wayland:
+  `zwp_text_input_v3` IME and fractional scale.
   Global hotkeys stay X11-only on Ubuntu 24.04's GNOME 46; the GlobalShortcuts
   portal arrives with GNOME 48 (KDE supports it earlier).
 - Richer drag payloads (XDND `DragData` carries text or files).

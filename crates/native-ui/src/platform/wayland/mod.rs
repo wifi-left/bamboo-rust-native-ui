@@ -37,7 +37,7 @@ use crate::backend::Renderer;
 use crate::backend::linux::software::{SoftwareCanvas, SoftwareResources};
 use crate::color::Rgba;
 use crate::dialog::{Dialog, DialogId, MessageIcon};
-use crate::drag::DragData;
+use crate::drag::{DragData, DropEffect};
 use crate::event::{
     Cursor, Event as UiEvent, KeyCode, KeyEvent, MouseButton, PointerModifiers,
 };
@@ -281,6 +281,145 @@ fn is_text_mime(mime: &str) -> bool {
     mime == "text/plain;charset=utf-8" || mime == "text/plain" || mime == "UTF8_STRING"
 }
 
+/// Choose the payload kind and MIME for an incoming drag: a file list wins
+/// over text, then the first text MIME the source offered.
+fn drag_mime_for(mimes: &[String]) -> Option<(bool, &str)> {
+    if mimes.iter().any(|mime| mime == "text/uri-list") {
+        return Some((true, "text/uri-list"));
+    }
+    for mime in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] {
+        if mimes.iter().any(|offered| offered == mime) {
+            return Some((false, mime));
+        }
+    }
+    None
+}
+
+/// Percent-encode a URI path (RFC 3986 unreserved characters and `/` stay).
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Decode `%XX` escapes in a URI path (UTF-8); invalid escapes stay literal.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(value) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                out.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The `text/uri-list` payload for a file drag (one `file://` URI per line).
+fn build_uri_list(data: &DragData) -> String {
+    match data {
+        DragData::Files(paths) => {
+            let mut out = String::new();
+            for path in paths {
+                out.push_str("file://");
+                out.push_str(&percent_encode(&path.to_string_lossy()));
+                out.push_str("\r\n");
+            }
+            out
+        }
+        DragData::Text(text) => text.clone(),
+    }
+}
+
+/// The local path of a `file:` URI, or `None` for another scheme.
+fn file_uri_path(uri: &str) -> Option<std::path::PathBuf> {
+    let rest = uri.strip_prefix("file:")?;
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let path = if rest.starts_with('/') {
+        rest
+    } else {
+        &rest[rest.find('/')?..]
+    };
+    Some(std::path::PathBuf::from(percent_decode(path)))
+}
+
+/// Turn a `text/uri-list` payload into file paths, or a `text/plain` payload
+/// into text. `#` lines are comments; non-`file:` URIs stay text.
+fn parse_drop_text(text: &str, prefer_files: bool) -> DragData {
+    let mut files = Vec::new();
+    let mut other = String::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match file_uri_path(line) {
+            Some(path) => files.push(path),
+            None => {
+                if !other.is_empty() {
+                    other.push('\n');
+                }
+                other.push_str(line);
+            }
+        }
+    }
+    if prefer_files && !files.is_empty() {
+        DragData::Files(files)
+    } else if !other.is_empty() {
+        DragData::Text(other)
+    } else {
+        DragData::Files(files)
+    }
+}
+
+/// Map a `wl_data_source.action` value to the host's drop effect.
+fn dnd_effect(action: WEnum<wl_data_device_manager::DndAction>) -> DropEffect {
+    let WEnum::Value(action) = action else {
+        return DropEffect::None;
+    };
+    if action.contains(wl_data_device_manager::DndAction::Copy) {
+        DropEffect::Copy
+    } else if action.contains(wl_data_device_manager::DndAction::Move) {
+        DropEffect::Move
+    } else {
+        DropEffect::None
+    }
+}
+
+/// Read one MIME payload from a drag offer through a pipe (300 ms cap, like
+/// the clipboard).
+fn read_offer(
+    offer: &wl_data_offer::WlDataOffer,
+    mime: &str,
+    connection: Option<&Connection>,
+) -> Option<String> {
+    let (read_fd, write_fd) = make_pipe().ok()?;
+    offer.receive(mime.to_string(), write_fd.as_fd());
+    if let Some(connection) = connection {
+        let _ = connection.flush();
+    }
+    drop(write_fd);
+    let bytes = read_pipe(read_fd, 300);
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&bytes).to_string())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Host state
 // ---------------------------------------------------------------------------
@@ -307,6 +446,20 @@ struct WindowState {
     clipboard_offer: Option<wl_data_offer::WlDataOffer>,
     clipboard_mimes: Vec<String>,
     pending_mimes: Vec<String>,
+    /// The offer the pointer is dragging over the window (target half).
+    drag_offer: Option<wl_data_offer::WlDataOffer>,
+    drag_mimes: Vec<String>,
+    drag_mime: Option<String>,
+    drag_uri: bool,
+    drag_pos: Point,
+    drag_entered: bool,
+    /// The drag this window started (source half).
+    drag_source: Option<wl_data_source::WlDataSource>,
+    drag_payload: Option<DragData>,
+    drag_action: DropEffect,
+    /// The last pointer-button press serial, required by `start_drag`.
+    pointer_press_serial: Option<u32>,
+    system_drag: bool,
     queue_handle: Option<QueueHandle<WindowState>>,
     connection: Option<Connection>,
     last_serial: u32,
@@ -628,6 +781,46 @@ impl WindowState {
         if let Some(connection) = self.connection.as_ref() {
             let _ = connection.flush();
         }
+    }
+
+    fn start_drag(&mut self, data: DragData) -> bool {
+        if !self.system_drag || data.is_empty() {
+            return false;
+        }
+        let (Some(qh), Some(manager), Some(device), Some(surface)) = (
+            self.queue_handle.clone(),
+            self.data_manager.clone(),
+            self.data_device.clone(),
+            self.surface.clone(),
+        ) else {
+            return false;
+        };
+        // `start_drag` needs the serial of the implicit grab: the button press
+        // that started the application's drag.
+        let Some(serial) = self.pointer_press_serial else {
+            return false;
+        };
+        if let Some(source) = self.drag_source.take() {
+            source.destroy();
+        }
+        let source = manager.create_data_source(&qh, ());
+        match &data {
+            DragData::Text(_) => {
+                for mime in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] {
+                    source.offer(mime.to_string());
+                }
+            }
+            DragData::Files(_) => source.offer("text/uri-list".to_string()),
+        }
+        source.set_actions(wl_data_device_manager::DndAction::Copy);
+        device.start_drag(Some(&source), &surface, None, serial);
+        self.drag_action = DropEffect::None;
+        self.drag_payload = Some(data);
+        self.drag_source = Some(source);
+        if let Some(connection) = self.connection.as_ref() {
+            let _ = connection.flush();
+        }
+        true
     }
 
     fn request_close(&mut self) {
@@ -1190,6 +1383,19 @@ impl WindowState {
         }
     }
 
+    fn drag_point(&self, x: f32, y: f32) -> Point {
+        let chrome = self.chrome_dip();
+        Point::new(x, (y - chrome).max(0.0))
+    }
+
+    fn drag_hint(&self) -> DragData {
+        if self.drag_uri {
+            DragData::Files(Vec::new())
+        } else {
+            DragData::Text(String::new())
+        }
+    }
+
     fn menu_activate(
         &mut self,
         index: usize,
@@ -1269,8 +1475,8 @@ pub struct WindowHandle<'a> {
 }
 
 impl UiHost for WindowHandle<'_> {
-    fn start_drag(&mut self, _data: DragData) -> bool {
-        false
+    fn start_drag(&mut self, data: DragData) -> bool {
+        self.state.start_drag(data)
     }
 
     fn set_tooltip(&mut self, _target: Option<TooltipRequest<'_>>) {}
@@ -1320,14 +1526,16 @@ impl WindowHandle<'_> {
         self.state.size
     }
 
-    pub fn start_drag(&mut self, _data: DragData) -> bool {
-        false
+    pub fn start_drag(&mut self, data: DragData) -> bool {
+        self.state.start_drag(data)
     }
 
-    pub fn set_system_drag_enabled(&mut self, _enabled: bool) {}
+    pub fn set_system_drag_enabled(&mut self, enabled: bool) {
+        self.state.system_drag = enabled;
+    }
 
     pub fn system_drag_enabled(&self) -> bool {
-        false
+        self.state.system_drag
     }
 
     pub fn hwnd(&self) -> isize {
@@ -2109,6 +2317,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 let chrome = state.chrome_dip();
                 match button_state {
                     WEnum::Value(wl_pointer::ButtonState::Pressed) => {
+                        state.pointer_press_serial = Some(serial);
                         if y < chrome {
                             if state.close_hit(x, y) {
                                 state.request_close();
@@ -2197,13 +2406,93 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WindowState {
                 state.clipboard_mimes = std::mem::take(&mut state.pending_mimes);
                 state.clipboard_offer = id;
             }
-            wl_data_device::Event::Enter { id, .. } => {
-                // Drag and drop is a later stage; refuse the offer so the
-                // source can finish instead of waiting.
-                state.pending_mimes.clear();
-                if let Some(offer) = id {
+            wl_data_device::Event::Enter {
+                serial, x, y, id, ..
+            } => {
+                state.drag_offer = None;
+                state.drag_mimes = std::mem::take(&mut state.pending_mimes);
+                let Some(offer) = id else {
+                    return;
+                };
+                let Some((uri, mime)) = drag_mime_for(&state.drag_mimes) else {
+                    // Neither a file list nor text: refuse the offer so the
+                    // source can finish instead of waiting.
+                    offer.destroy();
+                    return;
+                };
+                state.drag_uri = uri;
+                state.drag_mime = Some(mime.to_string());
+                state.drag_pos = state.drag_point(x as f32, y as f32);
+                state.drag_entered = true;
+                offer.accept(serial, Some(mime.to_string()));
+                offer.set_actions(
+                    wl_data_device_manager::DndAction::Copy,
+                    wl_data_device_manager::DndAction::Copy,
+                );
+                state.drag_offer = Some(offer);
+                let payload = state.drag_hint();
+                let pos = state.drag_pos;
+                let _ = state
+                    .with_host(|host, window| host.drag_enter(&payload, pos, window));
+            }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                if state.drag_offer.is_none() {
+                    return;
+                }
+                state.drag_pos = state.drag_point(x as f32, y as f32);
+                let payload = state.drag_hint();
+                let pos = state.drag_pos;
+                let _ = state
+                    .with_host(|host, window| host.drag_over(&payload, pos, window));
+            }
+            wl_data_device::Event::Leave => {
+                if let Some(offer) = state.drag_offer.take() {
                     offer.destroy();
                 }
+                let was_entered = std::mem::take(&mut state.drag_entered);
+                state.drag_mime = None;
+                state.drag_uri = false;
+                state.drag_mimes.clear();
+                if was_entered {
+                    let _ = state.with_host(|host, window| host.drag_leave(window));
+                }
+            }
+            wl_data_device::Event::Drop => {
+                let Some(offer) = state.drag_offer.take() else {
+                    return;
+                };
+                let mime = state.drag_mime.take();
+                let uri = state.drag_uri;
+                let connection = state.connection.clone();
+                let text = mime.and_then(|mime| read_offer(&offer, &mime, connection.as_ref()));
+                let payload = match text {
+                    Some(text) => parse_drop_text(&text, uri),
+                    None => state.drag_hint(),
+                };
+                let pos = state.drag_pos;
+                let mut effect = state
+                    .with_host(|host, window| host.drag_drop(payload.clone(), pos, window))
+                    .unwrap_or(DropEffect::None);
+                // A drop no widget claimed still reports its files, mirroring
+                // `WM_DROPFILES` on Windows and the XDND target.
+                if !effect.accepted() {
+                    if let DragData::Files(paths) = &payload {
+                        if !paths.is_empty() {
+                            let paths: Vec<String> = paths
+                                .iter()
+                                .map(|path| path.to_string_lossy().into_owned())
+                                .collect();
+                            let _ = state
+                                .with_host(|host, window| host.files_dropped(paths, window));
+                            effect = DropEffect::Copy;
+                        }
+                    }
+                }
+                offer.finish();
+                offer.destroy();
+                state.drag_entered = false;
+                state.drag_uri = false;
+                state.drag_mimes.clear();
             }
             _ => {}
         }
@@ -2232,20 +2521,57 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WindowState {
 impl Dispatch<wl_data_source::WlDataSource, ()> for WindowState {
     fn event(
         state: &mut Self,
-        _source: &wl_data_source::WlDataSource,
+        source: &wl_data_source::WlDataSource,
         event: wl_data_source::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        let is_drag = state.drag_source.as_ref() == Some(source);
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
-                if is_text_mime(&mime_type) {
+                let data = if is_drag {
+                    state.drag_payload.as_ref().map(|payload| match payload {
+                        DragData::Files(_) => build_uri_list(payload),
+                        DragData::Text(text) if is_text_mime(&mime_type) => text.clone(),
+                        DragData::Text(_) => String::new(),
+                    })
+                } else if is_text_mime(&mime_type) {
+                    Some(state.clipboard.clone())
+                } else {
+                    None
+                };
+                if let Some(data) = data {
                     let mut file = std::fs::File::from(fd);
-                    let _ = file.write_all(state.clipboard.as_bytes());
+                    let _ = file.write_all(data.as_bytes());
                 }
             }
-            wl_data_source::Event::Cancelled => state.data_source = None,
+            wl_data_source::Event::Cancelled => {
+                if is_drag {
+                    state.drag_source = None;
+                    state.drag_payload = None;
+                    state.drag_action = DropEffect::None;
+                    let _ = state
+                        .with_host(|host, window| host.drag_finished(DropEffect::None, window));
+                } else {
+                    state.data_source = None;
+                }
+            }
+            wl_data_source::Event::Action { dnd_action } => {
+                if is_drag {
+                    state.drag_action = dnd_effect(dnd_action);
+                }
+            }
+            wl_data_source::Event::DndFinished => {
+                if is_drag {
+                    let effect = state.drag_action;
+                    state.drag_source = None;
+                    state.drag_payload = None;
+                    state.drag_action = DropEffect::None;
+                    let _ = state
+                        .with_host(|host, window| host.drag_finished(effect, window));
+                }
+            }
             _ => {}
         }
     }
@@ -2562,6 +2888,17 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         clipboard_offer: None,
         clipboard_mimes: Vec::new(),
         pending_mimes: Vec::new(),
+        drag_offer: None,
+        drag_mimes: Vec::new(),
+        drag_mime: None,
+        drag_uri: false,
+        drag_pos: Point::new(0.0, 0.0),
+        drag_entered: false,
+        drag_source: None,
+        drag_payload: None,
+        drag_action: DropEffect::None,
+        pointer_press_serial: None,
+        system_drag: true,
         queue_handle: Some(qh.clone()),
         connection: Some(conn.clone()),
         last_serial: 0,
@@ -2812,5 +3149,73 @@ mod tests {
         assert_eq!(wire_key(42 + 8, false), None);
         // A code below the wire offset cannot be an evdev key.
         assert_eq!(wire_key(7, false), None);
+    }
+
+    #[test]
+    fn drag_mime_prefers_files_then_text() {
+        let mimes = |list: &[&str]| {
+            list.iter()
+                .map(|mime| (*mime).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            drag_mime_for(&mimes(&["text/plain", "text/uri-list"])),
+            Some((true, "text/uri-list"))
+        );
+        assert_eq!(
+            drag_mime_for(&mimes(&["text/plain", "text/plain;charset=utf-8"])),
+            Some((false, "text/plain;charset=utf-8"))
+        );
+        assert_eq!(drag_mime_for(&mimes(&["image/png"])), None);
+    }
+
+    #[test]
+    fn uri_list_round_trips() {
+        let data = DragData::files(["/tmp/a b.png", "/tmp/café.txt"]);
+        let list = build_uri_list(&data);
+        assert_eq!(
+            list,
+            "file:///tmp/a%20b.png\r\nfile:///tmp/caf%C3%A9.txt\r\n"
+        );
+        assert_eq!(
+            parse_drop_text(&list, true),
+            DragData::Files(vec![
+                std::path::PathBuf::from("/tmp/a b.png"),
+                std::path::PathBuf::from("/tmp/café.txt"),
+            ])
+        );
+    }
+
+    #[test]
+    fn text_drops_keep_non_file_uris_as_text() {
+        let text = "# comment\r\nfile:///tmp/one.txt\r\nhttps://example.com/x\r\n";
+        assert_eq!(
+            parse_drop_text(text, true),
+            DragData::Files(vec![std::path::PathBuf::from("/tmp/one.txt")])
+        );
+        assert_eq!(
+            parse_drop_text("hello\r\n", false),
+            DragData::Text("hello".to_string())
+        );
+        assert_eq!(
+            parse_drop_text("https://example.com/x\r\n", false),
+            DragData::Text("https://example.com/x".to_string())
+        );
+    }
+
+    #[test]
+    fn dnd_actions_map_to_drop_effects() {
+        assert_eq!(
+            dnd_effect(WEnum::Value(wl_data_device_manager::DndAction::Copy)),
+            DropEffect::Copy
+        );
+        assert_eq!(
+            dnd_effect(WEnum::Value(wl_data_device_manager::DndAction::Move)),
+            DropEffect::Move
+        );
+        assert_eq!(
+            dnd_effect(WEnum::Value(wl_data_device_manager::DndAction::None)),
+            DropEffect::None
+        );
     }
 }
