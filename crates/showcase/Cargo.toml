@@ -23,6 +23,8 @@ m7 = [
     "bamboo-native-ui/debug-form",
     "bamboo-native-ui/theme-xml",
 ]
+# P5k: run the showcase on the Wayland host (Linux) instead of X11.
+wayland = ["bamboo-native-ui/wayland"]
 
 [dependencies]
 bamboo-native-ui = { path = "../native-ui" }

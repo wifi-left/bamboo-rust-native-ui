@@ -1,0 +1,1591 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 wifi-left
+
+//! Wayland host (P5k, stage 1).
+//!
+//! Enabled with `--features wayland` on Linux. It opens an `xdg_toplevel`
+//! through `wl_shm`, paints with the portable [`SoftwareCanvas`] the X11 host
+//! also uses, and maps `wl_seat` pointer/keyboard input to the neutral
+//! [`UiEvent`](crate::event::Event). Tray, notifications, AT-SPI and the XDG
+//! portal dialogs are surface-independent and stay staged for a later round;
+//! menus, dialogs, hotkeys and IME on this backend are stubs for now.
+//!
+//! WSLg advertises `xdg_wm_base`, `wl_shm`, `wl_seat`, `wl_data_device_manager`
+//! and `wp_viewporter`, but no `xdg-decoration`, no fractional-scale and only
+//! `zwp_text_input_manager_v1`; the host therefore draws no server title bar and
+//! defers IME to a real desktop.
+
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::time::Duration;
+
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
+};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+use crate::a11y::AnnouncementPriority;
+use crate::backend::Renderer;
+use crate::backend::linux::software::{SoftwareCanvas, SoftwareResources};
+use crate::color::Rgba;
+use crate::dialog::{Dialog, DialogId, MessageIcon};
+use crate::drag::DragData;
+use crate::event::{
+    Cursor, Event as UiEvent, KeyCode, KeyEvent, MouseButton, PointerModifiers,
+};
+use crate::geometry::{Point, Rect, Size};
+use crate::host::{CloseReason, Host, PaintCtx, WindowVisualState};
+use crate::hotkey::Hotkey;
+use crate::menu::{Menu, MenuBarModel, MenuSource};
+use crate::notification::{Notification, NotificationResult};
+use crate::theme::{Palette, ThemeSettings};
+use crate::tray::TrayIcon;
+use crate::ui::{ContextMenuRequest, TooltipRequest, UiHost};
+use crate::WidgetId;
+
+use super::RunResult;
+
+/// Marker for "a notch scrolls a page" in [`wheel_lines`].
+pub const WHEEL_PAGE_LINES: f32 = 100.0;
+
+/// Lines one wheel notch scrolls on Wayland (no portable system setting).
+pub const fn wheel_lines() -> f32 {
+    3.0
+}
+
+/// Height of the client-side title bar (DIPs). WSLg advertises no
+/// `xdg-decoration`, so the host draws its own frame.
+const TITLE_H: f32 = 30.0;
+/// Width of the client-side border (DIPs).
+const BORDER: f32 = 1.0;
+
+fn put_px(buffer: &mut [u8], stride: usize, width: usize, height: usize, x: usize, y: usize, bgra: [u8; 4]) {
+    if x >= width || y >= height {
+        return;
+    }
+    let index = y * stride + x * 4;
+    if index + 4 <= buffer.len() {
+        buffer[index..index + 4].copy_from_slice(&bgra);
+    }
+}
+
+fn fill_rect(
+    buffer: &mut [u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    bgra: [u8; 4],
+) {
+    for y in y0..y1.min(height) {
+        for x in x0..x1.min(width) {
+            put_px(buffer, stride, width, height, x, y, bgra);
+        }
+    }
+}
+
+/// Paint the title bar (rows `0..title_px`) into the top strip of the buffer.
+fn draw_chrome(
+    buffer: &mut [u8],
+    width: usize,
+    title_px: usize,
+    stride: usize,
+    scale: f32,
+    close_hover: bool,
+) {
+    let background = [48, 45, 44, 255];
+    fill_rect(buffer, stride, width, title_px, 0, 0, width, title_px, background);
+
+    // A close button at the right of the title bar.
+    let box_size = (((TITLE_H - 12.0) * scale).round() as usize).clamp(12, title_px.max(12));
+    let margin = (8.0 * scale).round() as usize;
+    let x0 = width.saturating_sub(box_size + margin);
+    let y0 = title_px.saturating_sub(box_size) / 2;
+    let fill = if close_hover {
+        [74, 74, 214, 255]
+    } else {
+        [58, 58, 58, 255]
+    };
+    fill_rect(
+        buffer,
+        stride,
+        width,
+        title_px,
+        x0,
+        y0,
+        x0 + box_size,
+        y0 + box_size,
+        fill,
+    );
+
+    // A small "x" inside the close button.
+    let inset = (box_size / 4).max(2);
+    let ink = [220, 220, 220, 255];
+    let span = box_size.saturating_sub(inset * 2);
+    for step in 0..span {
+        put_px(buffer, stride, width, title_px, x0 + inset + step, y0 + inset + step, ink);
+        put_px(
+            buffer,
+            stride,
+            width,
+            title_px,
+            x0 + box_size - inset - 1 - step,
+            y0 + inset + step,
+            ink,
+        );
+    }
+}
+
+/// Paint a 1-DIP border around the content region (under the title bar).
+fn draw_border(buffer: &mut [u8], width: usize, height: usize, stride: usize, scale: f32) {
+    let border = ((BORDER * scale).round() as usize).max(1);
+    let color = [78, 76, 74, 255];
+    fill_rect(buffer, stride, width, height, 0, 0, border, height, color);
+    fill_rect(
+        buffer,
+        stride,
+        width,
+        height,
+        width.saturating_sub(border),
+        0,
+        width,
+        height,
+        color,
+    );
+    fill_rect(
+        buffer,
+        stride,
+        width,
+        height,
+        0,
+        height.saturating_sub(border),
+        width,
+        height,
+        color,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Shared memory
+// ---------------------------------------------------------------------------
+
+struct Mapped {
+    ptr: *mut u8,
+    len: usize,
+    file: std::fs::File,
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len);
+        }
+    }
+}
+
+fn create_shm_file(size: usize) -> io::Result<std::fs::File> {
+    let name = std::ffi::CString::new("bamboo-wayland").expect("no nul");
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    file.set_len(size as u64)?;
+    Ok(file)
+}
+
+// ---------------------------------------------------------------------------
+// Host state
+// ---------------------------------------------------------------------------
+
+struct WindowState {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    seat: Option<wl_seat::WlSeat>,
+    output: Option<wl_output::WlOutput>,
+    decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+    server_decorated: bool,
+    surface: Option<wl_surface::WlSurface>,
+    xdg_surface: Option<xdg_surface::XdgSurface>,
+    toplevel: Option<xdg_toplevel::XdgToplevel>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    pool: Option<wl_shm_pool::WlShmPool>,
+    buffer: Option<wl_buffer::WlBuffer>,
+    mapped: Option<Mapped>,
+    buffer_busy: bool,
+
+    scale: f32,
+    dpi: f32,
+    size: Size,
+    total: Size,
+    initial: Size,
+    min_size: Size,
+    pixels_w: u16,
+    pixels_h: u16,
+    title_px: u16,
+    dirty: Vec<Rect>,
+    configured: bool,
+    pending: Option<(u16, u16)>,
+    running: bool,
+    started: bool,
+    loaded: bool,
+    active: bool,
+    visible: bool,
+    visual: WindowVisualState,
+    title: String,
+    painter: crate::painter::Painter,
+    software: SoftwareResources,
+    host: Option<Box<dyn Host>>,
+    menu_bar: Option<MenuBarModel>,
+    window_hotkeys: Vec<(Hotkey, u32)>,
+    cursor: Cursor,
+    pointer_pos: Point,
+    close_hover: bool,
+    in_content: bool,
+    buttons: u32,
+    modifiers: u32,
+    invalidations: u64,
+    animation: Option<Duration>,
+}
+
+impl WindowState {
+    fn full_rect(&self) -> Rect {
+        Rect::from_xywh(0.0, 0.0, self.size.width.max(1.0), self.size.height.max(1.0))
+    }
+
+    fn with_host<R>(&mut self, f: impl FnOnce(&mut dyn Host, &mut WindowHandle<'_>) -> R) -> Option<R> {
+        let mut host = self.host.take()?;
+        let result = {
+            let mut window = WindowHandle { state: self };
+            f(host.as_mut(), &mut window)
+        };
+        self.host = Some(host);
+        Some(result)
+    }
+
+    fn dispatch(&mut self, event: UiEvent) {
+        let _ = self.with_host(|host, window| host.event(&event, window));
+    }
+
+    fn logical_total(&self) -> (u16, u16) {
+        self.pending.unwrap_or((
+            self.initial.width.round().max(1.0) as u16,
+            (self.initial.height + TITLE_H).round().max(1.0) as u16,
+        ))
+    }
+
+    /// The client-drawn title bar height (0 when the compositor decorates).
+    fn chrome_dip(&self) -> f32 {
+        if self.server_decorated {
+            0.0
+        } else {
+            TITLE_H
+        }
+    }
+
+    /// Whether a logical surface position falls on the title bar's close button.
+    fn close_hit(&self, x: f32, y: f32) -> bool {
+        let chrome = self.chrome_dip();
+        if chrome <= 0.0 || y < 0.0 || y >= chrome {
+            return false;
+        }
+        let box_size = (chrome - 12.0).max(8.0);
+        let x0 = self.total.width - box_size - 8.0;
+        let y0 = (chrome - box_size) / 2.0;
+        x >= x0 && x <= x0 + box_size && y >= y0 && y <= y0 + box_size
+    }
+
+    fn ensure_buffer(
+        &mut self,
+        total: (u16, u16),
+        qh: &QueueHandle<Self>,
+    ) -> io::Result<()> {
+        let (lw, lh) = total;
+        let width = ((lw as f32) * self.scale).round().max(1.0) as u16;
+        let height = ((lh as f32) * self.scale).round().max(1.0) as u16;
+        let title_px = if self.server_decorated {
+            0
+        } else {
+            (TITLE_H * self.scale).round().max(0.0) as u16
+        };
+        if self.buffer.is_some()
+            && self.pixels_w == width
+            && self.pixels_h == height
+            && self.title_px == title_px
+        {
+            return Ok(());
+        }
+
+        if let Some(buffer) = self.buffer.take() {
+            buffer.destroy();
+        }
+        self.pool = None;
+        self.mapped = None;
+
+        let len = width as usize * height as usize * 4;
+        let file = create_shm_file(len)?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        self.mapped = Some(Mapped {
+            ptr: ptr.cast(),
+            len,
+            file,
+        });
+
+        let pool = {
+            let shm = self
+                .shm
+                .as_ref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no wl_shm"))?;
+            let file = &self.mapped.as_ref().expect("mapped").file;
+            shm.create_pool(file.as_fd(), len as i32, qh, ())
+        };
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            width as i32 * 4,
+            wl_shm::Format::Argb8888,
+            qh,
+            (),
+        );
+        self.pool = Some(pool);
+        self.buffer = Some(buffer);
+        self.pixels_w = width;
+        self.pixels_h = height;
+        self.title_px = title_px;
+        self.total = Size::new(lw as f32, lh as f32);
+        self.buffer_busy = false;
+
+        // The application lays out the content area below the title bar.
+        let content_px = (height as usize).saturating_sub(title_px as usize).max(1);
+        let size = Size::new(width as f32 / self.scale, content_px as f32 / self.scale);
+        if size != self.size {
+            self.size = size;
+            let dpi = self.dpi;
+            let _ = self.with_host(|host, window| host.resize(size, dpi, window));
+        }
+        self.dirty.push(self.full_rect());
+        Ok(())
+    }
+
+    fn paint(&mut self) -> io::Result<()> {
+        if self.dirty.is_empty() || self.buffer_busy {
+            return Ok(());
+        }
+        let Some(buffer) = self.buffer.as_ref() else {
+            return Ok(());
+        };
+        let dirty = std::mem::take(&mut self.dirty);
+        let width = self.pixels_w as usize;
+        let height = self.pixels_h as usize;
+        let title_px = self.title_px as usize;
+        if width == 0 || height == 0 || height <= title_px {
+            return Ok(());
+        }
+        let (ptr, len) = match self.mapped.as_ref() {
+            Some(mapped) => (mapped.ptr, mapped.len),
+            None => return Ok(()),
+        };
+        let stride = width * 4;
+        let content_h = height - title_px;
+
+        {
+            let pixels = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+            let (chrome, content_pixels) = pixels.split_at_mut(title_px * stride);
+            {
+                let painter = &self.painter;
+                let mut canvas = SoftwareCanvas::new(
+                    content_pixels,
+                    width,
+                    content_h,
+                    self.scale,
+                    self.dpi,
+                    &mut self.software,
+                );
+                let mut ctx = PaintCtx {
+                    painter,
+                    canvas: &mut canvas,
+                    dirty: &dirty,
+                    size: self.size,
+                    dpi: self.dpi,
+                    editing: None,
+                    caret_on: false,
+                    overlay: false,
+                    overlay_first: false,
+                    caret: None,
+                };
+                let Some(mut host) = self.host.take() else {
+                    return Ok(());
+                };
+                host.paint(&mut ctx);
+                self.host = Some(host);
+            }
+            draw_chrome(chrome, width, title_px, stride, self.scale, self.close_hover);
+            draw_border(content_pixels, width, content_h, stride, self.scale);
+        }
+
+        if let Some(surface) = self.surface.as_ref() {
+            surface.attach(Some(buffer), 0, 0);
+            surface.damage_buffer(0, 0, width as i32, height as i32);
+            surface.commit();
+            self.buffer_busy = true;
+        }
+        if !self.loaded {
+            self.loaded = true;
+            let _ = self.with_host(|host, window| host.loaded(window));
+        }
+        Ok(())
+    }
+
+    fn request_close(&mut self) {
+        let allowed = self
+            .with_host(|host, window| host.close_requested(CloseReason::User, window))
+            .unwrap_or(true);
+        if allowed {
+            self.running = false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window handle
+// ---------------------------------------------------------------------------
+
+pub struct WindowHandle<'a> {
+    state: &'a mut WindowState,
+}
+
+impl UiHost for WindowHandle<'_> {
+    fn start_drag(&mut self, _data: DragData) -> bool {
+        false
+    }
+
+    fn set_tooltip(&mut self, _target: Option<TooltipRequest<'_>>) {}
+
+    fn show_context_menu(&mut self, _request: ContextMenuRequest<'_>) {}
+
+    fn clipboard_text(&mut self) -> Option<String> {
+        None
+    }
+
+    fn copy_to_clipboard(&mut self, _text: &str) {}
+
+    fn set_caret_rect(&mut self, _rect: Option<Rect>) {}
+
+    fn set_ime_active(&mut self, _active: bool) {}
+}
+
+impl WindowHandle<'_> {
+    pub fn invalidate(&mut self, rect: Rect) {
+        self.state.dirty.push(rect);
+        self.state.invalidations = self.state.invalidations.wrapping_add(1);
+    }
+
+    pub fn invalidate_all(&mut self) {
+        let rect = self.state.full_rect();
+        self.invalidate(rect);
+    }
+
+    pub fn invalidate_force(&mut self, rect: Rect) {
+        self.invalidate(rect);
+    }
+
+    pub fn invalidate_all_force(&mut self) {
+        self.invalidate_all();
+    }
+
+    pub fn size(&self) -> Size {
+        self.state.size
+    }
+
+    pub fn start_drag(&mut self, _data: DragData) -> bool {
+        false
+    }
+
+    pub fn set_system_drag_enabled(&mut self, _enabled: bool) {}
+
+    pub fn system_drag_enabled(&self) -> bool {
+        false
+    }
+
+    pub fn hwnd(&self) -> isize {
+        0
+    }
+
+    pub fn is_foreground(&self) -> bool {
+        self.state.active
+    }
+
+    pub fn dpi(&self) -> f32 {
+        self.state.dpi
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.state.scale
+    }
+
+    pub fn set_animation_timer(&mut self, interval: Option<Duration>) {
+        self.state.animation = interval;
+    }
+
+    pub fn set_cursor(&mut self, cursor: Cursor) {
+        self.state.cursor = cursor;
+    }
+
+    pub fn tooltip_visible(&self) -> bool {
+        false
+    }
+
+    pub fn menu_active(&self) -> bool {
+        false
+    }
+
+    pub fn is_menu_open(&self) -> bool {
+        false
+    }
+
+    pub fn active_menu_widget(&self) -> Option<WidgetId> {
+        None
+    }
+
+    pub fn active_menu_source(&self) -> Option<MenuSource> {
+        None
+    }
+
+    pub fn open_menu(&mut self, _widget: WidgetId, _menu: Menu, _anchor: Point, _avoid: Option<Rect>) {
+    }
+
+    pub fn menu_click(&mut self, _widget: WidgetId, _command: u32) -> bool {
+        false
+    }
+
+    pub fn set_menu_bar(&mut self, menu_bar: Option<MenuBarModel>) {
+        self.state.menu_bar = menu_bar;
+    }
+
+    pub fn menu_bar(&self) -> Option<&MenuBarModel> {
+        self.state.menu_bar.as_ref()
+    }
+
+    pub fn menu_bar_installed(&self) -> bool {
+        self.state.menu_bar.is_some()
+    }
+
+    pub fn edit_menu_bar(&mut self, edit: impl FnOnce(&mut MenuBarModel) -> bool) -> bool {
+        match self.state.menu_bar.as_mut() {
+            Some(menu_bar) => edit(menu_bar),
+            None => false,
+        }
+    }
+
+    pub fn dismiss_menu(&mut self) {}
+
+    pub fn edit_open_menu(&mut self, _edit: impl FnOnce(&mut Menu)) -> bool {
+        false
+    }
+
+    pub fn dismiss_context_menu(&mut self) {}
+
+    pub fn show_color_window(&mut self, _initial: Rgba, _allow_alpha: bool) -> DialogId {
+        DialogId(0)
+    }
+
+    pub fn show_dialog(&mut self, _dialog: impl Into<Dialog>) -> DialogId {
+        DialogId(0)
+    }
+
+    pub fn set_tray_icon(&mut self, _tray: Option<TrayIcon>) {}
+
+    pub fn set_tray_icon_at(&mut self, _id: u32, _tray: Option<TrayIcon>) -> bool {
+        false
+    }
+
+    pub fn tray_icon_visible(&self) -> bool {
+        false
+    }
+
+    pub fn register_notification_shortcut(&self, _display_name: &str) -> bool {
+        false
+    }
+
+    pub fn notify(&mut self, _notification: &Notification) -> NotificationResult {
+        NotificationResult::Failed
+    }
+
+    pub fn show_tray_balloon(&mut self, _title: &str, _text: &str, _icon: MessageIcon) -> bool {
+        false
+    }
+
+    pub fn show_tray_balloon_on(
+        &mut self,
+        _id: u32,
+        _title: &str,
+        _text: &str,
+        _icon: MessageIcon,
+    ) -> bool {
+        false
+    }
+
+    pub fn register_hotkey(&mut self, _hotkey: Hotkey) -> bool {
+        false
+    }
+
+    pub fn registered_hotkeys(&self) -> Vec<Hotkey> {
+        Vec::new()
+    }
+
+    pub fn registered_window_hotkeys(&self) -> &[(Hotkey, u32)] {
+        &self.state.window_hotkeys
+    }
+
+    pub fn unregister_hotkey(&mut self, _hotkey: Hotkey) -> bool {
+        false
+    }
+
+    pub fn register_window_hotkey(&mut self, _hotkey: Hotkey, _command: u32) -> bool {
+        false
+    }
+
+    pub fn unregister_window_hotkey(&mut self, _hotkey: Hotkey) -> bool {
+        false
+    }
+
+    pub fn clear_window_hotkeys(&mut self) {
+        self.state.window_hotkeys.clear();
+    }
+
+    pub fn window_hotkeys(&self) -> Vec<(Hotkey, u32)> {
+        self.state.window_hotkeys.clone()
+    }
+
+    pub fn menu_hotkeys(&self) -> Vec<(Hotkey, u32)> {
+        Vec::new()
+    }
+
+    pub fn begin_hotkey_capture(&mut self) {}
+
+    pub fn cancel_hotkey_capture(&mut self) {}
+
+    pub fn hotkey_capture_active(&self) -> bool {
+        false
+    }
+
+    pub fn edit_active(&self) -> bool {
+        false
+    }
+
+    pub fn end_edit(&mut self) {}
+
+    pub fn a11y_refresh(&mut self) {}
+
+    pub fn a11y_focus(&mut self, _id: Option<WidgetId>) {}
+
+    pub fn a11y_announce(&mut self, _text: impl Into<String>) {}
+
+    pub fn a11y_announce_with(
+        &mut self,
+        _text: impl Into<String>,
+        _priority: AnnouncementPriority,
+    ) {
+    }
+
+    pub fn copy_text(&mut self, _text: &str) -> bool {
+        false
+    }
+
+    pub fn invalidations(&self) -> u64 {
+        self.state.invalidations
+    }
+
+    pub fn flush(&mut self) {}
+
+    pub fn resync_overlay(&mut self) {}
+
+    pub fn raise(&mut self) {}
+
+    pub fn exposed(&self) -> bool {
+        self.state.visible
+    }
+
+    pub fn visible_pieces(&self) -> usize {
+        1
+    }
+
+    pub fn request_close(&mut self) {
+        self.state.request_close();
+    }
+
+    pub fn hide(&mut self) {
+        self.state.visible = false;
+        if let Some(surface) = self.state.surface.as_ref() {
+            surface.attach(None::<&wl_buffer::WlBuffer>, 0, 0);
+            surface.commit();
+        }
+    }
+
+    pub fn minimize(&mut self) {
+        if let Some(toplevel) = self.state.toplevel.as_ref() {
+            toplevel.set_minimized();
+            self.state.visual = WindowVisualState::Minimized;
+        }
+    }
+
+    pub fn maximize(&mut self) {
+        if let Some(toplevel) = self.state.toplevel.as_ref() {
+            toplevel.set_maximized();
+            self.state.visual = WindowVisualState::Maximized;
+        }
+    }
+
+    pub fn restore(&mut self) {
+        if let Some(toplevel) = self.state.toplevel.as_ref() {
+            toplevel.unset_maximized();
+            self.state.visual = WindowVisualState::Normal;
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.state.visible
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.state.active
+    }
+
+    pub fn visual_state(&self) -> WindowVisualState {
+        self.state.visual
+    }
+
+    pub fn renderer(&self) -> Renderer {
+        Renderer::Software
+    }
+
+    pub fn frame_position(&self) -> Point {
+        Point::new(0.0, 0.0)
+    }
+
+    pub fn show(&mut self) {
+        self.state.visible = true;
+        self.invalidate_all();
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        self.state.title = title.to_string();
+        if let Some(toplevel) = self.state.toplevel.as_ref() {
+            toplevel.set_title(title.to_string());
+        }
+    }
+
+    pub fn set_theme(&mut self, settings: ThemeSettings, dark: bool) {
+        self.state.painter.set_theme(&settings, dark);
+        self.invalidate_all();
+    }
+
+    pub fn set_palette(&mut self, palette: Palette) {
+        self.state.painter.set_palette(palette);
+        self.invalidate_all();
+    }
+
+    pub fn palette(&self) -> &Palette {
+        self.state.painter.palette()
+    }
+
+    pub fn quit(&mut self, _code: i32) {
+        self.state.running = false;
+    }
+}
+
+#[cfg(feature = "custom-backend")]
+impl raw_window_handle::HasWindowHandle for WindowHandle<'_> {
+    fn window_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError>
+    {
+        Err(raw_window_handle::HandleError::Unavailable)
+    }
+}
+
+#[cfg(feature = "custom-backend")]
+impl raw_window_handle::HasDisplayHandle for WindowHandle<'_> {
+    fn display_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError>
+    {
+        Err(raw_window_handle::HandleError::Unavailable)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input mapping
+// ---------------------------------------------------------------------------
+
+const EVDEV_ESC: u32 = 1;
+
+fn key_code(code: u32) -> Option<KeyCode> {
+    Some(match code {
+        14 => KeyCode::Backspace,
+        15 => KeyCode::Tab,
+        28 => KeyCode::Enter,
+        EVDEV_ESC => KeyCode::Escape,
+        57 => KeyCode::Space,
+        105 => KeyCode::Left,
+        106 => KeyCode::Right,
+        103 => KeyCode::Up,
+        108 => KeyCode::Down,
+        102 => KeyCode::Home,
+        107 => KeyCode::End,
+        104 => KeyCode::PageUp,
+        109 => KeyCode::PageDown,
+        110 => KeyCode::Insert,
+        111 => KeyCode::Delete,
+        59..=68 => KeyCode::Function((code - 59 + 1) as u8),
+        87 => KeyCode::Function(11),
+        88 => KeyCode::Function(12),
+        2..=11 => KeyCode::Digit((code - 2) as u8),
+        16 => KeyCode::Letter(16),
+        17 => KeyCode::Letter(22),
+        18 => KeyCode::Letter(4),
+        19 => KeyCode::Letter(17),
+        20 => KeyCode::Letter(19),
+        21 => KeyCode::Letter(20),
+        22 => KeyCode::Letter(24),
+        23 => KeyCode::Letter(21),
+        24 => KeyCode::Letter(8),
+        25 => KeyCode::Letter(15),
+        30 => KeyCode::Letter(0),
+        31 => KeyCode::Letter(18),
+        32 => KeyCode::Letter(2),
+        33 => KeyCode::Letter(3),
+        34 => KeyCode::Letter(5),
+        35 => KeyCode::Letter(6),
+        36 => KeyCode::Letter(7),
+        37 => KeyCode::Letter(9),
+        38 => KeyCode::Letter(10),
+        44 => KeyCode::Letter(25),
+        45 => KeyCode::Letter(23),
+        46 => KeyCode::Letter(2),
+        47 => KeyCode::Letter(21),
+        48 => KeyCode::Letter(1),
+        49 => KeyCode::Letter(13),
+        50 => KeyCode::Letter(12),
+        _ => return None,
+    })
+}
+
+fn char_for(code: u32, shift: bool) -> Option<char> {
+    let letter = |index: u8| {
+        let base = b'a' + index;
+        Some(if shift {
+            (base - 32) as char
+        } else {
+            base as char
+        })
+    };
+    match code {
+        57 => Some(' '),
+        2..=11 => {
+            let digit = b'1' + (code - 2) as u8;
+            if shift {
+                const SYMBOLS: [char; 10] = ['!', '@', '#', '$', '%', '^', '&', '*', '(', ')'];
+                Some(SYMBOLS[(code - 2) as usize])
+            } else {
+                Some((if digit == b':' { b'0' } else { digit }) as char)
+            }
+        }
+        16..=25 => letter((code - 16) as u8),
+        30..=38 => letter((code - 30) as u8),
+        44..=50 => match code {
+            44 => letter(25),
+            45 => letter(23),
+            46 => letter(2),
+            47 => letter(21),
+            48 => letter(1),
+            49 => letter(13),
+            50 => letter(12),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn modifiers(state: &WindowState) -> PointerModifiers {
+    PointerModifiers {
+        ctrl: state.modifiers & 4 != 0,
+        shift: state.modifiers & 1 != 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+impl Dispatch<wl_registry::WlRegistry, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        match interface.as_str() {
+            "wl_compositor" if state.compositor.is_none() => {
+                state.compositor = Some(registry.bind(name, version.min(4), qh, ()));
+            }
+            "wl_shm" if state.shm.is_none() => {
+                state.shm = Some(registry.bind(name, 1, qh, ()));
+            }
+            "xdg_wm_base" if state.wm_base.is_none() => {
+                state.wm_base = Some(registry.bind(name, 1, qh, ()));
+            }
+            "wl_seat" if state.seat.is_none() => {
+                state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+            }
+            "wl_output" if state.output.is_none() => {
+                state.output = Some(registry.bind(name, version.min(3), qh, ()));
+            }
+            "zxdg_decoration_manager_v1" if state.decoration_manager.is_none() => {
+                state.decoration_manager = Some(registry.bind(name, 1, qh, ()));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_compositor::WlCompositor, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_compositor::WlCompositor,
+        _event: <wl_compositor::WlCompositor as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_surface::WlSurface,
+        _event: <wl_surface::WlSurface as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_shm::WlShm, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_shm::WlShm,
+        _event: wl_shm::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_shm_pool::WlShmPool, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_shm_pool::WlShmPool,
+        _event: <wl_shm_pool::WlShmPool as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            state.buffer_busy = false;
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Scale { factor } = event {
+            if factor > 0 {
+                state.scale = factor as f32;
+                state.dpi = 96.0 * state.scale;
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            let WEnum::Value(capabilities) = capabilities else {
+                return;
+            };
+            if capabilities.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+            if capabilities.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Modifiers {
+                mods_depressed, ..
+            } => state.modifiers = mods_depressed,
+            wl_keyboard::Event::Key { key, state: key_state, .. } => {
+                let Some(code) = key_code(key) else {
+                    return;
+                };
+                let (ctrl, shift, alt) = (
+                    state.modifiers & 4 != 0,
+                    state.modifiers & 1 != 0,
+                    state.modifiers & 8 != 0,
+                );
+                let vk = code.to_vk().unwrap_or(0);
+                let event = KeyEvent {
+                    code,
+                    vk,
+                    ctrl,
+                    shift,
+                    alt,
+                    repeat: false,
+                };
+                match key_state {
+                    WEnum::Value(wl_keyboard::KeyState::Pressed) => {
+                        if code == KeyCode::Escape {
+                            state.request_close();
+                            return;
+                        }
+                        state.dispatch(UiEvent::Key(event));
+                        if let Some(ch) = char_for(key, shift) {
+                            if !ctrl && !alt {
+                                state.dispatch(UiEvent::Char(ch));
+                            }
+                        }
+                    }
+                    WEnum::Value(wl_keyboard::KeyState::Released) => {
+                        state.dispatch(UiEvent::KeyUp(event));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _pointer: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter { surface_x, surface_y, .. }
+            | wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                state.pointer_pos = Point::new(surface_x as f32, surface_y as f32);
+                let (x, y) = (state.pointer_pos.x, state.pointer_pos.y);
+                if y < state.chrome_dip() {
+                    state.close_hover = state.close_hit(x, y);
+                    if state.in_content {
+                        state.in_content = false;
+                        state.dispatch(UiEvent::PointerLeave);
+                    }
+                } else {
+                    state.close_hover = false;
+                    state.in_content = true;
+                    state.dispatch(UiEvent::PointerMove {
+                        pos: Point::new(x, y - TITLE_H),
+                        buttons: state.buttons,
+                    });
+                }
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.close_hover = false;
+                state.in_content = false;
+                state.dispatch(UiEvent::PointerLeave);
+            }
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state: button_state,
+                ..
+            } => {
+                let button = match button {
+                    0x110 => Some(MouseButton::Left),
+                    0x111 => Some(MouseButton::Right),
+                    0x112 => Some(MouseButton::Middle),
+                    other => Some(MouseButton::Other((other & 0xffff) as u16)),
+                };
+                let Some(button) = button else {
+                    return;
+                };
+                let bit = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Right => 2,
+                    MouseButton::Middle => 4,
+                    MouseButton::Other(_) => 8,
+                };
+                let modifiers = modifiers(state);
+                let (x, y) = (state.pointer_pos.x, state.pointer_pos.y);
+                match button_state {
+                    WEnum::Value(wl_pointer::ButtonState::Pressed) => {
+                        if y < state.chrome_dip() {
+                            if state.close_hit(x, y) {
+                                state.request_close();
+                            } else if let (Some(seat), Some(toplevel)) =
+                                (state.seat.as_ref(), state.toplevel.as_ref())
+                            {
+                                toplevel._move(seat, serial);
+                            }
+                            return;
+                        }
+                        state.buttons |= bit;
+                        state.dispatch(UiEvent::PointerDown {
+                            pos: Point::new(x, y - TITLE_H),
+                            button,
+                            modifiers,
+                        });
+                    }
+                    WEnum::Value(wl_pointer::ButtonState::Released) => {
+                        if y < state.chrome_dip() {
+                            return;
+                        }
+                        state.buttons &= !bit;
+                        state.dispatch(UiEvent::PointerUp {
+                            pos: Point::new(x, y - TITLE_H),
+                            button,
+                            modifiers,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                let (x, y) = (state.pointer_pos.x, state.pointer_pos.y);
+                if y < state.chrome_dip() {
+                    return;
+                }
+                let delta = (-value as f32 / 10.0 * wheel_lines()).round();
+                let (delta_x, delta_y) = match axis {
+                    WEnum::Value(wl_pointer::Axis::VerticalScroll) => (0.0, delta),
+                    WEnum::Value(wl_pointer::Axis::HorizontalScroll) => (delta, 0.0),
+                    _ => (0.0, 0.0),
+                };
+                if delta_x != 0.0 || delta_y != 0.0 {
+                    state.dispatch(UiEvent::Wheel {
+                        pos: Point::new(x, y - TITLE_H),
+                        delta_x,
+                        delta_y,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+        _event: <zxdg_decoration_manager_v1::ZxdgDecorationManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
+            let server = matches!(
+                mode,
+                WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide)
+            );
+            if server != state.server_decorated {
+                state.server_decorated = server;
+                state.dirty.push(state.full_rect());
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WindowState {
+    fn event(
+        _state: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            state.configured = true;
+            state.visible = true;
+            if !state.started {
+                state.started = true;
+                let _ = state.with_host(|host, window| host.started(window));
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WindowState {
+    fn event(
+        state: &mut Self,
+        _toplevel: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                if width > 0 && height > 0 {
+                    state.pending = Some((width as u16, height as u16));
+                }
+            }
+            xdg_toplevel::Event::Close => state.request_close(),
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Builder
+// ---------------------------------------------------------------------------
+
+pub struct WindowBuilder {
+    title: String,
+    size: Size,
+    min_size: Size,
+    theme: ThemeSettings,
+    dark: bool,
+    menu_bar: Option<MenuBarModel>,
+    window_hotkeys: Vec<(Hotkey, u32)>,
+    owner: Option<isize>,
+    modal: bool,
+    ime: bool,
+    app_id: Option<String>,
+    host: Box<dyn Host>,
+}
+
+impl WindowBuilder {
+    pub fn new(host: impl Host + 'static) -> Self {
+        Self {
+            title: "Bamboo Native UI".to_string(),
+            size: Size::new(900.0, 620.0),
+            min_size: Size::new(320.0, 240.0),
+            theme: ThemeSettings::default(),
+            dark: true,
+            menu_bar: None,
+            window_hotkeys: Vec::new(),
+            owner: None,
+            modal: false,
+            ime: true,
+            app_id: None,
+            host: Box::new(host),
+        }
+    }
+
+    pub fn app_id(mut self, id: impl Into<String>) -> Self {
+        self.app_id = Some(id.into());
+        self
+    }
+
+    pub fn owner(mut self, owner: isize) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    pub fn modal(mut self, modal: bool) -> Self {
+        self.modal = modal;
+        self
+    }
+
+    pub fn ime(mut self, ime: bool) -> Self {
+        self.ime = ime;
+        self
+    }
+
+    pub fn menu_bar(mut self, menu_bar: MenuBarModel) -> Self {
+        self.menu_bar = Some(menu_bar);
+        self
+    }
+
+    pub fn renderer(self, _renderer: Renderer) -> Self {
+        self
+    }
+
+    #[cfg(feature = "custom-backend")]
+    pub fn custom_backend(
+        mut self,
+        _backend: Box<dyn crate::backend::custom::CustomBackend>,
+    ) -> Self {
+        self
+    }
+
+    pub fn window_hotkey(mut self, hotkey: Hotkey, command: u32) -> Self {
+        if command != 0 {
+            self.window_hotkeys.push((hotkey, command));
+        }
+        self
+    }
+
+    pub fn window_hotkeys(
+        mut self,
+        hotkeys: impl IntoIterator<Item = (Hotkey, u32)>,
+    ) -> Self {
+        for (hotkey, command) in hotkeys {
+            self = self.window_hotkey(hotkey, command);
+        }
+        self
+    }
+
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    pub fn size(mut self, width: f32, height: f32) -> Self {
+        self.size = Size::new(width, height);
+        self
+    }
+
+    pub fn min_size(mut self, width: f32, height: f32) -> Self {
+        self.min_size = Size::new(width, height);
+        self
+    }
+
+    pub fn theme(mut self, settings: ThemeSettings, dark: bool) -> Self {
+        self.theme = settings;
+        self.dark = dark;
+        self
+    }
+
+    pub fn run(self) -> RunResult<i32> {
+        run(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event loop
+// ---------------------------------------------------------------------------
+
+fn run(builder: WindowBuilder) -> io::Result<i32> {
+    let conn = Connection::connect_to_env()
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+    let mut queue = conn.new_event_queue::<WindowState>();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+
+    let mut painter = crate::painter::Painter::new();
+    painter.set_theme(&builder.theme, builder.dark);
+    let mut state = WindowState {
+        compositor: None,
+        shm: None,
+        wm_base: None,
+        seat: None,
+        output: None,
+        decoration_manager: None,
+        decoration: None,
+        server_decorated: false,
+        surface: None,
+        xdg_surface: None,
+        toplevel: None,
+        keyboard: None,
+        pointer: None,
+        pool: None,
+        buffer: None,
+        mapped: None,
+        buffer_busy: false,
+        scale: 1.0,
+        dpi: 96.0,
+        size: builder.size,
+        total: builder.size,
+        initial: builder.size,
+        min_size: builder.min_size,
+        pixels_w: 0,
+        pixels_h: 0,
+        title_px: 0,
+        dirty: Vec::new(),
+        configured: false,
+        pending: None,
+        running: true,
+        started: false,
+        loaded: false,
+        active: true,
+        visible: false,
+        visual: WindowVisualState::Normal,
+        title: builder.title.clone(),
+        painter,
+        software: SoftwareResources::new(),
+        host: Some(builder.host),
+        menu_bar: builder.menu_bar,
+        window_hotkeys: builder.window_hotkeys,
+        cursor: Cursor::Arrow,
+        pointer_pos: Point::new(0.0, 0.0),
+        close_hover: false,
+        in_content: false,
+        buttons: 0,
+        modifiers: 0,
+        invalidations: 0,
+        animation: None,
+    };
+
+    queue
+        .roundtrip(&mut state)
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+    create_window(&mut state, &qh, &builder.app_id)?;
+
+    while state.running {
+        if state.configured {
+            let logical = state.logical_total();
+            state.ensure_buffer(logical, &qh)?;
+            state.paint()?;
+        }
+        conn.flush()
+            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+        queue
+            .blocking_dispatch(&mut state)
+            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+    }
+    Ok(0)
+}
+
+fn create_window(
+    state: &mut WindowState,
+    qh: &QueueHandle<WindowState>,
+    app_id: &Option<String>,
+) -> io::Result<()> {
+    let compositor = state
+        .compositor
+        .as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "compositor unavailable"))?;
+    let wm_base = state
+        .wm_base
+        .as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "xdg_wm_base unavailable"))?;
+
+    let surface = compositor.create_surface(qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, qh, ());
+    let toplevel = xdg_surface.get_toplevel(qh, ());
+    if let Some(manager) = state.decoration_manager.as_ref() {
+        let decoration = manager.get_toplevel_decoration(&toplevel, qh, ());
+        decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        state.decoration = Some(decoration);
+    }
+    toplevel.set_title(state.title.clone());
+    toplevel.set_app_id(
+        app_id
+            .clone()
+            .unwrap_or_else(|| "bamboo-native-ui".to_string()),
+    );
+    let min = state.min_size;
+    toplevel.set_min_size(
+        min.width.round() as i32,
+        (min.height + TITLE_H).round() as i32,
+    );
+    surface.commit();
+
+    state.surface = Some(surface);
+    state.xdg_surface = Some(xdg_surface);
+    state.toplevel = Some(toplevel);
+    Ok(())
+}

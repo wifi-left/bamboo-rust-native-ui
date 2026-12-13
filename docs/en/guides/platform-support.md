@@ -4,8 +4,9 @@
 > host supports today, and what a Windows-only API does when you call it on
 > Linux.
 
-Windows is the complete target. Linux (Ubuntu 24.04, X11) is a working host
-for the container, the widgets, the painter and the software canvas, and it
+Windows is the complete target. Linux (Ubuntu 24.04) is a working host — X11 by
+default, with an opt-in Wayland backend (`--features wayland`) — for the
+container, the widgets, the painter and the software canvas, and it
 covers the desktop shell surfaces without GTK: self-painted menus, portal file
 pickers plus themed dialogs, IBus input methods, tray icons (with their menus),
 desktop notifications and an AT-SPI accessibility tree. A few Windows-only
@@ -194,9 +195,12 @@ surface is either a D-Bus protocol or painted by the framework itself:
   background thread answers keys, and a key the engine returns unconsumed is
   dispatched locally in order. The Wayland host will use
   `zwp_text_input_v3`, which the compositor forwards to IBus.
-- **Wayland host** — `wayland-client`/`wayland-protocols` (wl_shm, xdg-shell
-  with client-side decorations, wl_seat, wl_data_device for clipboard and
-  drag and drop, `xdg_popup` menus, text-input-v3). Global hotkeys stay
+- **Wayland host** — stage 1 (opt-in, `--features wayland`): a working
+  `xdg_toplevel` over `wl_shm`, `wl_seat` keyboard/pointer/wheel input, output
+  scale, and client-side decorations (title bar, close button, drag; server-side
+  when the compositor offers `xdg-decoration` via `zxdg_decoration_manager_v1`).
+  Still to come: `xdg_popup` menus, `wl_data_device` clipboard and drag and
+  drop, `zwp_text_input_v3` IME, and fractional scale. Global hotkeys stay
   X11-only on Ubuntu 24.04's GNOME 46; the GlobalShortcuts portal arrives with
   GNOME 48 (KDE supports it earlier).
 - Richer drag payloads (XDND `DragData` carries text or files).

@@ -27,6 +27,9 @@ custom-backend = ["dep:raw-window-handle"]
 x11 = []
 # M8 skeleton: portable CPU canvas for Linux (P3).
 software = []
+# P5k: the Wayland host (Linux only). Opt-in; the default Linux build keeps the
+# X11 host. Enabling it replaces `platform/linux` with `platform/wayland`.
+wayland = ["dep:wayland-client", "dep:wayland-protocols"]
 
 [dependencies]
 # M7 layout value types + model (shared by the dynamic and compiled modes).
@@ -90,3 +93,6 @@ libc = "0.2"
 zbus = "4.4"
 # The AT-SPI event body derives Serialize/Type for zbus.
 serde = { version = "1", features = ["derive"] }
+# P5k: pure-Rust Wayland protocol stack (only with `--features wayland`).
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.31", features = ["client", "unstable"], optional = true }

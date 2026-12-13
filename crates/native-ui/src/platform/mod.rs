@@ -10,13 +10,19 @@
 #[cfg(windows)]
 mod windows;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+mod wayland;
+
+#[cfg(all(target_os = "linux", not(feature = "wayland")))]
 mod linux;
 
 #[cfg(windows)]
 pub use windows::{WHEEL_PAGE_LINES, WindowBuilder, WindowHandle, wheel_lines};
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+pub use wayland::{WHEEL_PAGE_LINES, WindowBuilder, WindowHandle, wheel_lines};
+
+#[cfg(all(target_os = "linux", not(feature = "wayland")))]
 pub use linux::{WHEEL_PAGE_LINES, WindowBuilder, WindowHandle, wheel_lines};
 
 #[cfg(windows)]
