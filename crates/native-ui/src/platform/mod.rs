@@ -19,6 +19,11 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod menu_view;
 
+// Display-independent Linux services (D-Bus notifications/tray/AT-SPI and the
+// portal + themed dialogs), compiled by both the X11 and Wayland hosts.
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_common;
+
 #[cfg(windows)]
 pub use windows::{WHEEL_PAGE_LINES, WindowBuilder, WindowHandle, wheel_lines};
 

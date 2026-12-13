@@ -15,14 +15,15 @@
 //! `zwp_text_input_manager_v1`; the host therefore draws no server title bar and
 //! defers IME to a real desktop.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_surface,
+    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat,
+    wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::xdg::decoration::zv1::client::{
@@ -33,7 +34,7 @@ use wayland_protocols::xdg::shell::client::{
 };
 
 use crate::a11y::AnnouncementPriority;
-use crate::backend::Renderer;
+use crate::backend::{Canvas, Renderer, TextAlign};
 use crate::backend::linux::software::{SoftwareCanvas, SoftwareResources};
 use crate::color::Rgba;
 use crate::dialog::{Dialog, DialogId, MessageIcon};
@@ -43,13 +44,17 @@ use crate::event::{
 };
 use crate::geometry::{Point, Rect, Size};
 use crate::host::{CloseReason, Host, PaintCtx, WindowVisualState};
-use crate::hotkey::Hotkey;
+use crate::hotkey::{Hotkey, HotkeyModifiers};
 use crate::menu::{Menu, MenuBarModel, MenuDecision, MenuEntry, MenuEvent, MenuSource};
 use crate::notification::{Notification, NotificationResult};
+use crate::platform::linux_common::a11y_bus::A11yBus;
+use crate::platform::linux_common::dialog::{self, DialogQueue};
+use crate::platform::linux_common::notifications::{Notifications, Urgency};
+use crate::platform::linux_common::status_notifier::StatusNotifier;
 use crate::platform::menu_view::{self, PanelLayout, TypeAhead};
 use crate::theme::{Palette, ThemeSettings};
 use crate::tray::TrayIcon;
-use crate::ui::{ContextMenuRequest, TooltipRequest, UiHost};
+use crate::ui::{ContextMenuRequest, TooltipAnchor, TooltipRequest, UiHost};
 use crate::WidgetId;
 
 use super::RunResult;
@@ -190,6 +195,9 @@ struct Mapped {
 /// Dispatch data that marks a popup `xdg_surface` (the toplevel uses `()`).
 struct PopupTag;
 
+/// Tag for the input-transparent tooltip popup.
+struct TooltipTag;
+
 struct MenuRequest {
     widget: Option<WidgetId>,
     menu: Menu,
@@ -233,6 +241,26 @@ struct Frame {
     busy: bool,
 }
 
+/// A mapped tooltip popup: no input region, no grab, destroyed on hide.
+struct TooltipPopup {
+    surface: wl_surface::WlSurface,
+    xdg_surface: xdg_surface::XdgSurface,
+    popup: xdg_popup::XdgPopup,
+    buffer: wl_buffer::WlBuffer,
+    mapped: Mapped,
+    width_px: u16,
+    height_px: u16,
+    size: Size,
+    lines: Vec<String>,
+    configured: bool,
+}
+
+const TOOLTIP_DWELL_MS: u64 = 450;
+const TOOLTIP_HIDE_MS: u64 = 5_000;
+const TOOLTIP_PAD_X: f32 = 8.0;
+const TOOLTIP_PAD_Y: f32 = 5.0;
+const TOOLTIP_MAX_WIDTH: f32 = 360.0;
+
 fn create_shm_file(size: usize) -> io::Result<std::fs::File> {
     let name = std::ffi::CString::new("bamboo-wayland").expect("no nul");
     let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
@@ -275,6 +303,84 @@ fn read_pipe(fd: OwnedFd, timeout_ms: i32) -> Vec<u8> {
         out.extend_from_slice(&buf[..read as usize]);
     }
     out
+}
+
+/// Split a tooltip into lines and ellipsize each to `max_width` DIPs.
+fn tooltip_layout(
+    text: &str,
+    max_width: f32,
+    canvas: &mut SoftwareCanvas<'_>,
+    painter: &crate::painter::Painter,
+) -> (Size, Vec<String>) {
+    let style = painter.small();
+    let line_height = canvas.measure_text("Ag", style).height;
+    let mut lines = Vec::new();
+    let mut width = 0.0f32;
+    for raw in text.split('\n') {
+        let raw = raw.trim_end_matches('\r');
+        let measured = canvas.measure_text(raw, style).width;
+        if measured <= max_width {
+            width = width.max(measured);
+            lines.push(raw.to_string());
+            continue;
+        }
+        let mut fitted = raw.to_string();
+        while !fitted.is_empty() {
+            let candidate = format!("{fitted}…");
+            if canvas.measure_text(&candidate, style).width <= max_width {
+                width = width.max(canvas.measure_text(&candidate, style).width);
+                lines.push(candidate);
+                break;
+            }
+            fitted.pop();
+        }
+        if fitted.is_empty() {
+            lines.push('…'.to_string());
+        }
+    }
+    let height = lines.len().max(1) as f32 * line_height;
+    (Size::new(width, height), lines)
+}
+
+/// Allocate one shm buffer of `width` x `height` pixels and its mapping.
+fn create_frame(
+    shm: &wl_shm::WlShm,
+    width: u16,
+    height: u16,
+    qh: &QueueHandle<WindowState>,
+) -> io::Result<(wl_buffer::WlBuffer, Mapped)> {
+    let len = width as usize * height as usize * 4;
+    let file = create_shm_file(len)?;
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    let mapped = Mapped {
+        ptr: ptr.cast(),
+        len,
+        file,
+    };
+    let pool = shm.create_pool(mapped.file.as_fd(), len as i32, qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        width as i32,
+        height as i32,
+        width as i32 * 4,
+        wl_shm::Format::Argb8888,
+        qh,
+        (),
+    );
+    pool.destroy();
+    Ok((buffer, mapped))
 }
 
 fn is_text_mime(mime: &str) -> bool {
@@ -492,6 +598,29 @@ struct WindowState {
     visible: bool,
     visual: WindowVisualState,
     title: String,
+    app_id: Option<String>,
+    theme: ThemeSettings,
+    dark: bool,
+    notifications: Notifications,
+    tray: StatusNotifier,
+    /// Read end of the self-pipe the D-Bus threads write when they queue a
+    /// tray/dialog event for the UI thread.
+    wake_read: UnixStream,
+    dialogs: DialogQueue,
+    next_dialog_id: u32,
+    modal_dialogs: u32,
+    a11y: A11yBus,
+    a11y_dirty: bool,
+    a11y_wake_read: UnixStream,
+    hotkey_capture: bool,
+    alt_tap_pending: bool,
+    alt_underlines: bool,
+    tooltip_text: Option<String>,
+    tooltip_target: Rect,
+    tooltip_anchor: TooltipAnchor,
+    tooltip_due: Option<Instant>,
+    tooltip_hide_at: Option<Instant>,
+    tooltip_popup: Option<TooltipPopup>,
     painter: crate::painter::Painter,
     software: SoftwareResources,
     host: Option<Box<dyn Host>>,
@@ -587,39 +716,8 @@ impl WindowState {
             .shm
             .clone()
             .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no wl_shm"))?;
-        let len = width as usize * height as usize * 4;
         for slot in self.buffers.iter_mut() {
-            let file = create_shm_file(len)?;
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            if ptr == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            let mapped = Mapped {
-                ptr: ptr.cast(),
-                len,
-                file,
-            };
-            let pool = shm.create_pool(mapped.file.as_fd(), len as i32, qh, ());
-            let buffer = pool.create_buffer(
-                0,
-                width as i32,
-                height as i32,
-                width as i32 * 4,
-                wl_shm::Format::Argb8888,
-                qh,
-                (),
-            );
-            // The pool may be destroyed once its buffers exist.
-            pool.destroy();
+            let (buffer, mapped) = create_frame(&shm, width, height, qh)?;
             *slot = Some(Frame {
                 buffer,
                 mapped,
@@ -740,6 +838,65 @@ impl WindowState {
             return;
         };
         self.data_device = Some(manager.get_data_device(seat, qh, ()));
+    }
+
+    /// Deliver tray/dialog/AT-SPI work queued by D-Bus threads. The self-pipes
+    /// were part of the poll set; draining them is non-blocking.
+    fn dispatch_dbus_events(&mut self) {
+        let mut buffer = [0u8; 64];
+        while let Ok(read) = self.wake_read.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+        }
+        for event in self.tray.drain() {
+            let _ = self.with_host(|host, window| host.tray_event(event, window));
+        }
+        for done in self.dialogs.drain() {
+            self.finish_dialog(done);
+        }
+        self.dispatch_a11y_actions();
+        self.refresh_a11y();
+    }
+
+    fn dispatch_a11y_actions(&mut self) {
+        let mut buffer = [0u8; 64];
+        while let Ok(read) = self.a11y_wake_read.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+        }
+        for action in self.a11y.drain() {
+            let _ = self.with_host(|host, window| host.a11y_action(action, window));
+        }
+    }
+
+    fn refresh_a11y(&mut self) {
+        if !self.a11y_dirty || !self.a11y.active() {
+            return;
+        }
+        self.a11y_dirty = false;
+        let Some(nodes) = self.with_host(|host, _| host.a11y_nodes()) else {
+            return;
+        };
+        let scale = self.scale as f64;
+        let size = (self.size.width as f64, self.size.height as f64);
+        let title = self.title.clone();
+        // Wayland has no global coordinates: the tree is window-relative and
+        // the documentation says so; screen-reader geometry stays approximate.
+        self.a11y.refresh(nodes, scale, (0.0, 0.0), size, title);
+    }
+
+    fn finish_dialog(&mut self, done: dialog::DialogDone) {
+        if done.modal {
+            self.modal_dialogs = self.modal_dialogs.saturating_sub(1);
+        }
+        let full = self.full_rect();
+        self.dirty.push(full);
+        self.invalidations = self.invalidations.wrapping_add(1);
+        let _ = self.with_host(|host, window| {
+            host.dialog_finished(done.id, done.result, window)
+        });
     }
 
     fn read_clipboard(&mut self) -> Option<String> {
@@ -929,6 +1086,7 @@ impl WindowState {
     }
 
     fn build_root_menu(&mut self, request: MenuRequest, qh: &QueueHandle<Self>) -> io::Result<()> {
+        self.hide_tooltip();
         let mut menu = request.menu;
         self.menu_source = request.source;
         self.menu_widget = request.widget;
@@ -1396,6 +1554,169 @@ impl WindowState {
         }
     }
 
+    fn finish_hotkey_capture(&mut self, hotkey: Option<Hotkey>) {
+        self.hotkey_capture = false;
+        let _ = self.with_host(|host, window| host.hotkey_captured(hotkey, window));
+    }
+
+    fn start_tooltip(&mut self, text: &str, target: Rect, anchor: TooltipAnchor) {
+        self.destroy_tooltip_popup();
+        self.tooltip_text = Some(text.to_string());
+        self.tooltip_target = target;
+        self.tooltip_anchor = anchor;
+        self.tooltip_due = Some(Instant::now() + Duration::from_millis(TOOLTIP_DWELL_MS));
+        self.tooltip_hide_at = None;
+    }
+
+    fn hide_tooltip(&mut self) {
+        self.tooltip_due = None;
+        self.tooltip_hide_at = None;
+        self.tooltip_text = None;
+        self.destroy_tooltip_popup();
+    }
+
+    fn destroy_tooltip_popup(&mut self) {
+        if let Some(tip) = self.tooltip_popup.take() {
+            tip.popup.destroy();
+            tip.xdg_surface.destroy();
+            tip.surface.destroy();
+            tip.buffer.destroy();
+        }
+    }
+
+    fn show_tooltip(&mut self, qh: &QueueHandle<Self>) {
+        let Some(text) = self.tooltip_text.clone() else {
+            return;
+        };
+        let (Some(compositor), Some(wm_base), Some(parent), Some(shm)) = (
+            self.compositor.clone(),
+            self.wm_base.clone(),
+            self.xdg_surface.clone(),
+            self.shm.clone(),
+        ) else {
+            return;
+        };
+        let scale = self.scale;
+        let dpi = self.dpi;
+        let max_width = TOOLTIP_MAX_WIDTH
+            .min((self.size.width - TOOLTIP_PAD_X * 2.0).max(40.0))
+            .max(40.0);
+        let (text_size, lines) = {
+            let mut scratch = [0u8; 4];
+            let mut canvas =
+                SoftwareCanvas::new(&mut scratch, 1, 1, scale, dpi, &mut self.software);
+            tooltip_layout(&text, max_width, &mut canvas, &self.painter)
+        };
+        let size = Size::new(
+            (text_size.width + TOOLTIP_PAD_X * 2.0).min(max_width).max(40.0),
+            text_size.height + TOOLTIP_PAD_Y * 2.0,
+        );
+        let px_w = (size.width * scale).ceil().clamp(1.0, u16::MAX as f32) as u16;
+        let px_h = (size.height * scale).ceil().clamp(1.0, u16::MAX as f32) as u16;
+
+        let surface = compositor.create_surface(qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, qh, TooltipTag);
+        let positioner = wm_base.create_positioner(qh, TooltipTag);
+        positioner.set_size(px_w as i32, px_h as i32);
+        let (ax, ay, aw, ah) = match self.tooltip_anchor {
+            TooltipAnchor::Pointer(point) => (
+                ((point.x + 8.0) * scale) as i32,
+                ((point.y + 14.0) * scale) as i32,
+                1,
+                1,
+            ),
+            TooltipAnchor::Widget(rect) => (
+                (rect.left * scale) as i32,
+                (rect.top * scale) as i32,
+                (rect.width() * scale).max(1.0) as i32,
+                (rect.height() * scale).max(1.0) as i32,
+            ),
+        };
+        positioner.set_anchor_rect(ax, ay, aw, ah);
+        positioner.set_anchor(xdg_positioner::Anchor::BottomLeft);
+        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+        positioner.set_constraint_adjustment(
+            (xdg_positioner::ConstraintAdjustment::FlipY
+                | xdg_positioner::ConstraintAdjustment::FlipX
+                | xdg_positioner::ConstraintAdjustment::SlideY)
+                .bits(),
+        );
+        let popup = xdg_surface.get_popup(Some(&parent), &positioner, qh, TooltipTag);
+        positioner.destroy();
+        // Input-transparent: the owner keeps hover/focus under the tip.
+        let region = compositor.create_region(qh, TooltipTag);
+        surface.set_input_region(Some(&region));
+        region.destroy();
+        surface.commit();
+
+        let Ok((buffer, mapped)) = create_frame(&shm, px_w, px_h, qh) else {
+            popup.destroy();
+            xdg_surface.destroy();
+            surface.destroy();
+            return;
+        };
+        self.tooltip_popup = Some(TooltipPopup {
+            surface,
+            xdg_surface,
+            popup,
+            buffer,
+            mapped,
+            width_px: px_w,
+            height_px: px_h,
+            size,
+            lines,
+            configured: false,
+        });
+    }
+
+    fn paint_tooltip(&mut self) {
+        let Some(mut tip) = self.tooltip_popup.take() else {
+            return;
+        };
+        if tip.configured {
+            self.tooltip_popup = Some(tip);
+            return;
+        }
+        tip.configured = true;
+        let scale = self.scale;
+        let dpi = self.dpi;
+        let palette = *self.painter.palette();
+        let (width, height) = (tip.width_px as usize, tip.height_px as usize);
+        {
+            let pixels =
+                unsafe { std::slice::from_raw_parts_mut(tip.mapped.ptr, tip.mapped.len) };
+            let mut canvas = SoftwareCanvas::new(pixels, width, height, scale, dpi, &mut self.software);
+            let full = Rect::from_xywh(0.0, 0.0, tip.size.width, tip.size.height);
+            self.painter.round_rect(&mut canvas, full, 4.0, palette.card);
+            self.painter
+                .round_rect_stroke(&mut canvas, full, 4.0, 1.0, palette.explicit_border);
+            let style = self.painter.small();
+            let line_height = canvas.measure_text("Ag", style).height;
+            for (index, line) in tip.lines.iter().enumerate() {
+                let rect = Rect::from_xywh(
+                    TOOLTIP_PAD_X,
+                    TOOLTIP_PAD_Y + index as f32 * line_height,
+                    tip.size.width - TOOLTIP_PAD_X * 2.0,
+                    line_height,
+                );
+                self.painter.text(
+                    &mut canvas,
+                    rect,
+                    line,
+                    style,
+                    TextAlign::Left,
+                    palette.text,
+                );
+            }
+        }
+        tip.surface.attach(Some(&tip.buffer), 0, 0);
+        tip.surface
+            .damage_buffer(0, 0, tip.width_px as i32, tip.height_px as i32);
+        tip.surface.commit();
+        self.tooltip_popup = Some(tip);
+        self.tooltip_hide_at = Some(Instant::now() + Duration::from_millis(TOOLTIP_HIDE_MS));
+    }
+
     fn menu_activate(
         &mut self,
         index: usize,
@@ -1479,7 +1800,20 @@ impl UiHost for WindowHandle<'_> {
         self.state.start_drag(data)
     }
 
-    fn set_tooltip(&mut self, _target: Option<TooltipRequest<'_>>) {}
+    fn set_tooltip(&mut self, target: Option<TooltipRequest<'_>>) {
+        let Some(request) = target else {
+            self.state.hide_tooltip();
+            return;
+        };
+        if self.state.tooltip_text.as_deref() == Some(request.text)
+            && self.state.tooltip_target == request.widget
+        {
+            self.state.tooltip_anchor = request.anchor;
+            return;
+        }
+        self.state
+            .start_tooltip(request.text, request.widget, request.anchor);
+    }
 
     fn show_context_menu(&mut self, request: ContextMenuRequest<'_>) {
         self.state.queue_menu(MenuRequest {
@@ -1564,7 +1898,7 @@ impl WindowHandle<'_> {
     }
 
     pub fn tooltip_visible(&self) -> bool {
-        false
+        self.state.tooltip_popup.is_some()
     }
 
     pub fn menu_active(&self) -> bool {
@@ -1627,44 +1961,125 @@ impl WindowHandle<'_> {
         self.state.dismiss_menu();
     }
 
-    pub fn show_color_window(&mut self, _initial: Rgba, _allow_alpha: bool) -> DialogId {
-        DialogId(0)
+    pub fn show_color_window(&mut self, initial: Rgba, allow_alpha: bool) -> DialogId {
+        self.show_dialog(crate::dialog::ColorWindow::new(initial).allow_alpha(allow_alpha))
     }
 
-    pub fn show_dialog(&mut self, _dialog: impl Into<Dialog>) -> DialogId {
-        DialogId(0)
+    pub fn show_dialog(&mut self, dialog: impl Into<Dialog>) -> DialogId {
+        let dialog = dialog.into();
+        let id = DialogId(self.state.next_dialog_id.max(1));
+        self.state.next_dialog_id = self.state.next_dialog_id.wrapping_add(1).max(1);
+        // A popup menu would stay above the dialog; close it.
+        self.state.close_menu(None);
+        self.state.hide_tooltip();
+        let modal = dialog.modal();
+        let canceled = dialog.canceled_result();
+        let theme = self.state.theme.clone();
+        let dark = self.state.dark;
+        if modal {
+            self.state.modal_dialogs = self.state.modal_dialogs.saturating_add(1);
+        }
+        let Some(queue) = self.state.dialogs.worker() else {
+            if modal {
+                self.state.modal_dialogs = self.state.modal_dialogs.saturating_sub(1);
+            }
+            self.state.dialogs.post(dialog::DialogDone {
+                id,
+                modal,
+                result: canceled,
+            });
+            return id;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("bamboo-ui-dialog".to_string())
+            .spawn(move || {
+                // No xdg-foreign export yet: the themed window and the portal
+                // request are parentless on Wayland (documented limitation).
+                let result = dialog::show(&dialog, None, modal, &theme, dark);
+                queue.post(dialog::DialogDone { id, modal, result });
+            });
+        if spawned.is_err() {
+            if modal {
+                self.state.modal_dialogs = self.state.modal_dialogs.saturating_sub(1);
+            }
+            self.state.dialogs.post(dialog::DialogDone {
+                id,
+                modal,
+                result: canceled,
+            });
+        }
+        id
     }
 
-    pub fn set_tray_icon(&mut self, _tray: Option<TrayIcon>) {}
+    pub fn set_tray_icon(&mut self, tray: Option<TrayIcon>) {
+        let _ = self.set_tray_icon_at(0, tray);
+    }
 
-    pub fn set_tray_icon_at(&mut self, _id: u32, _tray: Option<TrayIcon>) -> bool {
-        false
+    pub fn set_tray_icon_at(&mut self, id: u32, tray: Option<TrayIcon>) -> bool {
+        match tray {
+            Some(tray) => {
+                let app_id = self.state.app_id.clone().unwrap_or_default();
+                // StatusNotifierItem's WindowId is an X11 concept; Wayland
+                // has no window id to publish.
+                self.state.tray.set(id, &tray, 0, &app_id)
+            }
+            None => self.state.tray.remove(id),
+        }
     }
 
     pub fn tray_icon_visible(&self) -> bool {
-        false
+        self.state.tray.visible()
     }
 
     pub fn register_notification_shortcut(&self, _display_name: &str) -> bool {
         false
     }
 
-    pub fn notify(&mut self, _notification: &Notification) -> NotificationResult {
-        NotificationResult::Failed
+    pub fn notify(&mut self, notification: &Notification) -> NotificationResult {
+        let app_name = notification
+            .app_id_str()
+            .map(str::to_string)
+            .or_else(|| self.state.app_id.clone())
+            .unwrap_or_default();
+        let replace = notification
+            .tag_text()
+            .map(|tag| format!("{}:{tag}", notification.group_text().unwrap_or("")));
+        let shown = self.state.notifications.show(
+            &app_name,
+            None,
+            notification.title_text(),
+            notification.body_text(),
+            Urgency::Normal,
+            notification.is_silent(),
+            replace.as_deref(),
+        );
+        if shown.is_some() {
+            NotificationResult::Toast
+        } else {
+            NotificationResult::Failed
+        }
     }
 
-    pub fn show_tray_balloon(&mut self, _title: &str, _text: &str, _icon: MessageIcon) -> bool {
-        false
+    pub fn show_tray_balloon(&mut self, title: &str, text: &str, icon: MessageIcon) -> bool {
+        let app_name = self.state.app_id.clone().unwrap_or_default();
+        self.state
+            .notifications
+            .show(&app_name, None, title, text, urgency_for(icon), false, None)
+            .is_some()
     }
 
     pub fn show_tray_balloon_on(
         &mut self,
-        _id: u32,
-        _title: &str,
-        _text: &str,
-        _icon: MessageIcon,
+        id: u32,
+        title: &str,
+        text: &str,
+        icon: MessageIcon,
     ) -> bool {
-        false
+        if id == 0 {
+            self.show_tray_balloon(title, text, icon)
+        } else {
+            false
+        }
     }
 
     pub fn register_hotkey(&mut self, _hotkey: Hotkey) -> bool {
@@ -1683,12 +2098,29 @@ impl WindowHandle<'_> {
         false
     }
 
-    pub fn register_window_hotkey(&mut self, _hotkey: Hotkey, _command: u32) -> bool {
-        false
+    /// Window shortcuts are matched by the host's key handler; no compositor
+    /// grab is involved (Wayland has none for ordinary clients).
+    pub fn register_window_hotkey(&mut self, hotkey: Hotkey, command: u32) -> bool {
+        if command == 0 {
+            return false;
+        }
+        if !self
+            .state
+            .window_hotkeys
+            .iter()
+            .any(|(registered, _)| *registered == hotkey)
+        {
+            self.state.window_hotkeys.push((hotkey, command));
+        }
+        true
     }
 
-    pub fn unregister_window_hotkey(&mut self, _hotkey: Hotkey) -> bool {
-        false
+    pub fn unregister_window_hotkey(&mut self, hotkey: Hotkey) -> bool {
+        let before = self.state.window_hotkeys.len();
+        self.state
+            .window_hotkeys
+            .retain(|(registered, _)| *registered != hotkey);
+        before != self.state.window_hotkeys.len()
     }
 
     pub fn clear_window_hotkeys(&mut self) {
@@ -1703,31 +2135,50 @@ impl WindowHandle<'_> {
         Vec::new()
     }
 
-    pub fn begin_hotkey_capture(&mut self) {}
-
-    pub fn cancel_hotkey_capture(&mut self) {}
-
-    pub fn hotkey_capture_active(&self) -> bool {
-        false
+    pub fn begin_hotkey_capture(&mut self) {
+        self.state.hotkey_capture = true;
     }
 
+    pub fn cancel_hotkey_capture(&mut self) {
+        if self.state.hotkey_capture {
+            self.state.finish_hotkey_capture(None);
+        }
+    }
+
+    pub fn hotkey_capture_active(&self) -> bool {
+        self.state.hotkey_capture
+    }
+
+    /// Always `false`: non-Windows editors are painted, not native.
     pub fn edit_active(&self) -> bool {
         false
     }
 
     pub fn end_edit(&mut self) {}
 
-    pub fn a11y_refresh(&mut self) {}
+    pub fn a11y_refresh(&mut self) {
+        if self.state.a11y.active() {
+            self.state.a11y_dirty = true;
+        }
+    }
 
-    pub fn a11y_focus(&mut self, _id: Option<WidgetId>) {}
+    pub fn a11y_focus(&mut self, _id: Option<WidgetId>) {
+        if self.state.a11y.active() {
+            self.state.a11y_dirty = true;
+        }
+    }
 
-    pub fn a11y_announce(&mut self, _text: impl Into<String>) {}
+    pub fn a11y_announce(&mut self, text: impl Into<String>) {
+        self.state.a11y.announce(text.into(), false);
+    }
 
     pub fn a11y_announce_with(
         &mut self,
-        _text: impl Into<String>,
-        _priority: AnnouncementPriority,
+        text: impl Into<String>,
+        priority: AnnouncementPriority,
     ) {
+        let assertive = matches!(priority, AnnouncementPriority::Assertive);
+        self.state.a11y.announce(text.into(), assertive);
     }
 
     pub fn copy_text(&mut self, _text: &str) -> bool {
@@ -1971,6 +2422,35 @@ fn wire_key(wire: u32, shift: bool) -> Option<(KeyCode, Option<char>)> {
     Some((key_code(code)?, char_for(code, shift)))
 }
 
+/// Modifier keys carry no [`KeyCode`]; the handlers track them separately.
+fn is_modifier_evdev(evdev: u32) -> bool {
+    matches!(evdev, 29 | 42 | 54 | 56 | 58 | 97 | 100 | 125 | 126)
+}
+
+fn hotkey_modifiers(state: &WindowState) -> HotkeyModifiers {
+    HotkeyModifiers {
+        ctrl: state.modifiers & 4 != 0,
+        shift: state.modifiers & 1 != 0,
+        alt: state.modifiers & 8 != 0,
+        win: state.modifiers & 64 != 0,
+    }
+}
+
+/// First command whose chord matches `vk` and the exact modifier state.
+fn hotkey_command(hotkeys: &[(Hotkey, u32)], vk: u16, modifiers: HotkeyModifiers) -> Option<u32> {
+    hotkeys
+        .iter()
+        .find(|(hotkey, _)| hotkey.vk == vk && hotkey.modifiers == modifiers)
+        .map(|(_, command)| *command)
+}
+
+fn urgency_for(icon: MessageIcon) -> Urgency {
+    match icon {
+        MessageIcon::Error => Urgency::Critical,
+        _ => Urgency::Normal,
+    }
+}
+
 fn modifiers(state: &WindowState) -> PointerModifiers {
     PointerModifiers {
         ctrl: state.modifiers & 4 != 0,
@@ -2178,6 +2658,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                 if main && !state.menus_open() && state.active {
                     state.active = false;
                     state.modifiers = 0;
+                    state.alt_tap_pending = false;
+                    state.hide_tooltip();
+                    if std::mem::take(&mut state.alt_underlines) {
+                        state.dispatch(UiEvent::Alt(false));
+                    }
                     state.dispatch(UiEvent::Focus(false));
                     let _ = state.with_host(|host, window| host.activated(false, window));
                 }
@@ -2188,26 +2673,66 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                 state: key_state,
                 ..
             } => {
+                if state.modal_dialogs > 0 {
+                    return;
+                }
                 state.last_serial = serial;
                 let (ctrl, shift, alt) = (
                     state.modifiers & 4 != 0,
                     state.modifiers & 1 != 0,
                     state.modifiers & 8 != 0,
                 );
-                let Some((code, ch)) = wire_key(key, shift) else {
-                    return;
-                };
-                let vk = code.to_vk().unwrap_or(0);
-                let event = KeyEvent {
-                    code,
-                    vk,
-                    ctrl,
-                    shift,
-                    alt,
-                    repeat: false,
-                };
+                let evdev = key.checked_sub(8).unwrap_or(0);
+                let alt_key = matches!(evdev, 56 | 100);
                 match key_state {
                     WEnum::Value(wl_keyboard::KeyState::Pressed) => {
+                        // Modifier keys have no KeyCode; Alt bookkeeping runs
+                        // before the key table (the Windows SYSKEY rule).
+                        if alt_key {
+                            state.alt_tap_pending = true;
+                            return;
+                        }
+                        if is_modifier_evdev(evdev) {
+                            return;
+                        }
+                        state.alt_tap_pending = false;
+                        if std::mem::take(&mut state.alt_underlines) {
+                            state.dispatch(UiEvent::Alt(false));
+                        }
+                        // Shortcut capture consumes every non-modifier key.
+                        if state.hotkey_capture {
+                            if evdev == 1 {
+                                state.finish_hotkey_capture(None);
+                            } else if let Some((code, _)) = wire_key(key, shift) {
+                                let vk = code.to_vk().unwrap_or(0);
+                                let hotkey = Hotkey::from_vk(hotkey_modifiers(state), vk);
+                                if hotkey.is_global_safe() {
+                                    state.finish_hotkey_capture(Some(hotkey));
+                                }
+                            }
+                            return;
+                        }
+                        let Some((code, ch)) = wire_key(key, shift) else {
+                            return;
+                        };
+                        let vk = code.to_vk().unwrap_or(0);
+                        // Window accelerators win over the focused widget.
+                        if let Some(command) =
+                            hotkey_command(&state.window_hotkeys, vk, hotkey_modifiers(state))
+                        {
+                            let _ = state.with_host(|host, window| {
+                                host.menu_bar_command(command, window)
+                            });
+                            return;
+                        }
+                        let event = KeyEvent {
+                            code,
+                            vk,
+                            ctrl,
+                            shift,
+                            alt,
+                            repeat: false,
+                        };
                         if state.menus_open() {
                             state.menu_key(code, ch, _qh);
                             return;
@@ -2220,7 +2745,30 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                         }
                     }
                     WEnum::Value(wl_keyboard::KeyState::Released) => {
-                        state.dispatch(UiEvent::KeyUp(event));
+                        if alt_key {
+                            // A bare Alt release turns the access-key
+                            // underlines on; a chord cleared the tap first.
+                            if state.alt_tap_pending {
+                                state.alt_tap_pending = false;
+                                if !state.alt_underlines {
+                                    state.alt_underlines = true;
+                                    state.dispatch(UiEvent::Alt(true));
+                                }
+                            }
+                            return;
+                        }
+                        let Some((code, _)) = wire_key(key, shift) else {
+                            return;
+                        };
+                        let vk = code.to_vk().unwrap_or(0);
+                        state.dispatch(UiEvent::KeyUp(KeyEvent {
+                            code,
+                            vk,
+                            ctrl,
+                            shift,
+                            alt,
+                            repeat: false,
+                        }));
                     }
                     _ => {}
                 }
@@ -2239,6 +2787,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        // A modal dialog (its own window/connection) owns the session: the
+        // owner drops pointer input until the result arrives.
+        if state.modal_dialogs > 0 {
+            return;
+        }
         match event {
             wl_pointer::Event::Enter {
                 serial,
@@ -2268,6 +2821,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
+                state.hide_tooltip();
                 if state.menu_under_pointer().is_none() {
                     state.close_hover = false;
                     state.in_content = false;
@@ -2318,6 +2872,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 match button_state {
                     WEnum::Value(wl_pointer::ButtonState::Pressed) => {
                         state.pointer_press_serial = Some(serial);
+                        state.alt_tap_pending = false;
+                        if std::mem::take(&mut state.alt_underlines) {
+                            state.dispatch(UiEvent::Alt(false));
+                        }
                         if y < chrome {
                             if state.close_hit(x, y) {
                                 state.request_close();
@@ -2470,7 +3028,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WindowState {
                     None => state.drag_hint(),
                 };
                 let pos = state.drag_pos;
-                let mut effect = state
+                let effect = state
                     .with_host(|host, window| host.drag_drop(payload.clone(), pos, window))
                     .unwrap_or(DropEffect::None);
                 // A drop no widget claimed still reports its files, mirroring
@@ -2484,7 +3042,6 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WindowState {
                                 .collect();
                             let _ = state
                                 .with_host(|host, window| host.files_dropped(paths, window));
-                            effect = DropEffect::Copy;
                         }
                     }
                 }
@@ -2662,7 +3219,13 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WindowState {
                     state.pending = Some((width as u16, height as u16));
                 }
             }
-            xdg_toplevel::Event::Close => state.request_close(),
+            xdg_toplevel::Event::Close => {
+                // A modal dialog owns the session; the owner ignores the close
+                // box until its result arrives (the WM may still map it).
+                if state.modal_dialogs == 0 {
+                    state.request_close();
+                }
+            }
             _ => {}
         }
     }
@@ -2732,6 +3295,61 @@ impl Dispatch<xdg_popup::XdgPopup, ()> for WindowState {
                     state.close_submenus(index - 1);
                 }
             }
+        }
+    }
+}
+
+impl Dispatch<xdg_positioner::XdgPositioner, TooltipTag> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &xdg_positioner::XdgPositioner,
+        _event: <xdg_positioner::XdgPositioner as Proxy>::Event,
+        _data: &TooltipTag,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_region::WlRegion, TooltipTag> for WindowState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_region::WlRegion,
+        _event: <wl_region::WlRegion as Proxy>::Event,
+        _data: &TooltipTag,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, TooltipTag> for WindowState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _data: &TooltipTag,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            state.paint_tooltip();
+        }
+    }
+}
+
+impl Dispatch<xdg_popup::XdgPopup, TooltipTag> for WindowState {
+    fn event(
+        state: &mut Self,
+        _popup: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        _data: &TooltipTag,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::PopupDone = event {
+            state.hide_tooltip();
         }
     }
 }
@@ -2866,6 +3484,21 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
 
     let mut painter = crate::painter::Painter::new();
     painter.set_theme(&builder.theme, builder.dark);
+    // Tray/dialog and AT-SPI threads write one byte to their self-pipe; the
+    // event loop polls it next to the Wayland socket.
+    let (wake_read, wake_write) = UnixStream::pair()?;
+    let _ = wake_read.set_nonblocking(true);
+    let _ = wake_write.set_nonblocking(true);
+    let dialog_wake = wake_write.try_clone()?;
+    let (a11y_wake_read, a11y_wake_write) = UnixStream::pair()?;
+    let _ = a11y_wake_read.set_nonblocking(true);
+    let _ = a11y_wake_write.set_nonblocking(true);
+    let app_id = builder.app_id.clone();
+    let a11y = A11yBus::start(
+        a11y_wake_write,
+        app_id.clone().unwrap_or_default(),
+        builder.title.clone(),
+    );
     let mut state = WindowState {
         compositor: None,
         shm: None,
@@ -2930,6 +3563,27 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         visible: false,
         visual: WindowVisualState::Normal,
         title: builder.title.clone(),
+        app_id,
+        theme: builder.theme.clone(),
+        dark: builder.dark,
+        notifications: Notifications::default(),
+        tray: StatusNotifier::new(wake_write),
+        wake_read,
+        dialogs: DialogQueue::new(dialog_wake),
+        next_dialog_id: 1,
+        modal_dialogs: 0,
+        a11y,
+        a11y_dirty: false,
+        a11y_wake_read,
+        hotkey_capture: false,
+        alt_tap_pending: false,
+        alt_underlines: false,
+        tooltip_text: None,
+        tooltip_target: Rect::from_xywh(0.0, 0.0, 0.0, 0.0),
+        tooltip_anchor: TooltipAnchor::Pointer(Point::new(0.0, 0.0)),
+        tooltip_due: None,
+        tooltip_hide_at: None,
+        tooltip_popup: None,
         painter,
         software: SoftwareResources::new(),
         host: Some(builder.host),
@@ -2971,6 +3625,16 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
             state.menu_deadline = None;
             state.close_menu(None);
         }
+        if state.tooltip_due.is_some_and(|at| Instant::now() >= at) {
+            state.tooltip_due = None;
+            state.show_tooltip(&qh);
+        }
+        if state
+            .tooltip_hide_at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            state.hide_tooltip();
+        }
         state.open_pending_menu(&qh)?;
         if state.configured {
             state.paint()?;
@@ -2978,8 +3642,10 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         conn.flush()
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
 
-        let timeout = state
-            .next_timer
+        let timeout = [state.next_timer, state.tooltip_due, state.tooltip_hide_at]
+            .into_iter()
+            .flatten()
+            .min()
             .map(|at| {
                 at.saturating_duration_since(Instant::now())
                     .as_millis()
@@ -2992,15 +3658,29 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
                 queue
                     .dispatch_pending(&mut state)
                     .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+                state.dispatch_dbus_events();
                 continue;
             }
         };
-        let mut pollfd = libc::pollfd {
-            fd: guard.connection_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut pollfd, 1, timeout) } > 0 {
+        let mut fds = [
+            libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: state.wake_read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: state.a11y_wake_read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        if ready > 0 && fds[0].revents & libc::POLLIN != 0 {
             let _ = guard.read();
         } else {
             drop(guard);
@@ -3008,6 +3688,11 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         queue
             .dispatch_pending(&mut state)
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+        if ready > 0 {
+            state.dispatch_dbus_events();
+        } else {
+            state.refresh_a11y();
+        }
     }
     Ok(0)
 }

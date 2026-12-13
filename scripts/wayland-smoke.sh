@@ -123,6 +123,21 @@ inject "keycode 9"
 sleep 0.6
 kill -0 "$app_pid" 2>/dev/null || fail "the app exited after Esc"
 
+# Tooltip: the greet button has one; the host dwells 450 ms before mapping the
+# input-transparent popup, so the frame before the dwell differs from after.
+inject "abs 114 173"
+sleep 0.1
+shot hover
+sleep 0.9
+shot tooltip
+cmp -s "$out/hover.png" "$out/tooltip.png" \
+    && fail "the tooltip popup did not appear"
+inject "abs 600 400"
+sleep 0.3
+shot untooltip
+cmp -s "$out/tooltip.png" "$out/untooltip.png" \
+    && fail "the tooltip did not hide away from the widget"
+
 inject "quit"
 exec 3>&-
-echo "wayland smoke ok: greet + typing + menu + Esc ($out/*.png)"
+echo "wayland smoke ok: greet + typing + menu + Esc + tooltip ($out/*.png)"

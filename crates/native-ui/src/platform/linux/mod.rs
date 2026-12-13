@@ -49,20 +49,16 @@ use crate::WidgetId;
 
 use super::RunResult;
 
-mod a11y_bus;
-mod dialog;
 mod ibus;
 mod menu;
-mod notifications;
-mod status_notifier;
 mod tooltip;
 
-use a11y_bus::A11yBus;
-use dialog::DialogQueue;
+use crate::platform::linux_common::a11y_bus::A11yBus;
+use crate::platform::linux_common::dialog::{self, DialogQueue};
+use crate::platform::linux_common::notifications::{Notifications, Urgency};
+use crate::platform::linux_common::status_notifier::StatusNotifier;
 use ibus::{Ibus, IbusCommand, IbusEvent};
 use menu::MenuRequest;
-use notifications::{Notifications, Urgency};
-use status_notifier::StatusNotifier;
 
 /// Marker for "a notch scrolls a page" in [`wheel_lines`].
 pub const WHEEL_PAGE_LINES: f32 = 100.0;

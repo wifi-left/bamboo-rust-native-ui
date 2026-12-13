@@ -25,9 +25,7 @@ compile_error!(
 
 pub mod color;
 /// The library's own themed color window (D118), shared by the platform
-/// dialog hosts. The Wayland host stubs dialogs for now, so it is not compiled
-/// there.
-#[cfg(not(all(target_os = "linux", feature = "wayland")))]
+/// dialog hosts (Windows, X11 and Wayland).
 mod color_window;
 pub mod dialog;
 pub mod drag;
