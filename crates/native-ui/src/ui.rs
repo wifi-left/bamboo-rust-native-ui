@@ -3542,6 +3542,33 @@ impl<M> Ui<M> {
         message
     }
 
+    /// Focus a framework-painted editor and open its editing session.
+    /// Used by the application when a native request (a settings value click,
+    /// a dialog) hands focus to a painted field. Returns whether the field
+    /// accepted the session.
+    pub fn begin_inline_edit(&mut self, id: WidgetId, sink: &mut impl UiHost) -> bool {
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        if !self.effective_visible(index)
+            || !self.widgets[index].enabled()
+            || !self.widgets[index].inline_edit()
+            || self.effective_read_only(index)
+        {
+            return false;
+        }
+        self.focus_on(Some(index), sink, true, FocusReason::Keyboard);
+        if self.widgets[index].editing() {
+            return true;
+        }
+        if !self.widgets[index].begin_inline_edit(None) {
+            return false;
+        }
+        sink.invalidate(self.bounds(index));
+        self.sync_caret(index, sink);
+        true
+    }
+
     /// Close an open framework-painted editing session. `commit` keeps the
     /// draft and returns the widget's commit message; otherwise the value
     /// reverts to what it was when editing began. Call before
@@ -5196,6 +5223,16 @@ impl<M> Ui<M> {
     /// inserts a newline) and commits on Ctrl+Enter, Tab or focus loss.
     fn key_for_editor(&mut self, index: usize, key: KeyEvent, sink: &mut impl UiHost) -> bool {
         let multiline = self.widgets[index].multiline_edit();
+        // Additive key observation still sees the session-control keys before
+        // the editor's own rules handle them; ordinary editing keys go
+        // through the widget input path below.
+        if matches!(key.code, KeyCode::Tab | KeyCode::Escape)
+            || (key.code == KeyCode::Enter && (!multiline || key.ctrl))
+        {
+            if let Some(message) = self.widgets[index].observe_key_down(key) {
+                self.messages.push(message);
+            }
+        }
         match key.code {
             KeyCode::Tab => {
                 let message = self.widgets[index].finish_edit(true);
