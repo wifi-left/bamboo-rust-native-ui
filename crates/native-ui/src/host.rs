@@ -118,6 +118,22 @@ pub trait Host {
         let _ = window;
     }
 
+    /// Called at the very top of the window procedure for every Windows
+    /// message, before the framework handles it. Return `Some(result)` to
+    /// consume the message entirely (the framework skips its own handling);
+    /// `None` lets the framework continue normally. This is the staged
+    /// migration escape hatch for hosting a legacy window procedure.
+    fn message_hook(
+        &mut self,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        window: &mut WindowHandle<'_>,
+    ) -> Option<isize> {
+        let _ = (message, wparam, lparam, window);
+        None
+    }
+
     /// A window message the framework does not handle itself: a child-window
     /// notification, an application-defined message, or any other raw
     /// message. Return `Some(result)` to consume it; `None` lets the default

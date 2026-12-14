@@ -278,9 +278,14 @@ if let Some(hdc) = ctx.canvas.raw_gdi_dc() {
   `WindowHandle::set_ui_scale(f32)` changes the multiplier at runtime and
   schedules `dpi_changed` + `resize` after the callback returns.
 - **`Host` additions**: `timer_event(id, window)` for named timers, `wake(window)`
-  for `WindowWaker`, and `raw_message(message, wparam, lparam, window)` for
-  messages the framework does not handle (child-window notifications, custom
-  `WM_APP` messages). Return `Some(result)` to consume a raw message.
+  for `WindowWaker`, `raw_message(message, wparam, lparam, window)` for messages
+  the framework does not handle (child-window notifications, custom `WM_APP`
+  messages), and `message_hook(message, wparam, lparam, window)` called at the
+  very top of the window procedure for every message. Return `Some(result)` to
+  consume a message. `message_hook` is the staged-migration escape hatch for
+  hosting a legacy window procedure; `WindowBuilder::start_visible(false)` and
+  `system_drop_target(false)` support that hybrid (restore placement before
+  showing; keep an application-installed `IDropTarget`).
 - **Scrolling native editors**: `UiHost::set_edit_clip(Option<Rect>)` keeps an
   open native `EDIT` child aligned with its scrolling widget and clipped to
   the scroll viewport (an empty region when scrolled out).

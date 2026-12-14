@@ -4151,6 +4151,11 @@ pub struct WindowBuilder {
     app_window: bool,
     capture_exclusion: bool,
     ui_scale: f32,
+    /// Show the window during creation (false lets `Host::started` restore
+    /// placement before the first `ShowWindow`).
+    start_visible: bool,
+    /// Register the framework's own OLE drop target and file-drop accept.
+    system_drop_target: bool,
     host: Box<dyn Host>,
 }
 
@@ -4213,8 +4218,27 @@ impl WindowBuilder {
             app_window: false,
             capture_exclusion: false,
             ui_scale: 1.0,
+            start_visible: true,
+            system_drop_target: true,
             host: Box::new(host),
         }
+    }
+
+    /// Whether the window is shown during creation. `false` leaves it hidden
+    /// so `Host::started` can restore placement and call
+    /// `WindowHandle::show`/`SetWindowPos` before the first visible frame.
+    pub fn start_visible(mut self, visible: bool) -> Self {
+        self.start_visible = visible;
+        self
+    }
+
+    /// Whether the framework registers its own OLE drop target and
+    /// `DragAcceptFiles` on the window (default true). Disable it when the
+    /// application installs a legacy `IDropTarget` during a staged
+    /// migration.
+    pub fn system_drop_target(mut self, enabled: bool) -> Self {
+        self.system_drop_target = enabled;
+        self
     }
 
     /// Whether the frame can be resized (default true, or false for an
@@ -4601,7 +4625,9 @@ impl WindowBuilder {
             (*ptr).size = client_size(client, dpi);
             (*ptr).visible = vec![Rect::from_size((*ptr).size)];
             (*ptr).exposed = true;
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            if self.start_visible {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
             // The first frame's bar is painted by the shell with its own light
             // rules before the menu item rects are laid out. Redraw the bar
             // and then paint the whole strip, so the first visible frame
@@ -4610,14 +4636,17 @@ impl WindowBuilder {
             (*ptr).paint_menu_bar_strip();
             SetTimer(Some(hwnd), OCCLUSION_TIMER, 500, None);
             (*ptr).scan_visibility();
-            // Accept shell file drops (WM_DROPFILES) from the first frame.
-            DragAcceptFiles(hwnd, true);
-            // Register as an OLE drop target so text and files can be dragged
-            // in from other windows and applications. A thread whose COM
-            // apartment cannot host OLE simply keeps the in-window fallback.
-            (*ptr).ole = drag_drop::initialize();
-            if (*ptr).ole {
-                (*ptr).drop_target = drag_drop::register(hwnd);
+            if self.system_drop_target {
+                // Accept shell file drops (WM_DROPFILES) from the first frame.
+                DragAcceptFiles(hwnd, true);
+                // Register as an OLE drop target so text and files can be
+                // dragged in from other windows and applications. A thread
+                // whose COM apartment cannot host OLE keeps the in-window
+                // fallback.
+                (*ptr).ole = drag_drop::initialize();
+                if (*ptr).ole {
+                    (*ptr).drop_target = drag_drop::register(hwnd);
+                }
             }
             // WinRT for the notification platform (same STA as OLE).
             (*ptr).winrt = native_notification::initialize();
@@ -5865,6 +5894,12 @@ unsafe extern "system" fn window_proc(
         return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
     let state = unsafe { &mut *ptr };
+    if let Some(result) = state
+        .call_host(|host, window| host.message_hook(message, wparam.0, lparam.0, window))
+        .flatten()
+    {
+        return LRESULT(result);
+    }
     if state.taskbar_created != 0 && message == state.taskbar_created {
         // The shell (Explorer) restarted and forgot every tray icon.
         state.readd_trays();
