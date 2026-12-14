@@ -214,3 +214,24 @@ variant-invariant and silent; there is no shared `selected`.
 - `tree-view.md`
 - `list-view.md`
 - `../../guides/xml-layout-authoring.md`
+
+## Settings row kinds
+
+`PropertyRow` adds builders for the rows a settings page needs:
+
+- `step(min, max, step, decimals)` — `[−] value [+]`; the arrows or Left/Right
+  step the value, clicking the value opens the inline numeric editor.
+- `segments(["标准", "高品质"])` — inline segmented options; clicking or
+  Left/Right selects.
+- `color()` — swatch + value text (`#RRGGBB`); activation reaches `on_activate`
+  so the application can open a colour dialog and write the value back.
+- `action()` / `action_reset("恢复默认")` — an action button (`value` is the
+  label) plus an optional restore-default chip; the chip reaches `on_reset`,
+  the button reaches `on_activate`.
+- `shortcut()` — a shortcut value field; activation reaches `on_activate` so
+  the application starts capture.
+
+`on_activate(key, value)` fires for `read_only`, `color`, `action` and
+`shortcut` rows; `on_change(key, value)` fires for committed edits
+(text/number/step/segments/choice/check/rating); `on_reset(key)` fires for the
+reset chip.

@@ -92,6 +92,32 @@ pub(crate) fn show(
     picked
 }
 
+/// Build the color window through `build` and run `run_until_closed` (the
+/// caller's nested modal message pump) until it closes. Used by the Windows
+/// same-thread modal path, where the dialog shares the owner's event loop.
+pub(crate) fn show_in_loop(
+    dialog: &ColorWindow,
+    owner: impl FnOnce(WindowBuilder) -> WindowBuilder,
+    theme: &ThemeSettings,
+    dark: bool,
+    build: impl FnOnce(WindowBuilder) -> Option<isize>,
+    run_until_closed: impl FnOnce(isize),
+) -> Option<Rgba> {
+    let result: Rc<RefCell<Option<Rgba>>> = Rc::new(RefCell::new(None));
+    let host = ColorHost::new(dialog, result.clone());
+    let builder = owner(
+        WindowBuilder::new(host)
+            .title("颜色")
+            .size(WINDOW_W, WINDOW_H)
+            .min_size(540.0, 400.0)
+            .theme(theme.clone(), dark),
+    );
+    let hwnd = build(builder)?;
+    run_until_closed(hwnd);
+    let picked = *result.borrow();
+    picked
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Rgb,
@@ -274,11 +300,11 @@ impl ColorHost {
             }
             Msg::Ok => {
                 *self.result.borrow_mut() = Some(self.draft);
-                window.quit(0);
+                window.request_close();
             }
             Msg::Cancel => {
                 *self.result.borrow_mut() = None;
-                window.quit(0);
+                window.request_close();
             }
         }
     }

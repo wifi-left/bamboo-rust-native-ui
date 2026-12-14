@@ -200,3 +200,22 @@ variant-invariant, and silent. Declare every `<item>` when the list changes.
 - `tree-view.md`
 - `../index.md`
 - `../../guides/xml-layout-authoring.md`
+
+## Row decoration and section headers
+
+`Row` carries optional leading decoration and a section flag:
+
+```rust
+Row::new("曲目名")
+    .subtitle("歌手 · 专辑")
+    .trailing("3:24")
+    .cover(image_id)      // rounded thumbnail; falls back to a glyph placeholder
+    .glyph("\u{E8B7}")   // icon-font glyph when there is no cover
+    .badge("无损")         // small pill before the trailing text
+    .header();            // muted section header row
+```
+
+Header rows are painted as muted labels on the panel colour and are skipped by
+click/keyboard selection, activation and drag reordering. Cover thumbnails use
+the page `ImageStore` (`Ui::set_image`) and are drawn with rounded corners.
+The same decoration fields are supported by `PlaylistView`.

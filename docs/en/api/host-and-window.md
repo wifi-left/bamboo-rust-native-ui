@@ -317,3 +317,20 @@ if let Some(hdc) = ctx.canvas.raw_gdi_dc() {
 - [Tray icons and notifications](./tray-and-notifications.md)
 - [Button](../widgets/controls/button.md)
 - [First window quickstart](../quickstart/03-first-window.md)
+
+## Deferred modal dialogs and window icon
+
+`WindowHandle::show_dialog` (and `show_color_window`) never run a modal loop
+inside the calling `Host` callback. A modal request is queued, the event pump
+opens it after the callback returns, disables the owner, runs the modal
+(native dialogs use their own OS loop; the framework-painted `ColorWindow` is
+created on the same `EventLoop` with a nested message pump) and finally
+delivers `Host::dialog_finished(id, result, window)`. The nested pump skips
+delivering the queued result to the owner until the dialog closes, so the host
+is never re-entered while borrowed. `Dialog::parallel()` keeps the previous
+worker-thread path for non-modal pickers.
+
+`WindowBuilder::icon_file("app.ico")` and `icon_resource(1)` set the window
+icon (title bar, taskbar, Alt+Tab); `WindowBuilder::start_visible(false)`
+leaves the window hidden so `Host::started` can restore placement before the
+first show.

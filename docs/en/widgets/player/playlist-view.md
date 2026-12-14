@@ -202,3 +202,9 @@ Child elements:
 - `../data/list-view.md`
 - `../index.md`
 - `../../guides/xml-layout-authoring.md`
+
+## Row decoration and section headers
+
+The playlist reuses the decorated `Row`: leading `cover`/`glyph`, a `badge`
+before `trailing`, and `header()` group rows (muted, skipped by selection,
+activation and drag reordering). See the list-view page for the builders.

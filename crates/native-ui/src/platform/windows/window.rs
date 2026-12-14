@@ -9,6 +9,7 @@
 //! hover change that invalidates two small rectangles costs two small blits.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -69,8 +70,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW,
     GetAncestor, GetWindowTextW, GA_ROOT, HWND_NOTOPMOST, HWND_TOPMOST, HWND_TOP, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON, IsIconic,
-    IsWindowVisible, KillTimer, LR_LOADFROMFILE, LoadCursorW, LoadIconW, LoadImageW,
+    ICON_BIG, ICON_SMALL, IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON,
+    IsIconic,
+    IsWindowVisible, KillTimer, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadCursorW, LoadIconW, LoadImageW,
     MINMAXINFO, MSG, NONCLIENTMETRICSW, OBJID_CLIENT, PostMessageW,
     PostQuitMessage, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     GetSystemMetrics, SM_CXMENUCHECK, SM_CXSMICON, SM_CYMENU, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor,
@@ -95,7 +97,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETFOCUS,
     WM_SETFONT, WM_SETCURSOR,
     WM_SETTINGCHANGE,
-    WM_SHOWWINDOW, WM_SYSCHAR, WM_SYSCOMMAND,
+    WM_SETICON, WM_SHOWWINDOW, WM_SYSCHAR, WM_SYSCOMMAND,
     WM_DRAWITEM, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_UNINITMENUPOPUP,
     WM_WINDOWPOSCHANGED,
     WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT, WNDCLASSW,
@@ -205,6 +207,9 @@ const WM_APP_MENU_OPENED: u32 = 0x8000 + 8;
 /// Posted by [`WindowWaker::wake`] from any thread; the UI thread calls
 /// `Host::wake`.
 const WM_APP_WAKE: u32 = 0x8000 + 9;
+/// Posted when a deferred modal dialog is queued; the event pump opens it after
+/// the current callback returns.
+const WM_APP_RUN_MODAL: u32 = 0x8000 + 10;
 /// A popup is rebuilt at most this many times before a hook that edits it on
 /// every open is considered a spin.
 const MAX_MENU_REOPENS: u8 = 8;
@@ -461,6 +466,14 @@ struct OpenMenu {
     reopens: u8,
 }
 
+/// A modal dialog waiting for the current callback to return.
+struct PendingModal {
+    id: DialogId,
+    dialog: Dialog,
+    theme: crate::theme::ThemeSettings,
+    dark: bool,
+}
+
 /// A closed dialog's result, posted from its worker thread.
 struct DialogDone {
     id: DialogId,
@@ -537,6 +550,9 @@ pub(crate) struct WindowState {
     winrt: bool,
     /// AppUserModelID for taskbar grouping and notifications.
     app_id: Option<String>,
+    /// Icon loaded from a file (owned; freed on destroy). Resource icons are
+    /// owned by the module and must not be destroyed.
+    window_icon: Option<(HICON, bool)>,
     /// The window's registered `IDropTarget`; the system holds its own
     /// reference until `RevokeDragDrop`.
     drop_target: Option<IDropTarget>,
@@ -644,6 +660,10 @@ pub(crate) struct WindowState {
     alt_underlines: bool,
     /// Next [`DialogId`]; starts at 1 so ids are never 0.
     next_dialog_id: u32,
+    /// Modal dialog requests deferred until the current callback returns.
+    pending_modal: VecDeque<PendingModal>,
+    modal_running: bool,
+    modal_posted: bool,
     /// Notification-area icons, keyed by application id (D93).
     trays: Vec<TrayState>,
     /// `Host::started` has run (window callbacks are gated until then).
@@ -3245,12 +3265,30 @@ impl WindowState {
         self.update_tooltip(None);
         self.hide_tooltip_now();
         let modal = dialog.modal();
-        let canceled = dialog.canceled_result();
-        let raw = self.hwnd.0 as isize;
-        // The library color window follows the page's theme; capture it on the
-        // UI thread (the worker has no access to this window's painter).
         let theme = self.painter.settings().clone();
         let dark = self.painter.dark();
+        if modal {
+            // Deferred: the event pump opens the dialog after this callback
+            // returns, so no Host borrow / RefCell is held while the nested
+            // modal loop runs.
+            self.pending_modal.push_back(PendingModal {
+                id,
+                dialog,
+                theme,
+                dark,
+            });
+            if !self.modal_posted {
+                self.modal_posted = true;
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_APP_RUN_MODAL, WPARAM(0), LPARAM(0));
+                }
+            }
+            return id;
+        }
+        let canceled = dialog.canceled_result();
+        let raw = self.hwnd.0 as isize;
+        // Non-modal ("parallel") dialogs run on a worker thread so the owner
+        // stays interactive.
         let spawned = std::thread::Builder::new()
             .name("bamboo-ui-dialog".to_string())
             .spawn(move || {
@@ -3266,8 +3304,6 @@ impl WindowState {
                 );
             });
         if spawned.is_err() {
-            // No worker: report a dismissal so the application is not left
-            // waiting for a callback that will never come.
             post_dialog_done(
                 self.hwnd,
                 DialogDone {
@@ -3278,6 +3314,75 @@ impl WindowState {
             );
         }
         id
+    }
+
+    /// Open one deferred modal dialog on this (UI) thread, outside any Host
+    /// callback. The owner is disabled; framework dialogs share the event loop
+    /// and run a nested message pump, native dialogs run their own OS modal
+    /// loop. The result is delivered through `Host::dialog_finished`.
+    fn run_pending_modal(&mut self, shared: &Rc<RefCell<LoopShared>>) {
+        if self.modal_running {
+            return;
+        }
+        let Some(pending) = self.pending_modal.pop_front() else {
+            self.modal_posted = false;
+            return;
+        };
+        self.modal_running = true;
+        self.modal_posted = false;
+        let owner = self.hwnd;
+        let result = match pending.dialog {
+            Dialog::ColorWindow(ref dialog) => {
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(owner, false);
+                }
+                let picked = crate::color_window::show_in_loop(
+                    dialog,
+                    |builder| builder.owner(owner.0 as isize),
+                    &pending.theme,
+                    pending.dark,
+                    |builder| builder.build(shared).ok().map(|hwnd| hwnd.0 as isize),
+                    |dialog_hwnd| {
+                        if let Some(code) = run_modal_loop(
+                            shared,
+                            HWND(dialog_hwnd as *mut c_void),
+                        ) {
+                            unsafe { PostQuitMessage(code) };
+                        }
+                    },
+                );
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(owner, true);
+                }
+                match picked {
+                    Some(rgba) => DialogResult::ColorWindow(Some(rgba)),
+                    None => DialogResult::ColorWindow(None),
+                }
+            }
+            ref dialog => {
+                // Native pickers (file/font/color/message) run their own OS
+                // modal loop on this thread; ensure a COM apartment exists.
+                unsafe {
+                    use windows::Win32::System::Com::{
+                        COINIT_APARTMENTTHREADED, CoInitializeEx,
+                    };
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+                native_dialog::show(owner, dialog, true, &pending.theme, pending.dark)
+            }
+        };
+        self.modal_running = false;
+        self.finish_dialog(DialogDone {
+            id: pending.id,
+            modal: true,
+            result,
+        });
+        if !self.pending_modal.is_empty() && !self.modal_posted {
+            self.modal_posted = true;
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_APP_RUN_MODAL, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     fn finish_dialog(&mut self, done: DialogDone) {
@@ -4156,7 +4261,16 @@ pub struct WindowBuilder {
     start_visible: bool,
     /// Register the framework's own OLE drop target and file-drop accept.
     system_drop_target: bool,
+    /// Window icon source (resource id or `.ico` path).
+    icon: Option<WindowIcon>,
     host: Box<dyn Host>,
+}
+
+/// Window icon source for [`WindowBuilder::icon_file`] /
+/// [`WindowBuilder::icon_resource`].
+enum WindowIcon {
+    File(String),
+    Resource(u16),
 }
 
 /// Center `window` over `owner`'s frame (both in physical pixels).
@@ -4220,8 +4334,23 @@ impl WindowBuilder {
             ui_scale: 1.0,
             start_visible: true,
             system_drop_target: true,
+            icon: None,
             host: Box::new(host),
         }
+    }
+
+    /// Set the window icon from an `.ico` file (title bar, taskbar and
+    /// Alt+Tab). Falls back to the class icon when loading fails.
+    pub fn icon_file(mut self, path: impl Into<String>) -> Self {
+        self.icon = Some(WindowIcon::File(path.into()));
+        self
+    }
+
+    /// Set the window icon from an embedded icon resource id in the
+    /// executable (e.g. the icon `build.rs` embeds with resource id 1).
+    pub fn icon_resource(mut self, id: u16) -> Self {
+        self.icon = Some(WindowIcon::Resource(id));
+        self
     }
 
     /// Whether the window is shown during creation. `false` leaves it hidden
@@ -4417,7 +4546,7 @@ impl WindowBuilder {
 
     /// Create the window on this thread's [`EventLoop`], show it and run its
     /// `Host::started`.
-    fn build(self, shared: &Rc<RefCell<LoopShared>>) -> crate::platform::RunResult<()> {
+    fn build(self, shared: &Rc<RefCell<LoopShared>>) -> crate::platform::RunResult<HWND> {
         ensure_process_dpi_awareness();
         // Native popups (menus, some shell dialogs) follow the page's
         // dark/light decision; this must run before the first window exists so
@@ -4477,6 +4606,7 @@ impl WindowBuilder {
             ole: false,
             winrt: false,
             app_id: self.app_id,
+            window_icon: None,
             drop_target: None,
             ole_drag: None,
             pending_drag: None,
@@ -4522,6 +4652,9 @@ impl WindowBuilder {
             alt_tap_pending: false,
             alt_underlines: false,
             next_dialog_id: 1,
+            pending_modal: VecDeque::new(),
+            modal_running: false,
+            modal_posted: false,
             trays: Vec::new(),
             started: false,
             loaded: false,
@@ -4602,6 +4735,34 @@ impl WindowBuilder {
         shared.borrow_mut().windows.push(hwnd.0 as isize);
         unsafe {
             (*ptr).hwnd = hwnd;
+            if let Some(icon) = self.icon.as_ref() {
+                let (handle, owned) = match icon {
+                    WindowIcon::Resource(id) => {
+                        (LoadIconW(Some(instance), PCWSTR(*id as *const u16)).unwrap_or_default(), false)
+                    }
+                    WindowIcon::File(path) => {
+                        let path = wide(path);
+                        match LoadImageW(
+                            None,
+                            PCWSTR(path.as_ptr()),
+                            IMAGE_ICON,
+                            0,
+                            0,
+                            LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                        ) {
+                            Ok(handle) if !handle.0.is_null() => (HICON(handle.0), true),
+                            _ => (HICON::default(), false),
+                        }
+                    }
+                };
+                if !handle.0.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(handle.0 as isize)));
+                    SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(handle.0 as isize)));
+                    if owned {
+                        (*ptr).window_icon = Some((handle, true));
+                    }
+                }
+            }
             if let Some(owner) = parent {
                 center_over_owner(owner, hwnd);
             }
@@ -4681,7 +4842,7 @@ impl WindowBuilder {
         // Deliver lifecycle notifications a callback queued while the host was
         // taken (a resize/dpi change requested from `started`).
         unsafe { &mut *ptr }.flush_lifecycle();
-        Ok(())
+        Ok(hwnd)
     }
 }
 
@@ -4715,7 +4876,7 @@ impl EventLoop {
     /// `Host::started` immediately. Call once per top-level window before
     /// [`EventLoop::run`].
     pub fn create(&mut self, builder: WindowBuilder) -> crate::platform::RunResult<()> {
-        builder.build(&self.shared)
+        builder.build(&self.shared).map(|_| ())
     }
 
     /// Ask the loop to exit with `code`. Safe to call before or during
@@ -4731,67 +4892,10 @@ impl EventLoop {
         let shared = self.shared.clone();
         let mut message = MSG::default();
         loop {
-            let status = unsafe { GetMessageW(&mut message, None, 0, 0) };
-            if status.0 == -1 || !status.as_bool() {
+            if !pump_one_message(&shared, &mut message) {
                 break;
             }
-            // Keyboard messages go to the focused child, so the native editor
-            // is the only place Tab/Enter/Escape can be intercepted. Resolve
-            // the top-level window that owns the message and intercept only
-            // when it really is that window's native editor.
-            if message.message == WM_KEYDOWN
-                && let Some(ptr) = state_ptr_for_message(&shared, message.hwnd)
-                && let Some((editor, multiline)) = unsafe {
-                    (&*ptr)
-                        .edit
-                        .as_ref()
-                        .map(|session| (session.hwnd, session.multiline))
-                }
-                && message.hwnd == editor
-            {
-                let state = unsafe { &mut *ptr };
-                let vk = message.wParam.0 as u16;
-                match vk {
-                    vk if vk == VK_ESCAPE.0 => {
-                        state.queue_edit(EditOp::End { commit: false });
-                        state.process_edit_ops();
-                        continue;
-                    }
-                    vk if vk == VK_RETURN.0 && !multiline => {
-                        state.queue_edit(EditOp::End { commit: true });
-                        state.process_edit_ops();
-                        continue;
-                    }
-                    vk if vk == VK_TAB.0 => {
-                        state.queue_edit(EditOp::End { commit: true });
-                        state.process_edit_ops();
-                        // Hand focus navigation back to the application.
-                        state.dispatch(Event::Key(KeyEvent {
-                            code: KeyCode::Tab,
-                            vk,
-                            ctrl: key_down(VK_CONTROL.0 as i32),
-                            shift: key_down(VK_SHIFT.0 as i32),
-                            alt: key_down(VK_MENU.0 as i32),
-                            repeat: (message.lParam.0 & (1isize << 30)) != 0,
-                        }));
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            unsafe {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-            // A callback that hid/minimized/moved its window made the shell
-            // send the notification synchronously, while the host was taken;
-            // deliver it now that the callback has returned. A drag requested
-            // from a callback starts here, outside the host borrow.
-            if let Some(ptr) = state_ptr_for_message(&shared, message.hwnd) {
-                let state = unsafe { &mut *ptr };
-                state.flush_lifecycle();
-                state.run_pending_drag();
-            }
+            run_pending_modals(&shared);
         }
         let code = if message.message == WM_QUIT {
             message.wParam.0 as i32
@@ -4809,6 +4913,111 @@ impl EventLoop {
         }
         shared.borrow_mut().windows.clear();
         Ok(code)
+    }
+}
+
+/// Dispatch one message from the thread queue, with the native-editor key
+/// interception and post-dispatch lifecycle/drag work. Returns `false` when
+/// `WM_QUIT` ended the loop (the code is in `message.wParam`).
+fn pump_one_message(shared: &Rc<RefCell<LoopShared>>, message: &mut MSG) -> bool {
+    let status = unsafe { GetMessageW(message, None, 0, 0) };
+    if status.0 == -1 || !status.as_bool() {
+        return false;
+    }
+    // Keyboard messages go to the focused child, so the native editor is the
+    // only place Tab/Enter/Escape can be intercepted. Resolve the top-level
+    // window that owns the message and intercept only when it really is that
+    // window's native editor.
+    if message.message == WM_KEYDOWN
+        && let Some(ptr) = state_ptr_for_message(shared, message.hwnd)
+        && let Some((editor, multiline)) = unsafe {
+            (&*ptr)
+                .edit
+                .as_ref()
+                .map(|session| (session.hwnd, session.multiline))
+        }
+        && message.hwnd == editor
+    {
+        let state = unsafe { &mut *ptr };
+        let vk = message.wParam.0 as u16;
+        match vk {
+            vk if vk == VK_ESCAPE.0 => {
+                state.queue_edit(EditOp::End { commit: false });
+                state.process_edit_ops();
+                return true;
+            }
+            vk if vk == VK_RETURN.0 && !multiline => {
+                state.queue_edit(EditOp::End { commit: true });
+                state.process_edit_ops();
+                return true;
+            }
+            vk if vk == VK_TAB.0 => {
+                state.queue_edit(EditOp::End { commit: true });
+                state.process_edit_ops();
+                // Hand focus navigation back to the application.
+                state.dispatch(Event::Key(KeyEvent {
+                    code: KeyCode::Tab,
+                    vk,
+                    ctrl: key_down(VK_CONTROL.0 as i32),
+                    shift: key_down(VK_SHIFT.0 as i32),
+                    alt: key_down(VK_MENU.0 as i32),
+                    repeat: (message.lParam.0 & (1isize << 30)) != 0,
+                }));
+                return true;
+            }
+            _ => {}
+        }
+    }
+    unsafe {
+        let _ = TranslateMessage(message);
+        DispatchMessageW(message);
+    }
+    // A callback that hid/minimized/moved its window made the shell send the
+    // notification synchronously, while the host was taken; deliver it now
+    // that the callback has returned. A drag requested from a callback starts
+    // here, outside the host borrow.
+    if let Some(ptr) = state_ptr_for_message(shared, message.hwnd) {
+        let state = unsafe { &mut *ptr };
+        state.flush_lifecycle();
+        state.run_pending_drag();
+    }
+    true
+}
+
+/// Open any deferred modal dialog queued by a Host callback. Runs between
+/// messages, outside every Host borrow.
+fn run_pending_modals(shared: &Rc<RefCell<LoopShared>>) {
+    let live: Vec<isize> = shared.borrow().windows.clone();
+    for raw in live {
+        if !shared.borrow().windows.contains(&raw) {
+            continue;
+        }
+        let hwnd = HWND(raw as *mut c_void);
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+        if ptr.is_null() {
+            continue;
+        }
+        let has_pending = unsafe { !(&*ptr).pending_modal.is_empty() };
+        if has_pending {
+            unsafe { &mut *ptr }.run_pending_modal(shared);
+        }
+    }
+}
+
+/// Nested message pump for a same-thread framework modal window. Returns the
+/// `WM_QUIT` code if the outer loop was asked to quit while the modal was up;
+/// the caller re-posts it after restoring the owner.
+fn run_modal_loop(shared: &Rc<RefCell<LoopShared>>, dialog: HWND) -> Option<i32> {
+    let key = dialog.0 as isize;
+    let mut message = MSG::default();
+    loop {
+        if !shared.borrow().windows.contains(&key) {
+            return None;
+        }
+        if !pump_one_message(shared, &mut message) {
+            return Some(message.wParam.0 as i32);
+        }
+        run_pending_modals(shared);
     }
 }
 
@@ -5754,7 +5963,7 @@ impl WindowHandle<'_> {
         builder: WindowBuilder,
     ) -> crate::platform::RunResult<()> {
         let shared = self.state.loop_shared.clone();
-        builder.build(&shared)
+        builder.build(&shared).map(|_| ())
     }
 }
 
@@ -5943,6 +6152,7 @@ unsafe extern "system" fn window_proc(
             state.dispatch_wake();
             LRESULT(0)
         }
+        WM_APP_RUN_MODAL => LRESULT(0),
         WM_COMMAND => {
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             let child = HWND(lparam.0 as *mut c_void);
@@ -6717,6 +6927,9 @@ unsafe extern "system" fn window_proc(
                     let mut state = Box::from_raw(ptr);
                     if let Some(host) = state.host.as_mut() {
                         host.destroy();
+                    }
+                    if let Some((icon, true)) = state.window_icon.take() {
+                        let _ = DestroyIcon(icon);
                     }
                     state.release_bar_font();
                     state.shutdown_edits();

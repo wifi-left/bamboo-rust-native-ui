@@ -21,7 +21,9 @@ use crate::backend::{TextAlign, TextOverflow};
 use crate::event::{Cursor, KeyCode};
 use crate::geometry::{Point, Rect};
 use crate::skin::{SkinAttrDecl, SkinElement, SkinValue, SkinValueKind};
-use crate::widget::{Row, TextStyleRole, Widget, WidgetId, WidgetInput, WidgetPaint, WidgetState};
+use crate::widget::{
+    Row, TextStyleRole, Widget, WidgetId, WidgetInput, WidgetPaint, WidgetState, paint_row_decor,
+};
 
 use super::scrollbar::{self, BarHit, ScrollBarState, ScrollBarStyle};
 
@@ -93,7 +95,7 @@ impl<M> PlaylistView<M> {
 
     pub fn set_rows(&mut self, rows: Vec<Row>) {
         self.rows = rows;
-        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.selected = self.selectable_from(self.selected, true).unwrap_or(0);
         self.hover = None;
         self.press = None;
         self.drag = None;
@@ -344,11 +346,54 @@ impl<M> PlaylistView<M> {
         }
     }
 
+    fn selectable_from(&self, from: usize, forward: bool) -> Option<usize> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let len = self.rows.len();
+        let from = from.min(len - 1);
+        if !self.rows[from].header {
+            return Some(from);
+        }
+        if forward {
+            (from..len)
+                .find(|index| !self.rows[*index].header)
+                .or_else(|| (0..from).rev().find(|index| !self.rows[*index].header))
+        } else {
+            (0..=from)
+                .rev()
+                .find(|index| !self.rows[*index].header)
+                .or_else(|| (from + 1..len).find(|index| !self.rows[*index].header))
+        }
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        let Some(mut index) = self.selectable_from(self.selected, delta >= 0) else {
+            return;
+        };
+        let len = self.rows.len() as isize;
+        let mut remaining = delta.abs();
+        while remaining > 0 {
+            let next = index as isize + delta.signum();
+            if next < 0 || next >= len {
+                break;
+            }
+            index = next as usize;
+            if !self.rows[index].header {
+                remaining -= 1;
+            }
+        }
+        self.select(index, true);
+    }
+
     fn select(&mut self, index: usize, reveal: bool) -> Option<M> {
         if self.rows.is_empty() {
             return None;
         }
-        self.selected = index.min(self.rows.len() - 1);
+        let Some(index) = self.selectable_from(index, true) else {
+            return None;
+        };
+        self.selected = index;
         if reveal {
             self.ensure_row_visible(self.selected);
         }
@@ -363,7 +408,7 @@ impl<M> PlaylistView<M> {
             return None;
         }
         let index = self.selected_index();
-        if self.rows[index].disabled {
+        if self.rows[index].disabled || self.rows[index].header {
             return None;
         }
         self.on_activate.as_ref().map(|handler| handler(index))
@@ -508,7 +553,7 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
 
     fn set_rows(&mut self, rows: Vec<Row>) {
         self.rows = rows;
-        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.selected = self.selectable_from(self.selected, true).unwrap_or(0);
         self.hover = None;
         self.press = None;
         self.drag = None;
@@ -517,7 +562,7 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
     }
 
     fn set_selected(&mut self, index: usize) {
-        self.selected = index;
+        self.selected = self.selectable_from(index, true).unwrap_or(0);
         self.scroll_to_selected();
     }
 
@@ -644,6 +689,23 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                 continue;
             }
             let row = &self.rows[index];
+            if row.header {
+                ctx.canvas.fill_rect(row_rect, palette.panel);
+                ctx.text_overflow(
+                    Rect::new(
+                        row_rect.left + 12.0,
+                        row_rect.top,
+                        row_rect.right - 12.0,
+                        row_rect.bottom,
+                    ),
+                    &row.title,
+                    TextStyleRole::Small,
+                    TextAlign::Left,
+                    palette.muted,
+                    TextOverflow::Ellipsis,
+                );
+                continue;
+            }
             let dragging = self.drag.is_some_and(|drag| drag.from == index);
             if self.alternating && index % 2 == 1 {
                 ctx.canvas.fill_rect(row_rect, palette.panel);
@@ -674,8 +736,8 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
             } else {
                 palette.text
             };
-            let text_left = row_rect.left + 12.0;
-            let text_right = row_rect.right - 12.0;
+            let (text_left, text_right) =
+                paint_row_decor(ctx, row, row_rect, palette.muted, palette.muted);
             if row.subtitle.is_empty() {
                 ctx.text_overflow(
                     Rect::new(text_left, row_rect.top, text_right, row_rect.bottom),
@@ -695,31 +757,12 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                     TextOverflow::Ellipsis,
                 );
                 ctx.text_overflow(
-                    Rect::new(
-                        text_left,
-                        row_rect.top + 24.0,
-                        text_right,
-                        row_rect.bottom - 2.0,
-                    ),
+                    Rect::new(text_left, row_rect.top + 24.0, text_right, row_rect.bottom - 2.0),
                     &row.subtitle,
                     TextStyleRole::Small,
                     TextAlign::Left,
                     palette.muted,
                     TextOverflow::Ellipsis,
-                );
-            }
-            if !row.trailing.is_empty() {
-                ctx.text(
-                    Rect::new(
-                        row_rect.right - 76.0,
-                        row_rect.top,
-                        row_rect.right - 12.0,
-                        row_rect.bottom,
-                    ),
-                    &row.trailing,
-                    TextStyleRole::Small,
-                    TextAlign::Right,
-                    palette.muted,
                 );
             }
         }
@@ -819,7 +862,7 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
             }
             WidgetInput::DragStart(_) => {
                 if let Some(from) = self.press {
-                    if !self.rows[from].disabled {
+                    if !self.rows[from].disabled && !self.rows[from].header {
                         self.drag = Some(Drag {
                             from,
                             insert: from,
@@ -863,6 +906,7 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                 if let (Some(pressed), Some(hit)) = (pressed, hit)
                     && pressed == hit
                     && !self.rows[hit].disabled
+                    && !self.rows[hit].header
                 {
                     return self.select(hit, false);
                 }
@@ -880,7 +924,7 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
             }
             WidgetInput::DoubleClickAt(pos) => {
                 let index = self.row_at(pos)?;
-                if self.rows[index].disabled {
+                if self.rows[index].disabled || self.rows[index].header {
                     return None;
                 }
                 self.selected = index;
@@ -906,28 +950,21 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                 }
                 let page = self.page_rows();
                 match key.code {
-                    KeyCode::Up => {
-                        let target = self.selected_index().saturating_sub(1);
-                        self.select(target, true);
-                    }
-                    KeyCode::Down => {
-                        let target = self.selected_index().saturating_add(1);
-                        self.select(target, true);
-                    }
-                    KeyCode::PageUp => {
-                        let target = self.selected_index().saturating_sub(page);
-                        self.select(target, true);
-                    }
-                    KeyCode::PageDown => {
-                        let target = self.selected_index().saturating_add(page);
-                        self.select(target, true);
-                    }
+                    KeyCode::Up => self.move_cursor(-1),
+                    KeyCode::Down => self.move_cursor(1),
+                    KeyCode::PageUp => self.move_cursor(-(page as isize)),
+                    KeyCode::PageDown => self.move_cursor(page as isize),
                     KeyCode::Home => {
-                        self.select(0, true);
+                        if let Some(index) = self.selectable_from(0, true) {
+                            self.select(index, true);
+                        }
                     }
                     KeyCode::End => {
-                        let last = self.rows.len().saturating_sub(1);
-                        self.select(last, true);
+                        if let Some(index) =
+                            self.selectable_from(self.rows.len().saturating_sub(1), false)
+                        {
+                            self.select(index, true);
+                        }
                     }
                     KeyCode::Enter => return self.activate(),
                     _ => {}

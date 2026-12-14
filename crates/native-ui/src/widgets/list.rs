@@ -9,7 +9,9 @@ use crate::backend::TextAlign;
 use crate::event::Cursor;
 use crate::geometry::{Point, Rect};
 use crate::skin::{SkinAttrDecl, SkinElement, SkinValue, SkinValueKind};
-use crate::widget::{Row, TextStyleRole, Widget, WidgetId, WidgetInput, WidgetPaint, WidgetState};
+use crate::widget::{
+    Row, TextStyleRole, Widget, WidgetId, WidgetInput, WidgetPaint, WidgetState, paint_row_decor,
+};
 
 use super::observers::{Observers, observer_builders, observer_methods};
 use super::scrollbar::{self, BarHit, ScrollBarState, ScrollBarStyle};
@@ -298,13 +300,58 @@ impl<M> ListView<M> {
         ((self.rect.height() / self.row_height).floor() as usize).max(1)
     }
 
+    /// Nearest selectable (non-header) row at or after `from`, then before.
+    fn selectable_from(&self, from: usize, forward: bool) -> Option<usize> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let len = self.rows.len();
+        let from = from.min(len - 1);
+        if !self.rows[from].header {
+            return Some(from);
+        }
+        if forward {
+            (from..len)
+                .find(|index| !self.rows[*index].header)
+                .or_else(|| (0..from).rev().find(|index| !self.rows[*index].header))
+        } else {
+            (0..=from)
+                .rev()
+                .find(|index| !self.rows[*index].header)
+                .or_else(|| (from + 1..len).find(|index| !self.rows[*index].header))
+        }
+    }
+
+    /// Move the keyboard cursor by `delta` rows, skipping section headers.
+    fn move_cursor(&mut self, delta: isize) {
+        let Some(mut index) = self.selectable_from(self.selected, delta >= 0) else {
+            return;
+        };
+        let len = self.rows.len() as isize;
+        let mut remaining = delta.abs();
+        while remaining > 0 {
+            let next = index as isize + delta.signum();
+            if next < 0 || next >= len {
+                break;
+            }
+            index = next as usize;
+            if !self.rows[index].header {
+                remaining -= 1;
+            }
+        }
+        self.select(index);
+    }
+
     /// Move the keyboard row cursor and keep it scrolled into view.
     fn select(&mut self, index: usize) {
         if self.rows.is_empty() {
             self.selected = 0;
             return;
         }
-        self.selected = index.min(self.rows.len() - 1);
+        let Some(index) = self.selectable_from(index, true) else {
+            return;
+        };
+        self.selected = index;
         self.scroll_to_selected();
     }
 
@@ -313,6 +360,9 @@ impl<M> ListView<M> {
             return None;
         }
         let index = self.selected.min(self.rows.len() - 1);
+        if self.rows[index].header || self.rows[index].disabled {
+            return None;
+        }
         self.on_activate.as_ref().map(|handler| handler(index))
     }
 
@@ -406,13 +456,13 @@ impl<M: 'static> Widget<M> for ListView<M> {
 
     fn set_rows(&mut self, rows: Vec<Row>) {
         self.rows = rows;
-        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.selected = self.selectable_from(self.selected, true).unwrap_or(0);
         self.clamp_scroll();
         self.scroll_to_selected();
     }
 
     fn set_selected(&mut self, index: usize) {
-        self.selected = index;
+        self.selected = self.selectable_from(index, true).unwrap_or(0);
         self.scroll_to_selected();
     }
 
@@ -546,6 +596,23 @@ impl<M: 'static> Widget<M> for ListView<M> {
                 top + self.row_height,
             );
             let row = &self.rows[index];
+            if row.header {
+                ctx.canvas.fill_rect(row_rect, pal.panel);
+                ctx.text_overflow(
+                    Rect::new(
+                        row_rect.left + 12.0,
+                        row_rect.top,
+                        row_rect.right - 12.0,
+                        row_rect.bottom,
+                    ),
+                    &row.title,
+                    TextStyleRole::Small,
+                    TextAlign::Left,
+                    pal.muted,
+                    crate::backend::TextOverflow::Ellipsis,
+                );
+                continue;
+            }
             if self.alternating && index % 2 == 1 {
                 ctx.canvas.fill_rect(row_rect, pal.panel);
             }
@@ -568,57 +635,33 @@ impl<M: 'static> Widget<M> for ListView<M> {
             } else {
                 pal.text
             };
+            let (text_left, text_right) =
+                paint_row_decor(ctx, row, row_rect, pal.muted, pal.muted);
             if row.subtitle.is_empty() {
-                ctx.text(
-                    Rect::new(
-                        row_rect.left + 12.0,
-                        row_rect.top,
-                        row_rect.right - 12.0,
-                        row_rect.bottom,
-                    ),
+                ctx.text_overflow(
+                    Rect::new(text_left, row_rect.top, text_right, row_rect.bottom),
                     &row.title,
                     TextStyleRole::Body,
                     TextAlign::Left,
                     title_color,
+                    crate::backend::TextOverflow::Ellipsis,
                 );
             } else {
-                ctx.text(
-                    Rect::new(
-                        row_rect.left + 12.0,
-                        row_rect.top + 3.0,
-                        row_rect.right - 12.0,
-                        row_rect.top + 24.0,
-                    ),
+                ctx.text_overflow(
+                    Rect::new(text_left, row_rect.top + 3.0, text_right, row_rect.top + 24.0),
                     &row.title,
                     TextStyleRole::Body,
                     TextAlign::Left,
                     title_color,
+                    crate::backend::TextOverflow::Ellipsis,
                 );
-                ctx.text(
-                    Rect::new(
-                        row_rect.left + 12.0,
-                        row_rect.top + 24.0,
-                        row_rect.right - 12.0,
-                        row_rect.bottom - 2.0,
-                    ),
+                ctx.text_overflow(
+                    Rect::new(text_left, row_rect.top + 24.0, text_right, row_rect.bottom - 2.0),
                     &row.subtitle,
                     TextStyleRole::Small,
                     TextAlign::Left,
                     pal.muted,
-                );
-            }
-            if !row.trailing.is_empty() {
-                ctx.text(
-                    Rect::new(
-                        row_rect.right - 90.0,
-                        row_rect.top,
-                        row_rect.right - 12.0,
-                        row_rect.bottom,
-                    ),
-                    &row.trailing,
-                    TextStyleRole::Small,
-                    TextAlign::Right,
-                    pal.muted,
+                    crate::backend::TextOverflow::Ellipsis,
                 );
             }
         }
@@ -721,7 +764,11 @@ impl<M: 'static> Widget<M> for ListView<M> {
                 let hit = self.row_at(pos);
                 if let (Some(pressed), Some(hit)) = (pressed, hit)
                     && pressed == hit
-                    && !self.rows.get(hit).map(|row| row.disabled).unwrap_or(true)
+                    && !self
+                        .rows
+                        .get(hit)
+                        .map(|row| row.disabled || row.header)
+                        .unwrap_or(true)
                 {
                     return self.on_activate.as_ref().map(|handler| handler(hit));
                 }
@@ -751,12 +798,20 @@ impl<M: 'static> Widget<M> for ListView<M> {
                 use crate::event::KeyCode;
                 let page = self.page_rows();
                 match key.code {
-                    KeyCode::Up => self.select(self.selected.saturating_sub(1)),
-                    KeyCode::Down => self.select(self.selected.saturating_add(1)),
-                    KeyCode::PageUp => self.select(self.selected.saturating_sub(page)),
-                    KeyCode::PageDown => self.select(self.selected.saturating_add(page)),
-                    KeyCode::Home => self.select(0),
-                    KeyCode::End => self.select(self.rows.len().saturating_sub(1)),
+                    KeyCode::Up => self.move_cursor(-1),
+                    KeyCode::Down => self.move_cursor(1),
+                    KeyCode::PageUp => self.move_cursor(-(page as isize)),
+                    KeyCode::PageDown => self.move_cursor(page as isize),
+                    KeyCode::Home => {
+                        if let Some(index) = self.selectable_from(0, true) {
+                            self.select(index);
+                        }
+                    }
+                    KeyCode::End => {
+                        if let Some(index) = self.selectable_from(self.rows.len().saturating_sub(1), false) {
+                            self.select(index);
+                        }
+                    }
                     KeyCode::Enter => return self.activate(),
                     _ => {}
                 }
@@ -991,5 +1046,38 @@ mod tests {
         let plain: ListView<()> = ListView::new("t");
         assert!(plain.empty_text.is_empty());
         assert!(!plain.alternating);
+    }
+
+    #[test]
+    fn header_rows_are_skipped_by_selection_and_activation() {
+        let mut view: ListView<usize> = ListView::new("t").on_activate(|index| index);
+        view.set_rect(Rect::from_xywh(0.0, 0.0, 200.0, 240.0));
+        view.set_rows(vec![
+            Row::new("第一组").header(),
+            Row::new("a"),
+            Row::new("b"),
+            Row::new("第二组").header(),
+            Row::new("c"),
+        ]);
+        // Selection lands on the first real row, not the header.
+        assert_eq!(view.selected, 1);
+        view.input(key(crate::event::KeyCode::Down));
+        assert_eq!(view.selected, 2);
+        view.input(key(crate::event::KeyCode::Down));
+        assert_eq!(view.selected, 4, "the second header is skipped");
+        assert_eq!(view.input(WidgetInput::Activate), Some(4));
+        // Clicking a header never activates it.
+        let header = Point::new(view.rect.center().x, view.rect.top + 10.0);
+        view.input(WidgetInput::PressAt(header));
+        view.input(WidgetInput::ReleaseAt(header));
+        assert_eq!(view.input(WidgetInput::Activate), Some(4));
+        // The row carries its decoration fields.
+        let row = Row::new("x")
+            .glyph("\u{E8B7}")
+            .badge("无损")
+            .cover(crate::backend::ImageId(7));
+        assert_eq!(row.glyph.as_deref(), Some("\u{E8B7}"));
+        assert_eq!(row.badge.as_deref(), Some("无损"));
+        assert_eq!(row.cover, Some(crate::backend::ImageId(7)));
     }
 }
