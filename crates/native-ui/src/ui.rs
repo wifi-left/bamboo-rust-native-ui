@@ -3481,6 +3481,16 @@ impl<M> Ui<M> {
         self.focus_visible
     }
 
+    /// Drop keyboard focus from the focused widget without activating
+    /// anything. Returns whether there was a focused widget to clear.
+    pub fn clear_focus(&mut self, sink: &mut impl UiHost) -> bool {
+        if self.focus.is_none() {
+            return false;
+        }
+        self.focus_on(None, sink, false, FocusReason::Programmatic);
+        true
+    }
+
     /// Force the focus ring on or off (a11y focus events should force it on).
     /// Turning it on also arms the focused widget's tooltip, the same dwell a
     /// keyboard move gets.
@@ -7065,6 +7075,20 @@ mod tests {
         ui.key(tab, &mut sink);
         assert!(ui.focus_visible());
         assert_eq!(paint_and_count_accent(&mut ui), 4);
+    }
+
+    #[test]
+    fn clear_focus_drops_the_ring_and_repaints_the_widget() {
+        let (mut ui, _, _) = two_buttons();
+        let mut sink = Sink::default();
+        ui.key(key_event(KeyCode::Tab), &mut sink);
+        assert_eq!(ui.focus_id(), Some(WidgetId::new("a")));
+        assert!(ui.focus_visible());
+        sink.take();
+        assert!(ui.clear_focus(&mut sink));
+        assert_eq!(ui.focus_id(), None);
+        assert!(!ui.clear_focus(&mut sink));
+        assert!(!sink.take().is_empty());
     }
 
     fn key_event(code: KeyCode) -> KeyEvent {

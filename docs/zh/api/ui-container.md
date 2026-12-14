@@ -123,7 +123,7 @@ pub enum FocusOutcome { #[default] Allow, Redirect(WidgetId), Cancel }
 |---|---|
 | `bind`、`on_click`、`on_activate`、`unbind` | 绑定一个高层 `Trigger`（重新绑定会替换）；Click 和 Activate 的便捷包装器。 |
 | `on_focus_gained`、`on_focus_lost` | 返回 `FocusOutcome` 的焦点钩子。 |
-| `set_focus`、`focus_id`、`focus_visible`、`show_focus_ring` | 以编程方式设置焦点和焦点环状态。 |
+| `set_focus`、`focus_id`、`focus_visible`、`show_focus_ring`、`clear_focus` | 以编程方式设置焦点和焦点环状态；`clear_focus` 丢弃焦点并重绘旧控件。 |
 | `set_focus_scope`、`focus_scope` | 限制 Tab 导航（`None` 移除陷阱）。 |
 | `set_focusable`、`set_focus_order` | 运行时焦点能力；Tab 权重（较小者优先）。 |
 | `set_props`、`narration` | 在运行时应用 `WidgetProps`；读取已安装的朗读。 |

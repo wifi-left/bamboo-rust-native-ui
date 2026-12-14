@@ -68,7 +68,7 @@ adopt `SurfaceStyle`, so `radius`, `corners` and `background` apply to the track
 | `.snap(bool)` | `bool` | `false` | Round pointer drags and UIA `SetValue` onto the step grid. |
 | `.discrete(f32)` | `f32` | — | Sets `step` and enables `snap` in one call (ignored unless finite and > 0). |
 | `.is_snapped()` / `.set_snap(bool)` | — / `bool` | `false` | Read or flip snapping at runtime (`set_snap` returns whether it changed). |
-| `.step_size()` | — | — | The current increment. |
+| `.step_size()` / `.set_step(f32)` | — / `f32` | — | Read or replace the keyboard/step increment (`set_step` returns whether it changed). |
 | `.ticks(usize)` | `usize` | `0` | Draws `count + 1` evenly spaced marks under the track; `0` hides them. |
 | `.ticks_at(&[f32])` | `&[f32]` | empty | Explicit mark positions (clamped into the range); overrides `ticks`. |
 | `.tick_labels(&[&str])` | `&[&str]` | empty | Labels under the track; follows `ticks_at` when the counts match, otherwise evenly spaced. |

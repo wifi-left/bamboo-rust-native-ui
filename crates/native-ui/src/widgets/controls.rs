@@ -1643,6 +1643,15 @@ impl<M> Slider<M> {
         self.snap
     }
 
+    /// Replace the keyboard/step increment. Returns whether it changed.
+    pub fn set_step(&mut self, step: f32) -> bool {
+        if !step.is_finite() || step <= 0.0 || (self.step - step).abs() < f32::EPSILON {
+            return false;
+        }
+        self.step = step;
+        true
+    }
+
     /// Runtime snap toggle (typed access).
     pub fn set_snap(&mut self, snap: bool) -> bool {
         if self.snap == snap {
@@ -2647,6 +2656,18 @@ impl<M> Widget<M> for ColorSwatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slider_step_can_be_replaced_at_runtime() {
+        let mut slider: Slider<()> = Slider::new("s", 0.0, 0.0..=10.0, |_| ());
+        assert!(slider.set_step(2.0));
+        assert_eq!(slider.step_size(), 2.0);
+        // The same or a non-positive step is not a change.
+        assert!(!slider.set_step(2.0));
+        assert!(!slider.set_step(0.0));
+        assert!(!slider.set_step(f32::NAN));
+        assert_eq!(slider.step_size(), 2.0);
+    }
 
     #[test]
     fn toggle_focus_ring_wraps_the_track_inside_the_widget() {
