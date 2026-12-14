@@ -90,6 +90,12 @@ pub trait UiHost: Invalidator {
     /// The edited widget moved; keep the native editor aligned.
     fn move_edit(&mut self, _rect: Rect) {}
 
+    /// Clip rectangle (client DIPs) for the active native editor, or `None`
+    /// when it is fully inside (or outside) a scroll viewport. A scrolled-out
+    /// editor is clipped to an empty rectangle so it cannot paint over the
+    /// rest of the page; a partially visible one is clipped to the viewport.
+    fn set_edit_clip(&mut self, _clip: Option<Rect>) {}
+
     /// Id of the widget whose native editor is currently open.
     fn editing_id(&self) -> Option<WidgetId> {
         None
@@ -1434,7 +1440,9 @@ impl<M> Ui<M> {
         self.widgets[index].set_rect(rect);
         sink.invalidate(before.union(self.bounds(index)));
         if sink.editing_id() == Some(id) {
+            let clip = self.edit_clip(id, rect);
             sink.move_edit(rect);
+            sink.set_edit_clip(clip);
         }
         self.refresh_tooltip(sink);
     }
@@ -1748,6 +1756,15 @@ impl<M> Ui<M> {
                     .rect
                     .offset_into(area, Point::new(-offset.x, -offset.y));
                 self.widgets[index].set_rect(rect);
+                // Keep an open native editor on its scrolling widget, and clip
+                // it to the viewport so a scrolled-out editor cannot float over
+                // the rest of the page.
+                if sink.editing_id() == Some(child.id) {
+                    let viewport = self.scroll_views[panel].clip_rect();
+                    let clip = edit_clip_in(rect, viewport);
+                    sink.move_edit(rect);
+                    sink.set_edit_clip(clip);
+                }
             }
         }
         let id = self.scroll_views[panel].id();
@@ -3486,8 +3503,19 @@ impl<M> Ui<M> {
             return;
         };
         if let Some(rect) = self.rect(id) {
+            let clip = self.edit_clip(id, rect);
             sink.move_edit(rect);
+            sink.set_edit_clip(clip);
         }
+    }
+
+    /// Client-space clip for an open native editor on `id` at `rect`:
+    /// `None` when the editor is not a scroll-view child or the viewport
+    /// contains all of it, the intersected rectangle when only part of it is
+    /// visible, and an empty rectangle when it scrolled completely out.
+    fn edit_clip(&self, id: WidgetId, rect: Rect) -> Option<Rect> {
+        let (_, viewport) = self.scroll_owner(id)?;
+        edit_clip_in(rect, viewport)
     }
 
     /// Apply text committed by the native editor: store it in the widget,
@@ -5251,7 +5279,9 @@ impl<M> Ui<M> {
                     request.font_family = Some(family.clone());
                 }
             }
+            let clip = self.edit_clip(request.id, request.rect);
             sink.begin_edit(&request);
+            sink.set_edit_clip(clip);
         }
     }
 
@@ -5797,6 +5827,17 @@ fn outline(canvas: &mut dyn Canvas, rect: Rect, color: crate::Color, width: f32)
     );
 }
 
+/// Viewport clip for a scrolling native editor. `None` means the viewport
+/// contains the whole widget (or there is no viewport); an empty rectangle
+/// means the editor scrolled completely out of view.
+fn edit_clip_in(rect: Rect, viewport: Rect) -> Option<Rect> {
+    match rect.intersect(viewport) {
+        Some(clipped) if clipped == rect => None,
+        Some(clipped) => Some(clipped),
+        None => Some(Rect::new(0.0, 0.0, 0.0, 0.0)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5817,6 +5858,7 @@ mod tests {
         ended: usize,
         editing: Option<WidgetId>,
         moves: Vec<Rect>,
+        clips: Vec<Option<Rect>>,
         tooltips: Vec<Option<(String, Rect, Option<usize>, TooltipAnchor)>>,
         menus: Vec<(WidgetId, Point, Menu, MenuSource)>,
         caret: Option<Rect>,
@@ -5860,6 +5902,10 @@ mod tests {
 
         fn move_edit(&mut self, rect: Rect) {
             self.moves.push(rect);
+        }
+
+        fn set_edit_clip(&mut self, clip: Option<Rect>) {
+            self.clips.push(clip);
         }
 
         fn editing_id(&self) -> Option<WidgetId> {
@@ -6735,6 +6781,73 @@ mod tests {
         sink.editing = None;
         ui.sync_edit(&mut sink);
         assert_eq!(sink.rects, vec![moved]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scrolling_moves_and_clips_an_open_native_editor() {
+        let mut ui: Ui<String> = Ui::new();
+        ui.add(TextEdit::new("name", "Bamboo", |text| text));
+        ui.add(Button::new("tail", "Tail", String::from("tail")));
+        let mut sink = Sink::default();
+        let viewport = Rect::from_xywh(0.0, 0.0, 200.0, 100.0);
+        let panel = WidgetId::new("panel");
+        ui.set_scroll_view(
+            ScrollView::new(panel, viewport, crate::widget::ScrollBars::Vertical).children([
+                ScrollChild::new(
+                    WidgetId::new("name"),
+                    Rect::from_xywh(0.0, 40.0, 200.0, 34.0),
+                ),
+                ScrollChild::new(
+                    WidgetId::new("tail"),
+                    Rect::from_xywh(0.0, 220.0, 200.0, 30.0),
+                ),
+            ]),
+            &mut sink,
+        );
+        // Click the fully visible field: the native editor opens there; the
+        // viewport contains it, so no clip is needed.
+        ui.pointer_down(Point::new(20.0, 50.0), &mut sink);
+        assert_eq!(sink.began.len(), 1);
+        assert_eq!(sink.began[0].1, Rect::from_xywh(0.0, 40.0, 200.0, 34.0));
+        assert_eq!(sink.clips.last(), Some(&None));
+        sink.moves.clear();
+        sink.clips.clear();
+
+        // 30 DIPs down: the field moves with the scroll and stays fully inside
+        // the viewport, so its native editor follows and stays unclipped.
+        assert!(ui.scroll_by(panel, 0.0, 30.0, &mut sink));
+        assert_eq!(
+            sink.moves.last(),
+            Some(&Rect::from_xywh(0.0, 10.0, 200.0, 34.0))
+        );
+        assert_eq!(sink.clips.last(), Some(&None));
+
+        // 30 more: the top 20 DIPs slide above the viewport, so the native
+        // editor is clipped to the remaining 14-DIP strip.
+        assert!(ui.scroll_by(panel, 0.0, 30.0, &mut sink));
+        assert_eq!(
+            sink.moves.last(),
+            Some(&Rect::from_xywh(0.0, -20.0, 200.0, 34.0))
+        );
+        assert_eq!(
+            sink.clips.last(),
+            Some(&Some(Rect::from_xywh(0.0, 0.0, 200.0, 14.0)))
+        );
+
+        // 80 more: the field is entirely above the viewport; an empty clip
+        // makes it paint nothing until it scrolls back into view.
+        assert!(ui.scroll_by(panel, 0.0, 80.0, &mut sink));
+        assert!(sink.clips.last().unwrap().unwrap().is_empty());
+
+        // Returning to the top restores the original rectangle and clears the
+        // window region.
+        assert!(ui.set_scroll_offset(panel, Point::new(0.0, 0.0), &mut sink));
+        assert_eq!(
+            sink.moves.last(),
+            Some(&Rect::from_xywh(0.0, 40.0, 200.0, 34.0))
+        );
+        assert_eq!(sink.clips.last(), Some(&None));
     }
 
     /// Records how many `fill_rect` calls used the palette accent, which is

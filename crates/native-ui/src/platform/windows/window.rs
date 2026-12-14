@@ -15,12 +15,13 @@ use std::time::Duration;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateFontIndirectW,
-    CreateFontW, DEFAULT_CHARSET, DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW,
+    CreateFontW, CreateRectRgn, DEFAULT_CHARSET, DeleteObject, EndPaint, FillRect, GetDC,
+    GetMonitorInfoW,
     GetStockObject, GetTextExtentPoint32W, GetTextMetricsW, GetWindowDC, HDC, HFONT, HGDIOBJ,
     InvalidateRect,
     LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
     PAINTSTRUCT, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    TextOutW, TRANSPARENT, TEXTMETRICW, UpdateWindow, DEFAULT_GUI_FONT,
+    SetWindowRgn, TextOutW, TRANSPARENT, TEXTMETRICW, UpdateWindow, DEFAULT_GUI_FONT,
 };
 use windows::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -270,6 +271,9 @@ struct EditSession {
     /// Multiline editors keep Enter as a newline instead of committing.
     multiline: bool,
     dpi: f32,
+    /// Client-space clip for a scrolling editor (its scroll viewport
+    /// intersected with the widget), or `None` when unclipped.
+    clip: Option<Rect>,
 }
 
 /// Deferred work requested while a host callback was running. Editing must not
@@ -278,6 +282,7 @@ struct EditSession {
 enum EditOp {
     Begin(EditParams),
     Move(Rect),
+    Clip(Option<Rect>),
     End { commit: bool },
 }
 
@@ -1717,6 +1722,7 @@ impl WindowState {
                 match op {
                     EditOp::Begin(params) => self.open_edit(params),
                     EditOp::Move(rect) => self.move_edit(rect),
+                    EditOp::Clip(clip) => self.set_edit_clip(clip),
                     EditOp::End { commit } => self.close_edit(commit),
                 }
             }
@@ -1730,7 +1736,7 @@ impl WindowState {
             match op {
                 EditOp::Begin(params) => id = Some(params.id),
                 EditOp::End { .. } => id = None,
-                EditOp::Move(_) => {}
+                EditOp::Move(_) | EditOp::Clip(_) => {}
             }
         }
         id
@@ -1857,6 +1863,7 @@ impl WindowState {
             font_family: params.font_family.clone(),
             multiline: params.multiline,
             dpi: self.dpi,
+            clip: None,
         });
         unsafe {
             let _ = SetFocus(Some(hwnd));
@@ -1917,7 +1924,25 @@ impl WindowState {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        if session.clip.is_some() {
+            apply_edit_clip_region(session);
+        }
         self.invalidate(rect);
+    }
+
+    /// Apply a scrolled widget's viewport clip to the open native editor.
+    /// `None` clears the window region; a rectangle clips the child window to
+    /// the intersection with the viewport; an empty rectangle makes the
+    /// editor paint nothing (it stays visible so it keeps keyboard focus).
+    fn set_edit_clip(&mut self, clip: Option<Rect>) {
+        let Some(session) = self.edit.as_mut() else {
+            return;
+        };
+        if session.clip == clip {
+            return;
+        }
+        session.clip = clip;
+        apply_edit_clip_region(session);
     }
 
     fn close_edit(&mut self, commit: bool) {
@@ -5196,6 +5221,10 @@ impl UiHost for WindowHandle<'_> {
         self.state.queue_edit(EditOp::Move(rect));
     }
 
+    fn set_edit_clip(&mut self, clip: Option<Rect>) {
+        self.state.queue_edit(EditOp::Clip(clip));
+    }
+
     fn editing_id(&self) -> Option<WidgetId> {
         self.state.editing_id()
     }
@@ -6277,6 +6306,60 @@ fn edit_child_rect(rect: Rect, multiline: bool, scale: f32, font: HFONT) -> Rect
         return inner;
     }
     Rect::new(inner.left, inner.top + pad, inner.right, inner.bottom - pad)
+}
+
+/// Clip the native editor child window to the part of `session.child` that
+/// falls inside `session.clip` (all in client DIPs), using a window region.
+fn apply_edit_clip_region(session: &EditSession) {
+    let scale = session.dpi / 96.0;
+    let child_px = session.child.to_px(scale);
+    let Some(clip) = session.clip else {
+        unsafe {
+            let _ = SetWindowRgn(session.hwnd, None, false);
+        }
+        return;
+    };
+    let clipped = if clip.is_empty() {
+        None
+    } else {
+        clip.to_px(scale).intersect(child_px)
+    };
+    let Some(clipped) = clipped else {
+        let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        if region.0.is_null() {
+            return;
+        }
+        let ok = unsafe { SetWindowRgn(session.hwnd, Some(region), false) };
+        if ok == 0 {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(region.0));
+            }
+        }
+        return;
+    };
+    if clipped == child_px {
+        unsafe {
+            let _ = SetWindowRgn(session.hwnd, None, false);
+        }
+        return;
+    }
+    let region = unsafe {
+        CreateRectRgn(
+            clipped.left - child_px.left,
+            clipped.top - child_px.top,
+            clipped.right - child_px.left,
+            clipped.bottom - child_px.top,
+        )
+    };
+    if region.0.is_null() {
+        return;
+    }
+    let ok = unsafe { SetWindowRgn(session.hwnd, Some(region), false) };
+    if ok == 0 {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(region.0));
+        }
+    }
 }
 
 /// Forward a click that landed in the field's padding to the editor child.
