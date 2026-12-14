@@ -25,7 +25,7 @@ mod menu_view;
 pub(crate) mod linux_common;
 
 #[cfg(windows)]
-pub use windows::{WHEEL_PAGE_LINES, WindowBuilder, WindowHandle, wheel_lines};
+pub use windows::{EventLoop, WHEEL_PAGE_LINES, WindowBuilder, WindowHandle, WindowWaker, wheel_lines};
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub use wayland::{WHEEL_PAGE_LINES, WindowBuilder, WindowHandle, wheel_lines};

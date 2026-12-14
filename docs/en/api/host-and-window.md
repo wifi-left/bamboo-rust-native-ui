@@ -241,6 +241,50 @@ fn main() -> windows::core::Result<()> {
 }
 ```
 
+## Windows host extensions
+
+These APIs are available on the Windows host (`bamboo_native_ui::EventLoop`,
+`WindowWaker`, and the extra `Host`/`WindowHandle` methods):
+
+```rust
+// One UI thread hosts several top-level windows; each has its own Host and Ui.
+let mut event_loop = EventLoop::new();
+event_loop.create(WindowBuilder::new(main_host).title("Main").ui_scale(1.25))?;
+event_loop.run()?;
+
+// Inside a callback:
+window.create_window(WindowBuilder::new(editor_host).owner(window.hwnd()))?;
+window.set_timer(7, Duration::from_millis(220), false); // -> Host::timer_event(7, ..)
+window.clear_timer(7);
+let waker: WindowWaker = window.waker(); // Send + Copy; call from worker threads
+waker.wake();                           // -> Host::wake(..)
+
+// Raw GDI escape hatch during a staged migration (GDI renderer only):
+if let Some(hdc) = ctx.canvas.raw_gdi_dc() {
+    legacy_painter.paint_into(HDC(hdc as _), ctx.dirty);
+}
+```
+
+- **`EventLoop`**: the thread-level message pump. `EventLoop::run` returns when
+  `WindowHandle::quit(code)` is called or the last window is destroyed, then
+  destroys any remaining windows. `WindowBuilder::run()` remains the
+  single-window convenience wrapper.
+- **Window options** (`WindowBuilder`): `resizable`, `maximizable`,
+  `minimizable`, `always_on_top`, `no_activate`, `tool_window`, `app_window`,
+  `capture_exclusion`, and `ui_scale` (effective DPI multiplier). Owned dialog
+  windows default to non-resizable/non-minimizable; normal windows default to
+  all three enabled. `WindowHandle::set_fullscreen(bool)` toggles borderless
+  fullscreen on the current monitor and restores the windowed placement/style;
+  `WindowHandle::set_ui_scale(f32)` changes the multiplier at runtime and
+  schedules `dpi_changed` + `resize` after the callback returns.
+- **`Host` additions**: `timer_event(id, window)` for named timers, `wake(window)`
+  for `WindowWaker`, and `raw_message(message, wparam, lparam, window)` for
+  messages the framework does not handle (child-window notifications, custom
+  `WM_APP` messages). Return `Some(result)` to consume a raw message.
+- **Scrolling native editors**: `UiHost::set_edit_clip(Option<Rect>)` keeps an
+  open native `EDIT` child aligned with its scrolling widget and clipped to
+  the scroll viewport (an empty region when scrolled out).
+
 ## Notes and limits
 
 - `Host`, `PaintCtx`, `WindowBuilder`, `WindowHandle`, `CloseReason` and

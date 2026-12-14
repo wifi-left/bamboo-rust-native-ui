@@ -123,3 +123,5 @@ pub use host::{CloseReason, Host, PaintCtx, WindowVisualState};
 #[cfg(windows)]
 pub use platform::keyboard as soft_keyboard;
 pub use platform::{RunResult, WindowBuilder, WindowHandle};
+#[cfg(windows)]
+pub use platform::{EventLoop, WindowWaker};
