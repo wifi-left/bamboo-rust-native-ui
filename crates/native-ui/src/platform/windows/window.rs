@@ -5286,6 +5286,28 @@ impl WindowHandle<'_> {
         }
     }
 
+    /// Install an application-level tooltip target (for hosts that still draw
+    /// pages outside `Ui`). The host owns the dwell, auto-hide and popup.
+    pub fn set_application_tooltip(
+        &mut self,
+        text: &str,
+        widget: Rect,
+        item: Option<usize>,
+        pointer: Point,
+    ) {
+        self.state.update_tooltip(Some(TooltipRequest {
+            text,
+            widget,
+            item,
+            anchor: TooltipAnchor::Pointer(pointer),
+        }));
+    }
+
+    /// Clear the application-level tooltip target.
+    pub fn clear_application_tooltip(&mut self) {
+        self.state.update_tooltip(None);
+    }
+
     /// Whether a tooltip popup is currently shown (diagnostics / self-test).
     pub fn tooltip_visible(&self) -> bool {
         self.state.tooltip.visible
