@@ -21,7 +21,9 @@ use crate::backend::{TextAlign, TextOverflow};
 use crate::event::{Cursor, KeyCode};
 use crate::geometry::{Point, Rect};
 use crate::skin::{SkinAttrDecl, SkinElement, SkinValue, SkinValueKind};
-use crate::widget::{Row, TextStyleRole, Widget, WidgetId, WidgetInput, WidgetPaint, WidgetState};
+use crate::widget::{
+    Row, TextStyleRole, Widget, WidgetId, WidgetInput, WidgetPaint, WidgetState, paint_row_decor,
+};
 
 use super::scrollbar::{self, BarHit, ScrollBarState, ScrollBarStyle};
 
@@ -56,9 +58,14 @@ pub struct PlaylistView<M> {
     selected: usize,
     empty_text: String,
     alternating: bool,
+    activate_on_click: bool,
+    drag_handle_width: Option<f32>,
+    reorder_enabled: bool,
+    drop_marker: Option<usize>,
     on_select: Option<Box<dyn Fn(usize) -> M>>,
     on_activate: Option<Box<dyn Fn(usize) -> M>>,
     on_reorder: Option<Box<dyn Fn(usize, usize) -> M>>,
+    on_row_right_click: Option<Box<dyn Fn(usize) -> M>>,
 }
 
 impl<M> PlaylistView<M> {
@@ -78,9 +85,14 @@ impl<M> PlaylistView<M> {
             selected: 0,
             empty_text: String::new(),
             alternating: false,
+            activate_on_click: false,
+            drag_handle_width: None,
+            reorder_enabled: true,
+            drop_marker: None,
             on_select: None,
             on_activate: None,
             on_reorder: None,
+            on_row_right_click: None,
         }
     }
 
@@ -93,12 +105,106 @@ impl<M> PlaylistView<M> {
 
     pub fn set_rows(&mut self, rows: Vec<Row>) {
         self.rows = rows;
-        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.selected = self.selectable_from(self.selected, true).unwrap_or(0);
         self.hover = None;
         self.press = None;
         self.drag = None;
+        self.drop_marker = self.drop_marker.map(|slot| slot.min(self.rows.len()));
         self.clamp_scroll();
         self.scroll_to_selected();
+    }
+
+    /// Activate on a single click release instead of selecting until a double
+    /// click or Enter. Queues open this so clicking a track plays it.
+    pub fn activate_on_click(mut self, on: bool) -> Self {
+        self.activate_on_click = on;
+        self
+    }
+
+    pub fn set_activate_on_click(&mut self, on: bool) -> bool {
+        if self.activate_on_click == on {
+            return false;
+        }
+        self.activate_on_click = on;
+        true
+    }
+
+    /// Restrict drag reordering to the leading `width` DIPs of each row. A
+    /// press elsewhere selects/activates as usual; without this the whole row
+    /// is the drag handle.
+    pub fn drag_handle_width(mut self, width: f32) -> Self {
+        self.drag_handle_width = Some(width.max(0.0));
+        self
+    }
+
+    pub fn set_drag_handle_width(&mut self, width: f32) -> bool {
+        let width = Some(width.max(0.0));
+        if self.drag_handle_width == width {
+            return false;
+        }
+        self.drag_handle_width = width;
+        true
+    }
+
+    /// Enable or disable pointer/keyboard reordering. Disabling cancels an
+    /// in-flight drag; used while the visible order is shuffled.
+    pub fn reorder_enabled(mut self, on: bool) -> Self {
+        self.reorder_enabled = on;
+        self
+    }
+
+    pub fn set_reorder_enabled(&mut self, on: bool) -> bool {
+        if self.reorder_enabled == on {
+            return false;
+        }
+        self.reorder_enabled = on;
+        if !on {
+            self.drag = None;
+        }
+        true
+    }
+
+    /// Handler for secondary clicks on a row; reports the row index.
+    pub fn on_row_right_click(mut self, handler: impl Fn(usize) -> M + 'static) -> Self {
+        self.on_row_right_click = Some(Box::new(handler));
+        self
+    }
+
+    /// Insertion line for an external drag (Explorer, another application).
+    /// `slot` is a row gap `0..=rows.len()`; the widget clips the line to the
+    /// viewport and follows the scroll offset. Returns whether it changed.
+    pub fn set_drop_marker(&mut self, slot: Option<usize>) -> bool {
+        let slot = slot.map(|slot| slot.min(self.rows.len()));
+        if self.drop_marker == slot {
+            return false;
+        }
+        self.drop_marker = slot;
+        true
+    }
+
+    pub fn drop_marker(&self) -> Option<usize> {
+        self.drop_marker
+    }
+
+    /// Mutable access to one row's decoration (cover, current flag) without
+    /// replacing the whole model and disturbing the scroll or cursor.
+    pub fn row_mut(&mut self, index: usize) -> Option<&mut Row> {
+        self.rows.get_mut(index)
+    }
+
+    pub fn row(&self, index: usize) -> Option<&Row> {
+        self.rows.get(index)
+    }
+
+    /// Scroll directly to an offset (clamped). Parent pages use this to mirror
+    /// their own scroll state into the widget.
+    pub fn scroll_to_offset(&mut self, offset: f32) -> bool {
+        let target = offset.clamp(0.0, self.max_scroll());
+        if (self.scroll - target).abs() < 0.01 {
+            return false;
+        }
+        self.scroll = target;
+        true
     }
 
     pub fn row_height(mut self, height: f32) -> Self {
@@ -344,11 +450,54 @@ impl<M> PlaylistView<M> {
         }
     }
 
+    fn selectable_from(&self, from: usize, forward: bool) -> Option<usize> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let len = self.rows.len();
+        let from = from.min(len - 1);
+        if !self.rows[from].header {
+            return Some(from);
+        }
+        if forward {
+            (from..len)
+                .find(|index| !self.rows[*index].header)
+                .or_else(|| (0..from).rev().find(|index| !self.rows[*index].header))
+        } else {
+            (0..=from)
+                .rev()
+                .find(|index| !self.rows[*index].header)
+                .or_else(|| (from + 1..len).find(|index| !self.rows[*index].header))
+        }
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        let Some(mut index) = self.selectable_from(self.selected, delta >= 0) else {
+            return;
+        };
+        let len = self.rows.len() as isize;
+        let mut remaining = delta.abs();
+        while remaining > 0 {
+            let next = index as isize + delta.signum();
+            if next < 0 || next >= len {
+                break;
+            }
+            index = next as usize;
+            if !self.rows[index].header {
+                remaining -= 1;
+            }
+        }
+        self.select(index, true);
+    }
+
     fn select(&mut self, index: usize, reveal: bool) -> Option<M> {
         if self.rows.is_empty() {
             return None;
         }
-        self.selected = index.min(self.rows.len() - 1);
+        let Some(index) = self.selectable_from(index, true) else {
+            return None;
+        };
+        self.selected = index;
         if reveal {
             self.ensure_row_visible(self.selected);
         }
@@ -363,7 +512,7 @@ impl<M> PlaylistView<M> {
             return None;
         }
         let index = self.selected_index();
-        if self.rows[index].disabled {
+        if self.rows[index].disabled || self.rows[index].header {
             return None;
         }
         self.on_activate.as_ref().map(|handler| handler(index))
@@ -371,7 +520,7 @@ impl<M> PlaylistView<M> {
 
     /// Move the cursor and its track in the list (keyboard reorder).
     fn reorder_selected(&mut self, delta: isize) -> Option<M> {
-        if self.rows.is_empty() || self.drag.is_some() {
+        if !self.reorder_enabled || self.rows.is_empty() || self.drag.is_some() {
             return None;
         }
         let from = self.selected_index();
@@ -508,7 +657,7 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
 
     fn set_rows(&mut self, rows: Vec<Row>) {
         self.rows = rows;
-        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.selected = self.selectable_from(self.selected, true).unwrap_or(0);
         self.hover = None;
         self.press = None;
         self.drag = None;
@@ -517,7 +666,7 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
     }
 
     fn set_selected(&mut self, index: usize) {
-        self.selected = index;
+        self.selected = self.selectable_from(index, true).unwrap_or(0);
         self.scroll_to_selected();
     }
 
@@ -621,6 +770,14 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
         (self.scroll - before).abs() > 0.01
     }
 
+    fn observe_right_click(&mut self, pos: Point) -> Option<M> {
+        let index = self.row_at(pos)?;
+        if self.rows[index].disabled || self.rows[index].header {
+            return None;
+        }
+        self.on_row_right_click.as_ref().map(|handler| handler(index))
+    }
+
     fn paint(&self, ctx: &mut WidgetPaint<'_>, state: &WidgetState) {
         let palette = ctx.palette;
         if self.rows.is_empty() {
@@ -631,6 +788,12 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                     TextStyleRole::Small,
                     TextAlign::Center,
                     palette.muted,
+                );
+            }
+            if self.drop_marker.is_some() && self.rect.height() >= 2.0 {
+                ctx.canvas.fill_rect(
+                    Rect::new(self.rect.left, self.rect.top, self.rect.right, self.rect.top + 2.0),
+                    palette.accent,
                 );
             }
             return;
@@ -644,6 +807,23 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                 continue;
             }
             let row = &self.rows[index];
+            if row.header {
+                ctx.canvas.fill_rect(row_rect, palette.panel);
+                ctx.text_overflow(
+                    Rect::new(
+                        row_rect.left + 12.0,
+                        row_rect.top,
+                        row_rect.right - 12.0,
+                        row_rect.bottom,
+                    ),
+                    &row.title,
+                    TextStyleRole::Small,
+                    TextAlign::Left,
+                    palette.muted,
+                    TextOverflow::Ellipsis,
+                );
+                continue;
+            }
             let dragging = self.drag.is_some_and(|drag| drag.from == index);
             if self.alternating && index % 2 == 1 {
                 ctx.canvas.fill_rect(row_rect, palette.panel);
@@ -674,8 +854,8 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
             } else {
                 palette.text
             };
-            let text_left = row_rect.left + 12.0;
-            let text_right = row_rect.right - 12.0;
+            let (text_left, text_right) =
+                paint_row_decor(ctx, row, row_rect, palette.muted, palette.muted);
             if row.subtitle.is_empty() {
                 ctx.text_overflow(
                     Rect::new(text_left, row_rect.top, text_right, row_rect.bottom),
@@ -695,12 +875,7 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                     TextOverflow::Ellipsis,
                 );
                 ctx.text_overflow(
-                    Rect::new(
-                        text_left,
-                        row_rect.top + 24.0,
-                        text_right,
-                        row_rect.bottom - 2.0,
-                    ),
+                    Rect::new(text_left, row_rect.top + 24.0, text_right, row_rect.bottom - 2.0),
                     &row.subtitle,
                     TextStyleRole::Small,
                     TextAlign::Left,
@@ -708,25 +883,18 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                     TextOverflow::Ellipsis,
                 );
             }
-            if !row.trailing.is_empty() {
-                ctx.text(
-                    Rect::new(
-                        row_rect.right - 76.0,
-                        row_rect.top,
-                        row_rect.right - 12.0,
-                        row_rect.bottom,
-                    ),
-                    &row.trailing,
-                    TextStyleRole::Small,
-                    TextAlign::Right,
-                    palette.muted,
-                );
-            }
         }
         // Insertion line: where the dragged track lands. Drawn over the rows
         // and clipped to the viewport, so it stays visible while scrolling.
         if let Some(drag) = self.drag {
             let y = (self.rect.top + drag.insert as f32 * self.row_height - self.scroll)
+                .clamp(list.top, list.bottom - 2.0);
+            ctx.canvas
+                .fill_rect(Rect::new(list.left, y, list.right, y + 2.0), palette.accent);
+        }
+        // External drag preview follows the same insertion-line contract.
+        if let Some(slot) = self.drop_marker {
+            let y = (self.rect.top + slot as f32 * self.row_height - self.scroll)
                 .clamp(list.top, list.bottom - 2.0);
             ctx.canvas
                 .fill_rect(Rect::new(list.left, y, list.right, y + 2.0), palette.accent);
@@ -817,9 +985,16 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                 self.press = self.row_at(pos);
                 None
             }
-            WidgetInput::DragStart(_) => {
+            WidgetInput::DragStart(pos) => {
                 if let Some(from) = self.press {
-                    if !self.rows[from].disabled {
+                    let in_handle = self
+                        .drag_handle_width
+                        .is_none_or(|width| pos.x - self.rect.left <= width);
+                    if self.reorder_enabled
+                        && in_handle
+                        && !self.rows[from].disabled
+                        && !self.rows[from].header
+                    {
                         self.drag = Some(Drag {
                             from,
                             insert: from,
@@ -863,7 +1038,14 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                 if let (Some(pressed), Some(hit)) = (pressed, hit)
                     && pressed == hit
                     && !self.rows[hit].disabled
+                    && !self.rows[hit].header
                 {
+                    if self.activate_on_click {
+                        self.selected = hit;
+                        if let Some(handler) = self.on_activate.as_ref() {
+                            return Some(handler(hit));
+                        }
+                    }
                     return self.select(hit, false);
                 }
                 None
@@ -880,7 +1062,7 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
             }
             WidgetInput::DoubleClickAt(pos) => {
                 let index = self.row_at(pos)?;
-                if self.rows[index].disabled {
+                if self.rows[index].disabled || self.rows[index].header {
                     return None;
                 }
                 self.selected = index;
@@ -906,28 +1088,21 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                 }
                 let page = self.page_rows();
                 match key.code {
-                    KeyCode::Up => {
-                        let target = self.selected_index().saturating_sub(1);
-                        self.select(target, true);
-                    }
-                    KeyCode::Down => {
-                        let target = self.selected_index().saturating_add(1);
-                        self.select(target, true);
-                    }
-                    KeyCode::PageUp => {
-                        let target = self.selected_index().saturating_sub(page);
-                        self.select(target, true);
-                    }
-                    KeyCode::PageDown => {
-                        let target = self.selected_index().saturating_add(page);
-                        self.select(target, true);
-                    }
+                    KeyCode::Up => self.move_cursor(-1),
+                    KeyCode::Down => self.move_cursor(1),
+                    KeyCode::PageUp => self.move_cursor(-(page as isize)),
+                    KeyCode::PageDown => self.move_cursor(page as isize),
                     KeyCode::Home => {
-                        self.select(0, true);
+                        if let Some(index) = self.selectable_from(0, true) {
+                            self.select(index, true);
+                        }
                     }
                     KeyCode::End => {
-                        let last = self.rows.len().saturating_sub(1);
-                        self.select(last, true);
+                        if let Some(index) =
+                            self.selectable_from(self.rows.len().saturating_sub(1), false)
+                        {
+                            self.select(index, true);
+                        }
                     }
                     KeyCode::Enter => return self.activate(),
                     _ => {}
@@ -949,6 +1124,7 @@ mod tests {
         Select(usize),
         Open(usize),
         Reorder(usize, usize),
+        Menu(usize),
     }
 
     fn view(rows: usize) -> PlaylistView<Msg> {
@@ -1175,5 +1351,90 @@ mod tests {
         view.input(WidgetInput::PressAt(pos));
         view.input(WidgetInput::DragStart(pos));
         assert_eq!(view.drag_state(), None);
+    }
+
+    #[test]
+    fn activate_on_click_plays_on_release() {
+        let mut view = PlaylistView::new("queue")
+            .row_height(40.0)
+            .activate_on_click(true)
+            .on_select(Msg::Select)
+            .on_activate(Msg::Open);
+        view.set_rect(Rect::from_xywh(0.0, 0.0, 200.0, 400.0));
+        view.set_rows((0..5).map(|i| Row::new(format!("track {i}"))).collect());
+        let pos = view.row_rect(2).unwrap().center();
+        view.input(WidgetInput::PressAt(pos));
+        assert_eq!(view.input(WidgetInput::ReleaseAt(pos)), Some(Msg::Open(2)));
+        assert_eq!(view.selected_index(), 2);
+    }
+
+    #[test]
+    fn drag_handle_width_limits_where_a_drag_can_start() {
+        let mut view = PlaylistView::new("queue")
+            .row_height(40.0)
+            .drag_handle_width(46.0)
+            .on_activate(Msg::Open)
+            .on_reorder(Msg::Reorder);
+        view.set_rect(Rect::from_xywh(0.0, 0.0, 200.0, 400.0));
+        view.set_rows((0..5).map(|i| Row::new(format!("track {i}"))).collect());
+        let row = view.row_rect(1).unwrap();
+        let outside = Point::new(120.0, row.center().y);
+        view.input(WidgetInput::PressAt(outside));
+        view.input(WidgetInput::DragStart(outside));
+        assert_eq!(view.drag_state(), None);
+        view.input(WidgetInput::ReleaseAt(outside));
+        let inside = Point::new(20.0, row.center().y);
+        view.input(WidgetInput::PressAt(inside));
+        view.input(WidgetInput::DragStart(inside));
+        assert_eq!(view.drag_state(), Some((1, 1)));
+    }
+
+    #[test]
+    fn reorder_can_be_disabled_for_shuffled_order() {
+        let mut view = view(5);
+        view.set_reorder_enabled(false);
+        let start = view.row_rect(0).unwrap().center();
+        view.input(WidgetInput::PressAt(start));
+        view.input(WidgetInput::DragStart(start));
+        assert_eq!(view.drag_state(), None);
+        view.input(key(KeyCode::Down, false));
+        assert_eq!(view.input(key(KeyCode::Down, true)), None);
+        assert!(view.set_reorder_enabled(true));
+        view.input(WidgetInput::PressAt(start));
+        view.input(WidgetInput::DragStart(start));
+        assert_eq!(view.drag_state(), Some((0, 0)));
+    }
+
+    #[test]
+    fn right_click_reports_the_row_index() {
+        let mut view = PlaylistView::new("queue")
+            .row_height(40.0)
+            .on_row_right_click(Msg::Menu);
+        view.set_rect(Rect::from_xywh(0.0, 0.0, 200.0, 400.0));
+        view.set_rows(vec![
+            Row::new("a"),
+            Row::new("header").header(),
+            Row::new("c"),
+        ]);
+        let row = view.row_rect(2).unwrap().center();
+        assert_eq!(view.observe_right_click(row), Some(Msg::Menu(2)));
+        let header = view.row_rect(1).unwrap().center();
+        assert_eq!(view.observe_right_click(header), None);
+    }
+
+    #[test]
+    fn drop_marker_clamps_to_the_model_and_updates_rows() {
+        let mut view = view(12);
+        assert!(view.set_drop_marker(Some(99)));
+        assert_eq!(view.drop_marker(), Some(12));
+        assert!(!view.set_drop_marker(Some(12)));
+        assert!(view.set_drop_marker(None));
+        view.set_rows(vec![Row::new("only")]);
+        assert_eq!(view.drop_marker(), None);
+        view.row_mut(0).unwrap().current = true;
+        assert!(view.rows_ref()[0].current);
+        view.set_rows((0..12).map(|i| Row::new(format!("track {i}"))).collect());
+        assert!(view.scroll_to_offset(1000.0));
+        assert_eq!(view.scroll_offset(), view.max_scroll());
     }
 }

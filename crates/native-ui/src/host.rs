@@ -106,6 +106,49 @@ pub trait Host {
         let _ = window;
     }
 
+    /// A named timer installed with [`WindowHandle::set_timer`] fired. A
+    /// one-shot timer is already removed when this runs; a repeating timer
+    /// stays armed until [`WindowHandle::clear_timer`].
+    fn timer_event(&mut self, id: u32, window: &mut WindowHandle<'_>) {
+        let _ = (id, window);
+    }
+
+    /// Another thread woke this window through [`WindowHandle::waker`].
+    fn wake(&mut self, window: &mut WindowHandle<'_>) {
+        let _ = window;
+    }
+
+    /// Called at the very top of the window procedure for every Windows
+    /// message, before the framework handles it. Return `Some(result)` to
+    /// consume the message entirely (the framework skips its own handling);
+    /// `None` lets the framework continue normally. This is the staged
+    /// migration escape hatch for hosting a legacy window procedure.
+    fn message_hook(
+        &mut self,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        window: &mut WindowHandle<'_>,
+    ) -> Option<isize> {
+        let _ = (message, wparam, lparam, window);
+        None
+    }
+
+    /// A window message the framework does not handle itself: a child-window
+    /// notification, an application-defined message, or any other raw
+    /// message. Return `Some(result)` to consume it; `None` lets the default
+    /// window procedure run. Windows only; other platforms never call it.
+    fn raw_message(
+        &mut self,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        window: &mut WindowHandle<'_>,
+    ) -> Option<isize> {
+        let _ = (message, wparam, lparam, window);
+        None
+    }
+
     /// Client size changed (DIPs). Recompute layout and invalidate everything
     /// once; this is the only place layout may be recomputed.
     fn resize(&mut self, size: Size, dpi: f32, window: &mut WindowHandle<'_>) {

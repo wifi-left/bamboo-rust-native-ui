@@ -21,7 +21,7 @@ pub(crate) mod notification;
 
 pub(crate) mod tooltip;
 
-pub use window::{WindowBuilder, WindowHandle};
+pub use window::{EventLoop, WindowBuilder, WindowHandle, WindowWaker};
 
 /// Lines a wheel notch scrolls, from the system setting
 /// (`SPI_GETWHEELSCROLLLINES`, 3 by default). The "scroll a page" choice is

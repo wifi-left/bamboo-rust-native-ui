@@ -53,7 +53,7 @@ ui.set_rect(WidgetId::new("volume"), Rect::from_xywh(16.0, 16.0, 240.0, 44.0));
 | `.snap(bool)` | `bool` | `false` | 将指针拖动和 UIA `SetValue` 舍入到步长网格上。 |
 | `.discrete(f32)` | `f32` | — | 一次调用设置 `step` 并启用 `snap`（除非为有限且 > 0 的值，否则忽略）。 |
 | `.is_snapped()` / `.set_snap(bool)` | — / `bool` | `false` | 在运行时读取或翻转吸附（`set_snap` 返回是否发生了更改）。 |
-| `.step_size()` | — | — | 当前增量。 |
+| `.step_size()` / `.set_step(f32)` | — / `f32` | — | 读取或替换键盘/步进增量（`set_step` 返回是否发生变化）。 |
 | `.ticks(usize)` | `usize` | `0` | 在轨道下方绘制 `count + 1` 个等距标记；`0` 隐藏它们。 |
 | `.ticks_at(&[f32])` | `&[f32]` | 空 | 显式标记位置（钳制到范围内）；覆盖 `ticks`。 |
 | `.tick_labels(&[&str])` | `&[&str]` | 空 | 轨道下方的标签；当数量匹配时跟随 `ticks_at`，否则等距分布。 |

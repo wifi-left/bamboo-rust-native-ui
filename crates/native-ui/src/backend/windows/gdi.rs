@@ -988,6 +988,10 @@ impl Canvas for GdiCanvas<'_> {
         self.dpi
     }
 
+    fn raw_gdi_dc(&mut self) -> Option<isize> {
+        Some(self.hdc.0 as isize)
+    }
+
     fn fill_rect(&mut self, rect: Rect, color: Color) {
         if rect.is_empty() {
             return;

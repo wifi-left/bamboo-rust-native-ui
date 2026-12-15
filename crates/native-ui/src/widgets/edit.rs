@@ -2508,6 +2508,10 @@ impl<M: 'static> Widget<M> for TextEdit<M> {
         self.editing
     }
 
+    fn observe_key_down(&mut self, key: KeyEvent) -> Option<M> {
+        self.on_key_down.as_ref().and_then(|handler| handler(key))
+    }
+
     fn multiline_edit(&self) -> bool {
         self.multiline
     }

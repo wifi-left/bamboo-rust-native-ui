@@ -947,6 +947,11 @@ pub struct Tabs<M> {
     /// Label alignment inside the tab cell. Centered by default; the badge
     /// and close target float on the right without moving the label.
     label_align: TextAlign,
+    /// Flow tabs into multiple rows of fixed-size cells.
+    wrap: bool,
+    tab_width: f32,
+    tab_height: f32,
+    tab_gap: f32,
     enabled: bool,
     on_select: Box<dyn Fn(usize) -> M>,
     observers: Observers<M>,
@@ -970,10 +975,61 @@ impl<M> Tabs<M> {
             on_close: None,
             badges: vec![None; labels.len()],
             label_align: TextAlign::Center,
+            wrap: false,
+            tab_width: 96.0,
+            tab_height: 32.0,
+            tab_gap: 6.0,
             enabled: true,
             on_select: Box::new(on_select),
             observers: Observers::new(),
         }
+    }
+
+    /// Flow tabs into multiple rows of fixed-size cells when they do not fit
+    /// the widget rectangle (`tab_width`, `tab_height`, `tab_gap`). The
+    /// default is a single evenly split row.
+    pub fn wrap(mut self, wrap: bool) -> Self {
+        self.wrap = wrap;
+        self
+    }
+
+    /// Cell width for wrapped tabs (default 96 DIPs).
+    pub fn tab_width(mut self, width: f32) -> Self {
+        self.tab_width = width.max(16.0);
+        self
+    }
+
+    /// Cell height for wrapped tabs (default 32 DIPs).
+    pub fn tab_height(mut self, height: f32) -> Self {
+        self.tab_height = height.max(16.0);
+        self
+    }
+
+    /// Gap between wrapped cells, horizontally and vertically (default 6).
+    pub fn tab_gap(mut self, gap: f32) -> Self {
+        self.tab_gap = gap.max(0.0);
+        self
+    }
+
+    /// Number of wrapped columns for a given widget width.
+    pub fn columns_for_width(&self, width: f32) -> usize {
+        if !self.wrap {
+            return self.labels.len().max(1);
+        }
+        (((width + self.tab_gap) / (self.tab_width + self.tab_gap)).floor() as usize).max(1)
+    }
+
+    /// Number of rows the wrapped tabs occupy at a given width.
+    pub fn rows_for_width(&self, width: f32) -> usize {
+        if self.labels.is_empty() {
+            return 0;
+        }
+        if !self.wrap {
+            return 1;
+        }
+        self.labels
+            .len()
+            .div_ceil(self.columns_for_width(width))
     }
 
     /// Paint a close target on every tab; clicking it (or Delete on the
@@ -1061,21 +1117,46 @@ impl<M> Tabs<M> {
         if self.labels.is_empty() || !self.rect.contains_point(pos) {
             return None;
         }
-        let cell = self.rect.width() / self.labels.len() as f32;
-        let index = ((pos.x - self.rect.left) / cell).floor().max(0.0) as usize;
-        Some(index.min(self.labels.len() - 1))
+        if !self.wrap {
+            let cell = self.rect.width() / self.labels.len() as f32;
+            let index = ((pos.x - self.rect.left) / cell).floor().max(0.0) as usize;
+            return Some(index.min(self.labels.len() - 1));
+        }
+        let cols = self.columns_for_width(self.rect.width());
+        let row = ((pos.y - self.rect.top) / (self.tab_height + self.tab_gap))
+            .floor()
+            .max(0.0) as usize;
+        let col = ((pos.x - self.rect.left) / (self.tab_width + self.tab_gap))
+            .floor()
+            .max(0.0) as usize;
+        let index = row.checked_mul(cols)?.checked_add(col)?;
+        let cell = self.cell_rect(index)?;
+        cell.contains_point(pos).then_some(index)
     }
 
     fn cell_rect(&self, index: usize) -> Option<Rect> {
         if index >= self.labels.len() {
             return None;
         }
-        let cell = self.rect.width() / self.labels.len() as f32;
+        if !self.wrap {
+            let cell = self.rect.width() / self.labels.len() as f32;
+            return Some(Rect::new(
+                self.rect.left + index as f32 * cell,
+                self.rect.top,
+                self.rect.left + (index + 1) as f32 * cell,
+                self.rect.bottom,
+            ));
+        }
+        let cols = self.columns_for_width(self.rect.width());
+        let row = index / cols;
+        let col = index % cols;
+        let left = self.rect.left + col as f32 * (self.tab_width + self.tab_gap);
+        let top = self.rect.top + row as f32 * (self.tab_height + self.tab_gap);
         Some(Rect::new(
-            self.rect.left + index as f32 * cell,
-            self.rect.top,
-            self.rect.left + (index + 1) as f32 * cell,
-            self.rect.bottom,
+            left,
+            top,
+            left + self.tab_width,
+            top + self.tab_height,
         ))
     }
 
@@ -1160,36 +1241,22 @@ impl<M> Tabs<M> {
         if self.labels.is_empty() {
             return None;
         }
-        let cell = self.rect.width() / self.labels.len() as f32;
-        let index = self.selected.min(self.labels.len() - 1);
-        Some(Rect::new(
-            self.rect.left + index as f32 * cell,
-            self.rect.top,
-            self.rect.left + (index + 1) as f32 * cell,
-            self.rect.bottom,
-        ))
+        self.cell_rect(self.selected.min(self.labels.len() - 1))
     }
 
     fn a11y_children(&self) -> Vec<A11yChild> {
         if self.labels.is_empty() {
             return Vec::new();
         }
-        let cell = self.rect.width() / self.labels.len() as f32;
         self.labels
             .iter()
             .enumerate()
-            .map(|(index, label)| {
-                A11yChild::new(
-                    index,
-                    label.as_str(),
-                    Rect::new(
-                        self.rect.left + index as f32 * cell,
-                        self.rect.top,
-                        self.rect.left + (index + 1) as f32 * cell,
-                        self.rect.bottom,
-                    ),
+            .filter_map(|(index, label)| {
+                let cell = self.cell_rect(index)?;
+                Some(
+                    A11yChild::new(index, label.as_str(), cell)
+                        .selected(index == self.selected),
                 )
-                .selected(index == self.selected)
             })
             .collect()
     }
@@ -1259,6 +1326,15 @@ impl<M: 'static> Widget<M> for Tabs<M> {
         self.rect = rect;
     }
 
+    fn preferred_height(&self, width: f32) -> f32 {
+        if self.wrap {
+            let rows = self.rows_for_width(width).max(1) as f32;
+            rows * self.tab_height + (rows - 1.0) * self.tab_gap
+        } else {
+            self.rect.height()
+        }
+    }
+
     fn enabled(&self) -> bool {
         self.enabled
     }
@@ -1323,17 +1399,37 @@ impl<M: 'static> Widget<M> for Tabs<M> {
         if self.labels.is_empty() {
             return;
         }
-        let cell = self.rect.width() / self.labels.len() as f32;
-        ctx.canvas.fill_rect(
-            Rect::new(self.rect.left, self.rect.bottom - 1.0, self.rect.right, self.rect.bottom),
-            pal.divider,
-        );
+        if !self.wrap {
+            ctx.canvas.fill_rect(
+                Rect::new(self.rect.left, self.rect.bottom - 1.0, self.rect.right, self.rect.bottom),
+                pal.divider,
+            );
+        } else {
+            let rows = self.rows_for_width(self.rect.width());
+            for row in 0..rows {
+                let top = self.rect.top + row as f32 * (self.tab_height + self.tab_gap);
+                let line_y = top + self.tab_height;
+                let width = (self.columns_for_width(self.rect.width()).min(self.labels.len())
+                    as f32
+                    * (self.tab_width + self.tab_gap))
+                    .min(self.rect.width());
+                if width > 0.0 {
+                    ctx.canvas.fill_rect(
+                        Rect::new(self.rect.left, line_y, self.rect.left + width, line_y + 1.0),
+                        pal.divider,
+                    );
+                }
+            }
+        }
         for (index, label) in self.labels.iter().enumerate() {
+            let Some(full_cell) = self.cell_rect(index) else {
+                continue;
+            };
             let cell_rect = Rect::new(
-                self.rect.left + index as f32 * cell,
-                self.rect.top,
-                self.rect.left + (index + 1) as f32 * cell,
-                self.rect.bottom - 2.0,
+                full_cell.left,
+                full_cell.top,
+                full_cell.right,
+                full_cell.bottom - 2.0,
             );
             let selected = index == self.selected;
             let hovered = self.enabled && self.hover == Some(index);
@@ -1344,9 +1440,9 @@ impl<M: 'static> Widget<M> for Tabs<M> {
                 ctx.canvas.fill_rect(
                     Rect::new(
                         cell_rect.left + 8.0,
-                        cell_rect.bottom,
+                        full_cell.bottom - 2.0,
                         cell_rect.right - 8.0,
-                        self.rect.bottom,
+                        full_cell.bottom,
                     ),
                     pal.accent,
                 );
@@ -1545,6 +1641,15 @@ impl<M> Slider<M> {
 
     pub fn is_snapped(&self) -> bool {
         self.snap
+    }
+
+    /// Replace the keyboard/step increment. Returns whether it changed.
+    pub fn set_step(&mut self, step: f32) -> bool {
+        if !step.is_finite() || step <= 0.0 || (self.step - step).abs() < f32::EPSILON {
+            return false;
+        }
+        self.step = step;
+        true
     }
 
     /// Runtime snap toggle (typed access).
@@ -2553,6 +2658,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slider_step_can_be_replaced_at_runtime() {
+        let mut slider: Slider<()> = Slider::new("s", 0.0, 0.0..=10.0, |_| ());
+        assert!(slider.set_step(2.0));
+        assert_eq!(slider.step_size(), 2.0);
+        // The same or a non-positive step is not a change.
+        assert!(!slider.set_step(2.0));
+        assert!(!slider.set_step(0.0));
+        assert!(!slider.set_step(f32::NAN));
+        assert_eq!(slider.step_size(), 2.0);
+    }
+
+    #[test]
     fn toggle_focus_ring_wraps_the_track_inside_the_widget() {
         let mut toggle = Toggle::new("t", "开关", false, |on| on);
         toggle.set_rect(Rect::from_xywh(0.0, 0.0, 190.0, 36.0));
@@ -2576,6 +2693,38 @@ mod tests {
             alt: false,
             repeat: false,
         })
+    }
+
+    #[test]
+    fn wrapped_tabs_flow_into_rows_and_hit_the_right_cell() {
+        let mut tabs: Tabs<usize> = Tabs::new(
+            "tabs",
+            &["一", "二", "三", "四", "五"],
+            0,
+            |index| index,
+        )
+        .wrap(true)
+        .tab_width(60.0)
+        .tab_height(30.0)
+        .tab_gap(6.0);
+        tabs.rect = Rect::from_xywh(10.0, 20.0, 200.0, 80.0);
+        // Three columns fit: floor((200 + 6) / (60 + 6)) = 3.
+        assert_eq!(tabs.columns_for_width(200.0), 3);
+        assert_eq!(tabs.rows_for_width(200.0), 2);
+        assert_eq!(
+            tabs.cell_rect(4),
+            Some(Rect::from_xywh(76.0, 56.0, 60.0, 30.0))
+        );
+        // A click in the second row selects the right tab.
+        assert_eq!(tabs.cell_at(Point::new(80.0, 70.0)), Some(4));
+        // The gap between cells is not a target.
+        assert_eq!(tabs.cell_at(Point::new(73.0, 30.0)), None);
+        assert_eq!(
+            Widget::input(&mut tabs, WidgetInput::ClickAt(Point::new(80.0, 70.0))),
+            Some(4)
+        );
+        assert_eq!(tabs.selected(), 4);
+        assert_eq!(tabs.preferred_height(200.0), 66.0);
     }
 
     #[test]

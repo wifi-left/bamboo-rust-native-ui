@@ -174,3 +174,12 @@ hover; it ignores `Wheel`, `DragStart`/`DragEnd` and `ValueChange`.
 - `./pager.md`
 - `../index.md`
 - `../../guides/xml-layout-authoring.md`
+
+## Wrapping tabs
+
+`Tabs::new(..).wrap(true).tab_width(82.0).tab_height(30.0).tab_gap(6.0)`
+flows the tabs into rows of fixed-size cells inside the widget rectangle
+(another row starts when the width is exhausted). `columns_for_width`,
+`rows_for_width` and the overridden `preferred_height` report the geometry;
+clicks in the gaps hit nothing, and keyboard selection still walks the flat
+tab order. The default remains one evenly split row.

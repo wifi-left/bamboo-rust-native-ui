@@ -8,19 +8,23 @@
 //! handed to it by the application. Only their bounding box is blitted, so a
 //! hover change that invalidates two small rectangles costs two small blits.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateFontIndirectW,
-    CreateFontW, DEFAULT_CHARSET, DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW,
+    CreateFontW, CreateRectRgn, DEFAULT_CHARSET, DeleteObject, EndPaint, FillRect, GetDC,
+    GetMonitorInfoW,
     GetStockObject, GetTextExtentPoint32W, GetTextMetricsW, GetWindowDC, HDC, HFONT, HGDIOBJ,
     InvalidateRect,
     LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
     PAINTSTRUCT, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    TextOutW, TRANSPARENT, TEXTMETRICW, UpdateWindow, DEFAULT_GUI_FONT,
+    SetWindowRgn, TextOutW, TRANSPARENT, TEXTMETRICW, UpdateWindow, DEFAULT_GUI_FONT,
 };
 use windows::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -59,21 +63,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
     CS_DBLCLKS, DispatchMessageW, EN_CHANGE, EN_KILLFOCUS, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
     ES_CENTER, ES_LEFT, ES_MULTILINE, ES_NUMBER,
-    ES_PASSWORD, ES_RIGHT, ES_WANTRETURN, GWL_EXSTYLE, GWLP_USERDATA, GWLP_WNDPROC, GW_HWNDPREV,
-    GetClassNameW, GetForegroundWindow, GetMessageExtraInfo,
+    ES_PASSWORD, ES_RIGHT, ES_WANTRETURN, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC,
+    GW_HWNDPREV, GetClassNameW, GetForegroundWindow, GetMessageExtraInfo, GetWindowPlacement,
     GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GetClientRect,
     GetCaretBlinkTime, GetGUIThreadInfo, GetMenuItemRect, GetMessageW, GetSubMenu, GetWindow,
     GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW,
-    GetWindowTextW, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION,
-    IMAGE_ICON, IsIconic,
-    IsWindowVisible, KillTimer, LR_LOADFROMFILE, LoadCursorW, LoadIconW, LoadImageW,
+    GetAncestor, GetWindowTextW, GA_ROOT, HWND_NOTOPMOST, HWND_TOPMOST, HWND_TOP, IDC_ARROW,
+    ICON_BIG, ICON_SMALL, IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IMAGE_ICON,
+    IsIconic,
+    IsWindowVisible, KillTimer, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadCursorW, LoadIconW, LoadImageW,
     MINMAXINFO, MSG, NONCLIENTMETRICSW, OBJID_CLIENT, PostMessageW,
     PostQuitMessage, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    GetSystemMetrics, SM_CXMENUCHECK, SM_CXSMICON, SM_CYMENU, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor,
+    GetSystemMetrics, SM_CXMENUCHECK, SM_CXSMICON, SM_CYMENU, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, SPI_GETCARETWIDTH, SPI_GETNONCLIENTMETRICS,
+    SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, SW_SHOWMAXIMIZED, SPI_GETCARETWIDTH,
+    SPI_GETNONCLIENTMETRICS,
     SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SystemParametersInfoW, TranslateMessage, WM_CANCELMODE,
     WM_CAPTURECHANGED,
@@ -86,18 +92,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN,
     WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MEASUREITEM, WM_MENUSELECT, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVE, WM_NCCREATE,
+    WM_MOVE, WM_NCCREATE, WM_QUIT,
     WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETFOCUS,
     WM_SETFONT, WM_SETCURSOR,
     WM_SETTINGCHANGE,
-    WM_SHOWWINDOW, WM_SYSCHAR, WM_SYSCOMMAND,
+    WM_SETICON, WM_SHOWWINDOW, WM_SYSCHAR, WM_SYSCOMMAND,
     WM_DRAWITEM, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_UNINITMENUPOPUP,
     WM_WINDOWPOSCHANGED,
-    WNDCLASSW,
+    WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT, WNDCLASSW,
     WNDCLASS_STYLES, WNDPROC, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CAPTION, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_HSCROLL, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW,
-    WS_SYSMENU, WS_VSCROLL, CallWindowProcW,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_HSCROLL, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    WS_VSCROLL, CallWindowProcW,
     DestroyIcon, GetCursorPos, HICON, HMENU, RegisterWindowMessageW, SetMenu, DrawMenuBar,
     DestroyMenu, IsZoomed, SC_CLOSE, SW_MAXIMIZE, SW_MINIMIZE,
 };
@@ -143,6 +151,9 @@ const TOOLTIP_ANIM_TIMER: usize = 5;
 const CARET_TIMER: usize = 6;
 /// Touch long-press dwell timer (a press held without moving picks a word).
 const LONG_PRESS_TIMER: usize = 7;
+/// Win32 timer ids for application named timers start here, clear of the
+/// framework's internal ids above.
+const NAMED_TIMER_ID_BASE: usize = 0x100;
 /// Windows' own touch selection waits about half a second.
 const LONG_PRESS_MS: u32 = 500;
 /// Pointer travel (DIPs) that turns a touch press into a selection drag and
@@ -193,6 +204,12 @@ const WM_APP_SHOW_BAR_MENU: u32 = 0x8000 + 7;
 /// `MenuEvent::Opened` reaches the application *while* the popup is up. The
 /// menu's own nested loop dispatches it to this window.
 const WM_APP_MENU_OPENED: u32 = 0x8000 + 8;
+/// Posted by [`WindowWaker::wake`] from any thread; the UI thread calls
+/// `Host::wake`.
+const WM_APP_WAKE: u32 = 0x8000 + 9;
+/// Posted when a deferred modal dialog is queued; the event pump opens it after
+/// the current callback returns.
+const WM_APP_RUN_MODAL: u32 = 0x8000 + 10;
 /// A popup is rebuilt at most this many times before a hook that edits it on
 /// every open is considered a spin.
 const MAX_MENU_REOPENS: u8 = 8;
@@ -270,6 +287,9 @@ struct EditSession {
     /// Multiline editors keep Enter as a newline instead of committing.
     multiline: bool,
     dpi: f32,
+    /// Client-space clip for a scrolling editor (its scroll viewport
+    /// intersected with the widget), or `None` when unclipped.
+    clip: Option<Rect>,
 }
 
 /// Deferred work requested while a host callback was running. Editing must not
@@ -278,7 +298,36 @@ struct EditSession {
 enum EditOp {
     Begin(EditParams),
     Move(Rect),
+    Clip(Option<Rect>),
     End { commit: bool },
+}
+
+/// Thread-level state shared by every window on one UI thread's
+/// [`EventLoop`]. The loop stays alive until an explicit quit or the last
+/// window is destroyed.
+struct LoopShared {
+    /// Live top-level window handles (`HWND` as isize) on this loop.
+    windows: Vec<isize>,
+    quit_code: i32,
+    /// The loop has ended and is tearing down remaining windows; their
+    /// `WM_DESTROY` must not post another `WM_QUIT`.
+    exiting: bool,
+}
+
+/// Saved window state for leaving borderless fullscreen.
+struct FullscreenState {
+    style: isize,
+    placement: WINDOWPLACEMENT,
+}
+
+/// One application named timer (`WindowHandle::set_timer`).
+struct NamedTimer {
+    /// Application-facing id passed to `Host::timer_event`.
+    key: u32,
+    /// Win32 timer id (allocated from `NAMED_TIMER_ID_BASE`).
+    win_id: usize,
+    /// Whether the timer re-arms itself after firing.
+    repeat: bool,
 }
 
 /// One reported tooltip target. `widget` + `item` identify it (pointer moves
@@ -417,6 +466,14 @@ struct OpenMenu {
     reopens: u8,
 }
 
+/// A modal dialog waiting for the current callback to return.
+struct PendingModal {
+    id: DialogId,
+    dialog: Dialog,
+    theme: crate::theme::ThemeSettings,
+    dark: bool,
+}
+
 /// A closed dialog's result, posted from its worker thread.
 struct DialogDone {
     id: DialogId,
@@ -445,6 +502,9 @@ struct TrayState {
 
 pub(crate) struct WindowState {
     host: Option<Box<dyn Host>>,
+    /// The event loop this window belongs to (shared by windows on the same
+    /// UI thread).
+    loop_shared: Rc<RefCell<LoopShared>>,
     painter: Painter,
     gdi: GdiResources,
     /// Direct2D resources (factory, formats, geometry paths and the DC target
@@ -465,6 +525,14 @@ pub(crate) struct WindowState {
     size: Size,
     min_size: Size,
     dpi: f32,
+    /// Effective DPI multiplier (`WindowBuilder::ui_scale`).
+    ui_scale: f32,
+    /// Saved state while the window is in borderless fullscreen.
+    fullscreen: Option<FullscreenState>,
+    /// A resize/DPI notification arrived while a host callback held the host;
+    /// deliver it after the callback returns.
+    pending_resize: bool,
+    pending_dpi: bool,
     /// Exposed client pieces; empty while fully covered or minimized.
     visible: Vec<Rect>,
     exposed: bool,
@@ -482,6 +550,9 @@ pub(crate) struct WindowState {
     winrt: bool,
     /// AppUserModelID for taskbar grouping and notifications.
     app_id: Option<String>,
+    /// Icon loaded from a file (owned; freed on destroy). Resource icons are
+    /// owned by the module and must not be destroyed.
+    window_icon: Option<(HICON, bool)>,
     /// The window's registered `IDropTarget`; the system holds its own
     /// reference until `RevokeDragDrop`.
     drop_target: Option<IDropTarget>,
@@ -497,6 +568,9 @@ pub(crate) struct WindowState {
     /// Number of rectangle invalidations (diagnostics / bench).
     invalidations: u64,
     timer_ms: u32,
+    /// Application named timers (`WindowHandle::set_timer`).
+    named_timers: Vec<NamedTimer>,
+    next_named_timer_id: usize,
     tracking_leave: bool,
     /// Set by `flush`; the host paints synchronously after its callback.
     flush_requested: bool,
@@ -586,6 +660,10 @@ pub(crate) struct WindowState {
     alt_underlines: bool,
     /// Next [`DialogId`]; starts at 1 so ids are never 0.
     next_dialog_id: u32,
+    /// Modal dialog requests deferred until the current callback returns.
+    pending_modal: VecDeque<PendingModal>,
+    modal_running: bool,
+    modal_posted: bool,
     /// Notification-area icons, keyed by application id (D93).
     trays: Vec<TrayState>,
     /// `Host::started` has run (window callbacks are gated until then).
@@ -792,6 +870,79 @@ impl WindowState {
             }
         }
         self.timer_ms = millis;
+    }
+
+    fn set_named_timer(&mut self, key: u32, interval: Duration, repeat: bool) {
+        let millis = interval.as_millis().clamp(1, u32::MAX as u128) as u32;
+        if let Some(timer) = self.named_timers.iter_mut().find(|timer| timer.key == key) {
+            timer.repeat = repeat;
+            unsafe {
+                SetTimer(Some(self.hwnd), timer.win_id, millis, None);
+            }
+            return;
+        }
+        // Allocate a Win32 timer id that no live named timer uses.
+        let mut win_id = self.next_named_timer_id;
+        while self.named_timers.iter().any(|timer| timer.win_id == win_id)
+            || win_id < NAMED_TIMER_ID_BASE
+        {
+            win_id = win_id.wrapping_add(1).max(NAMED_TIMER_ID_BASE);
+        }
+        self.next_named_timer_id = win_id.wrapping_add(1).max(NAMED_TIMER_ID_BASE);
+        unsafe {
+            SetTimer(Some(self.hwnd), win_id, millis, None);
+        }
+        self.named_timers.push(NamedTimer {
+            key,
+            win_id,
+            repeat,
+        });
+    }
+
+    fn clear_named_timer(&mut self, key: u32) {
+        let Some(position) = self
+            .named_timers
+            .iter()
+            .position(|timer| timer.key == key)
+        else {
+            return;
+        };
+        let timer = self.named_timers.remove(position);
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), timer.win_id);
+        }
+    }
+
+    fn dispatch_named_timer(&mut self, win_id: usize) {
+        let Some(position) = self
+            .named_timers
+            .iter()
+            .position(|timer| timer.win_id == win_id)
+        else {
+            return;
+        };
+        let key = self.named_timers[position].key;
+        if !self.named_timers[position].repeat {
+            let timer = self.named_timers.remove(position);
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), timer.win_id);
+            }
+        }
+        self.call_host(|host, window| host.timer_event(key, window));
+    }
+
+    fn dispatch_wake(&mut self) {
+        self.call_host(|host, window| host.wake(window));
+    }
+
+    fn dispatch_raw_message(
+        &mut self,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> Option<isize> {
+        self.call_host(|host, window| host.raw_message(message, wparam, lparam, window))
+            .flatten()
     }
 
     /// The built-in canvas for this renderer (GDI or Direct2D, with the GDI
@@ -1314,6 +1465,12 @@ impl WindowState {
         if self.host.is_none() {
             return;
         }
+        if std::mem::take(&mut self.pending_dpi) {
+            self.dispatch_dpi();
+        }
+        if std::mem::take(&mut self.pending_resize) {
+            self.dispatch_resize();
+        }
         let delayed = std::mem::take(&mut self.pending_lifecycle);
         for event in delayed {
             match event {
@@ -1335,8 +1492,10 @@ impl WindowState {
         // repaint its page once before it can composite again.
         self.overlay_resync = true;
         let Some(mut host) = self.host.take() else {
+            self.pending_resize = true;
             return;
         };
+        self.pending_resize = false;
         let hwnd = self.hwnd;
         {
             let mut window = WindowHandle {
@@ -1357,8 +1516,10 @@ impl WindowState {
         // monitor DPI; reload a file icon so a multi-size .ico stays crisp.
         self.reload_tray_icons();
         let Some(mut host) = self.host.take() else {
+            self.pending_dpi = true;
             return;
         };
+        self.pending_dpi = false;
         let hwnd = self.hwnd;
         {
             let mut window = WindowHandle {
@@ -1717,6 +1878,7 @@ impl WindowState {
                 match op {
                     EditOp::Begin(params) => self.open_edit(params),
                     EditOp::Move(rect) => self.move_edit(rect),
+                    EditOp::Clip(clip) => self.set_edit_clip(clip),
                     EditOp::End { commit } => self.close_edit(commit),
                 }
             }
@@ -1730,7 +1892,7 @@ impl WindowState {
             match op {
                 EditOp::Begin(params) => id = Some(params.id),
                 EditOp::End { .. } => id = None,
-                EditOp::Move(_) => {}
+                EditOp::Move(_) | EditOp::Clip(_) => {}
             }
         }
         id
@@ -1857,6 +2019,7 @@ impl WindowState {
             font_family: params.font_family.clone(),
             multiline: params.multiline,
             dpi: self.dpi,
+            clip: None,
         });
         unsafe {
             let _ = SetFocus(Some(hwnd));
@@ -1917,7 +2080,25 @@ impl WindowState {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        if session.clip.is_some() {
+            apply_edit_clip_region(session);
+        }
         self.invalidate(rect);
+    }
+
+    /// Apply a scrolled widget's viewport clip to the open native editor.
+    /// `None` clears the window region; a rectangle clips the child window to
+    /// the intersection with the viewport; an empty rectangle makes the
+    /// editor paint nothing (it stays visible so it keeps keyboard focus).
+    fn set_edit_clip(&mut self, clip: Option<Rect>) {
+        let Some(session) = self.edit.as_mut() else {
+            return;
+        };
+        if session.clip == clip {
+            return;
+        }
+        session.clip = clip;
+        apply_edit_clip_region(session);
     }
 
     fn close_edit(&mut self, commit: bool) {
@@ -3084,12 +3265,30 @@ impl WindowState {
         self.update_tooltip(None);
         self.hide_tooltip_now();
         let modal = dialog.modal();
-        let canceled = dialog.canceled_result();
-        let raw = self.hwnd.0 as isize;
-        // The library color window follows the page's theme; capture it on the
-        // UI thread (the worker has no access to this window's painter).
         let theme = self.painter.settings().clone();
         let dark = self.painter.dark();
+        if modal {
+            // Deferred: the event pump opens the dialog after this callback
+            // returns, so no Host borrow / RefCell is held while the nested
+            // modal loop runs.
+            self.pending_modal.push_back(PendingModal {
+                id,
+                dialog,
+                theme,
+                dark,
+            });
+            if !self.modal_posted {
+                self.modal_posted = true;
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_APP_RUN_MODAL, WPARAM(0), LPARAM(0));
+                }
+            }
+            return id;
+        }
+        let canceled = dialog.canceled_result();
+        let raw = self.hwnd.0 as isize;
+        // Non-modal ("parallel") dialogs run on a worker thread so the owner
+        // stays interactive.
         let spawned = std::thread::Builder::new()
             .name("bamboo-ui-dialog".to_string())
             .spawn(move || {
@@ -3105,8 +3304,6 @@ impl WindowState {
                 );
             });
         if spawned.is_err() {
-            // No worker: report a dismissal so the application is not left
-            // waiting for a callback that will never come.
             post_dialog_done(
                 self.hwnd,
                 DialogDone {
@@ -3117,6 +3314,75 @@ impl WindowState {
             );
         }
         id
+    }
+
+    /// Open one deferred modal dialog on this (UI) thread, outside any Host
+    /// callback. The owner is disabled; framework dialogs share the event loop
+    /// and run a nested message pump, native dialogs run their own OS modal
+    /// loop. The result is delivered through `Host::dialog_finished`.
+    fn run_pending_modal(&mut self, shared: &Rc<RefCell<LoopShared>>) {
+        if self.modal_running {
+            return;
+        }
+        let Some(pending) = self.pending_modal.pop_front() else {
+            self.modal_posted = false;
+            return;
+        };
+        self.modal_running = true;
+        self.modal_posted = false;
+        let owner = self.hwnd;
+        let result = match pending.dialog {
+            Dialog::ColorWindow(ref dialog) => {
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(owner, false);
+                }
+                let picked = crate::color_window::show_in_loop(
+                    dialog,
+                    |builder| builder.owner(owner.0 as isize),
+                    &pending.theme,
+                    pending.dark,
+                    |builder| builder.build(shared).ok().map(|hwnd| hwnd.0 as isize),
+                    |dialog_hwnd| {
+                        if let Some(code) = run_modal_loop(
+                            shared,
+                            HWND(dialog_hwnd as *mut c_void),
+                        ) {
+                            unsafe { PostQuitMessage(code) };
+                        }
+                    },
+                );
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(owner, true);
+                }
+                match picked {
+                    Some(rgba) => DialogResult::ColorWindow(Some(rgba)),
+                    None => DialogResult::ColorWindow(None),
+                }
+            }
+            ref dialog => {
+                // Native pickers (file/font/color/message) run their own OS
+                // modal loop on this thread; ensure a COM apartment exists.
+                unsafe {
+                    use windows::Win32::System::Com::{
+                        COINIT_APARTMENTTHREADED, CoInitializeEx,
+                    };
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+                native_dialog::show(owner, dialog, true, &pending.theme, pending.dark)
+            }
+        };
+        self.modal_running = false;
+        self.finish_dialog(DialogDone {
+            id: pending.id,
+            modal: true,
+            result,
+        });
+        if !self.pending_modal.is_empty() && !self.modal_posted {
+            self.modal_posted = true;
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_APP_RUN_MODAL, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     fn finish_dialog(&mut self, done: DialogDone) {
@@ -3939,6 +4205,26 @@ impl WindowState {
     }
 }
 
+/// Thread-safe wake handle for a window. Cloning is cheap; [`wake`] posts a
+/// message to the UI thread, which runs [`Host::wake`].
+///
+/// [`wake`]: WindowWaker::wake
+#[derive(Clone, Copy, Debug)]
+pub struct WindowWaker {
+    hwnd: isize,
+}
+
+impl WindowWaker {
+    /// Ask the UI thread to call `Host::wake` on the window. Safe to call
+    /// from any thread; a destroyed window simply ignores it.
+    pub fn wake(&self) {
+        let hwnd = HWND(self.hwnd as *mut c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// Builds and runs one native window.
 pub struct WindowBuilder {
     title: String,
@@ -3959,7 +4245,32 @@ pub struct WindowBuilder {
     owner: Option<isize>,
     /// AppUserModelID for taskbar grouping and system notifications.
     app_id: Option<String>,
+    /// Window chrome options (normal windows default to all true, owned
+    /// dialog windows to all false).
+    resizable: Option<bool>,
+    maximizable: Option<bool>,
+    minimizable: Option<bool>,
+    always_on_top: bool,
+    no_activate: bool,
+    tool_window: bool,
+    app_window: bool,
+    capture_exclusion: bool,
+    ui_scale: f32,
+    /// Show the window during creation (false lets `Host::started` restore
+    /// placement before the first `ShowWindow`).
+    start_visible: bool,
+    /// Register the framework's own OLE drop target and file-drop accept.
+    system_drop_target: bool,
+    /// Window icon source (resource id or `.ico` path).
+    icon: Option<WindowIcon>,
     host: Box<dyn Host>,
+}
+
+/// Window icon source for [`WindowBuilder::icon_file`] /
+/// [`WindowBuilder::icon_resource`].
+enum WindowIcon {
+    File(String),
+    Resource(u16),
 }
 
 /// Center `window` over `owner`'s frame (both in physical pixels).
@@ -3989,6 +4300,15 @@ fn center_over_owner(owner: HWND, window: HWND) {
 }
 
 impl WindowBuilder {
+    /// Create the window, run a single-window [`EventLoop`], and return the
+    /// exit code. For several windows on one UI thread use [`EventLoop`]
+    /// directly.
+    pub fn run(self) -> crate::platform::RunResult<i32> {
+        let mut event_loop = EventLoop::new();
+        event_loop.create(self)?;
+        event_loop.run()
+    }
+
     pub fn new(host: impl Host + 'static) -> Self {
         Self {
             title: "Bamboo Native UI".to_string(),
@@ -4003,8 +4323,118 @@ impl WindowBuilder {
             custom: None,
             owner: None,
             app_id: None,
+            resizable: None,
+            maximizable: None,
+            minimizable: None,
+            always_on_top: false,
+            no_activate: false,
+            tool_window: false,
+            app_window: false,
+            capture_exclusion: false,
+            ui_scale: 1.0,
+            start_visible: true,
+            system_drop_target: true,
+            icon: None,
             host: Box::new(host),
         }
+    }
+
+    /// Set the window icon from an `.ico` file (title bar, taskbar and
+    /// Alt+Tab). Falls back to the class icon when loading fails.
+    pub fn icon_file(mut self, path: impl Into<String>) -> Self {
+        self.icon = Some(WindowIcon::File(path.into()));
+        self
+    }
+
+    /// Set the window icon from an embedded icon resource id in the
+    /// executable (e.g. the icon `build.rs` embeds with resource id 1).
+    pub fn icon_resource(mut self, id: u16) -> Self {
+        self.icon = Some(WindowIcon::Resource(id));
+        self
+    }
+
+    /// Whether the window is shown during creation. `false` leaves it hidden
+    /// so `Host::started` can restore placement and call
+    /// `WindowHandle::show`/`SetWindowPos` before the first visible frame.
+    pub fn start_visible(mut self, visible: bool) -> Self {
+        self.start_visible = visible;
+        self
+    }
+
+    /// Whether the framework registers its own OLE drop target and
+    /// `DragAcceptFiles` on the window (default true). Disable it when the
+    /// application installs a legacy `IDropTarget` during a staged
+    /// migration.
+    pub fn system_drop_target(mut self, enabled: bool) -> Self {
+        self.system_drop_target = enabled;
+        self
+    }
+
+    /// Whether the frame can be resized (default true, or false for an
+    /// [`WindowBuilder::owner`] dialog window). On an owned window this also
+    /// enables the maximize box unless [`WindowBuilder::maximizable`] says
+    /// otherwise.
+    pub fn resizable(mut self, resizable: bool) -> Self {
+        self.resizable = Some(resizable);
+        self
+    }
+
+    /// Whether the title bar has a maximize box. Defaults to [`resizable`].
+    ///
+    /// [`resizable`]: WindowBuilder::resizable
+    pub fn maximizable(mut self, maximizable: bool) -> Self {
+        self.maximizable = Some(maximizable);
+        self
+    }
+
+    /// Whether the title bar has a minimize box (default true, or false for
+    /// an owned dialog window).
+    pub fn minimizable(mut self, minimizable: bool) -> Self {
+        self.minimizable = Some(minimizable);
+        self
+    }
+
+    /// Keep the window above non-topmost windows (`WS_EX_TOPMOST`).
+    pub fn always_on_top(mut self, always_on_top: bool) -> Self {
+        self.always_on_top = always_on_top;
+        self
+    }
+
+    /// Create the window without activating it (`WS_EX_NOACTIVATE`).
+    pub fn no_activate(mut self, no_activate: bool) -> Self {
+        self.no_activate = no_activate;
+        self
+    }
+
+    /// Hide the window from the taskbar and Alt+Tab (`WS_EX_TOOLWINDOW`).
+    pub fn tool_window(mut self, tool_window: bool) -> Self {
+        self.tool_window = tool_window;
+        self
+    }
+
+    /// Force a taskbar button for an ownerless window (`WS_EX_APPWINDOW`).
+    pub fn app_window(mut self, app_window: bool) -> Self {
+        self.app_window = app_window;
+        self
+    }
+
+    /// Exclude the window from screen capture where the system supports
+    /// `WDA_EXCLUDEFROMCAPTURE` (Windows 10 2004+).
+    pub fn capture_exclusion(mut self, capture_exclusion: bool) -> Self {
+        self.capture_exclusion = capture_exclusion;
+        self
+    }
+
+    /// Effective DPI multiplier: the window's DPI is the monitor DPI times
+    /// this factor, so every DIP layout, font and hit test scales together.
+    /// Clamped to `0.5..=4.0`. The default is `1.0`.
+    pub fn ui_scale(mut self, scale: f32) -> Self {
+        self.ui_scale = if scale.is_finite() {
+            scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        self
     }
 
     /// Set the AppUserModelID used for taskbar grouping and system
@@ -4114,8 +4544,9 @@ impl WindowBuilder {
         self
     }
 
-    /// Create the window, run the message loop, and return the exit code.
-    pub fn run(self) -> crate::platform::RunResult<i32> {
+    /// Create the window on this thread's [`EventLoop`], show it and run its
+    /// `Host::started`.
+    fn build(self, shared: &Rc<RefCell<LoopShared>>) -> crate::platform::RunResult<HWND> {
         ensure_process_dpi_awareness();
         // Native popups (menus, some shell dialogs) follow the page's
         // dark/light decision; this must run before the first window exists so
@@ -4148,6 +4579,7 @@ impl WindowBuilder {
         painter.set_caret_width(system_caret_width(system_scale));
         let state = Box::new(WindowState {
             host: Some(self.host),
+            loop_shared: shared.clone(),
             painter,
             gdi: GdiResources::new(),
             d2d: D2dResources::new(),
@@ -4160,7 +4592,11 @@ impl WindowBuilder {
             instance,
             size: self.size,
             min_size: self.min_size,
-            dpi: system_dpi.max(96) as f32,
+            dpi: system_dpi.max(96) as f32 * self.ui_scale,
+            ui_scale: self.ui_scale,
+            fullscreen: None,
+            pending_resize: false,
+            pending_dpi: false,
             visible: vec![Rect::from_size(self.size)],
             exposed: true,
             cursor: Cursor::Arrow,
@@ -4170,12 +4606,15 @@ impl WindowBuilder {
             ole: false,
             winrt: false,
             app_id: self.app_id,
+            window_icon: None,
             drop_target: None,
             ole_drag: None,
             pending_drag: None,
             system_drag: true,
             invalidations: 0,
             timer_ms: 0,
+            named_timers: Vec::new(),
+            next_named_timer_id: NAMED_TIMER_ID_BASE,
             tracking_leave: false,
             flush_requested: false,
             overlay_painted: false,
@@ -4213,6 +4652,9 @@ impl WindowBuilder {
             alt_tap_pending: false,
             alt_underlines: false,
             next_dialog_id: 1,
+            pending_modal: VecDeque::new(),
+            modal_running: false,
+            modal_posted: false,
             trays: Vec::new(),
             started: false,
             loaded: false,
@@ -4236,21 +4678,47 @@ impl WindowBuilder {
         // An owned window is a dialog window: caption + close, no resize frame,
         // centered on its owner after creation.
         let parent = self.owner.map(|raw| HWND(raw as *mut c_void));
-        let style = if parent.is_some() {
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
-        } else {
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
-        };
+        let owned = parent.is_some();
+        let resizable = self.resizable.unwrap_or(!owned);
+        let maximizable = self.maximizable.unwrap_or(resizable);
+        let minimizable = self.minimizable.unwrap_or(!owned);
+        let mut style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        if resizable {
+            style |= WS_THICKFRAME;
+        }
+        if maximizable {
+            style |= WS_MAXIMIZEBOX;
+        }
+        if minimizable {
+            style |= WS_MINIMIZEBOX;
+        }
+        let mut ex_style = WINDOW_EX_STYLE::default();
+        if self.always_on_top {
+            ex_style |= WS_EX_TOPMOST;
+        }
+        if self.no_activate {
+            ex_style |= WS_EX_NOACTIVATE;
+        }
+        if self.tool_window {
+            ex_style |= WS_EX_TOOLWINDOW;
+        }
+        if self.app_window {
+            ex_style |= WS_EX_APPWINDOW;
+        }
         let hwnd = match unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
+                ex_style,
                 class_name(),
                 PCWSTR(title.as_ptr()),
                 style,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                (self.size.width * system_scale).round().max(1.0) as i32,
-                (self.size.height * system_scale).round().max(1.0) as i32,
+                (self.size.width * system_scale * self.ui_scale)
+                    .round()
+                    .max(1.0) as i32,
+                (self.size.height * system_scale * self.ui_scale)
+                    .round()
+                    .max(1.0) as i32,
                 parent,
                 None,
                 Some(instance),
@@ -4264,8 +4732,37 @@ impl WindowBuilder {
             }
         };
 
+        shared.borrow_mut().windows.push(hwnd.0 as isize);
         unsafe {
             (*ptr).hwnd = hwnd;
+            if let Some(icon) = self.icon.as_ref() {
+                let (handle, owned) = match icon {
+                    WindowIcon::Resource(id) => {
+                        (LoadIconW(Some(instance), PCWSTR(*id as *const u16)).unwrap_or_default(), false)
+                    }
+                    WindowIcon::File(path) => {
+                        let path = wide(path);
+                        match LoadImageW(
+                            None,
+                            PCWSTR(path.as_ptr()),
+                            IMAGE_ICON,
+                            0,
+                            0,
+                            LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                        ) {
+                            Ok(handle) if !handle.0.is_null() => (HICON(handle.0), true),
+                            _ => (HICON::default(), false),
+                        }
+                    }
+                };
+                if !handle.0.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(handle.0 as isize)));
+                    SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(handle.0 as isize)));
+                    if owned {
+                        (*ptr).window_icon = Some((handle, true));
+                    }
+                }
+            }
             if let Some(owner) = parent {
                 center_over_owner(owner, hwnd);
             }
@@ -4278,7 +4775,10 @@ impl WindowBuilder {
             (*ptr).apply_menu_bar((*ptr).menu_bar.take());
             // Explorer restarts broadcast this; the tray icon is re-added then.
             (*ptr).taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
-            let dpi = normalize_dpi(GetDpiForWindow(hwnd));
+            if self.capture_exclusion {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
+            let dpi = normalize_dpi(GetDpiForWindow(hwnd)) * (*ptr).ui_scale;
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
             (*ptr).dpi = dpi;
@@ -4286,7 +4786,9 @@ impl WindowBuilder {
             (*ptr).size = client_size(client, dpi);
             (*ptr).visible = vec![Rect::from_size((*ptr).size)];
             (*ptr).exposed = true;
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            if self.start_visible {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
             // The first frame's bar is painted by the shell with its own light
             // rules before the menu item rects are laid out. Redraw the bar
             // and then paint the whole strip, so the first visible frame
@@ -4295,14 +4797,17 @@ impl WindowBuilder {
             (*ptr).paint_menu_bar_strip();
             SetTimer(Some(hwnd), OCCLUSION_TIMER, 500, None);
             (*ptr).scan_visibility();
-            // Accept shell file drops (WM_DROPFILES) from the first frame.
-            DragAcceptFiles(hwnd, true);
-            // Register as an OLE drop target so text and files can be dragged
-            // in from other windows and applications. A thread whose COM
-            // apartment cannot host OLE simply keeps the in-window fallback.
-            (*ptr).ole = drag_drop::initialize();
-            if (*ptr).ole {
-                (*ptr).drop_target = drag_drop::register(hwnd);
+            if self.system_drop_target {
+                // Accept shell file drops (WM_DROPFILES) from the first frame.
+                DragAcceptFiles(hwnd, true);
+                // Register as an OLE drop target so text and files can be
+                // dragged in from other windows and applications. A thread
+                // whose COM apartment cannot host OLE keeps the in-window
+                // fallback.
+                (*ptr).ole = drag_drop::initialize();
+                if (*ptr).ole {
+                    (*ptr).drop_target = drag_drop::register(hwnd);
+                }
             }
             // WinRT for the notification platform (same STA as OLE).
             (*ptr).winrt = native_notification::initialize();
@@ -4334,72 +4839,208 @@ impl WindowBuilder {
             state.process_edit_ops();
         }
 
+        // Deliver lifecycle notifications a callback queued while the host was
+        // taken (a resize/dpi change requested from `started`).
+        unsafe { &mut *ptr }.flush_lifecycle();
+        Ok(hwnd)
+    }
+}
+
+/// Thread-level event loop: one message loop hosts any number of top-level
+/// windows on the calling UI thread (the desktop-framework model, like MFC's
+/// `CWinApp::Run` or WPF's `Dispatcher`). Each window keeps its own `Host`
+/// and state; the loop ends on an explicit [`WindowHandle::quit`] or when the
+/// last window is destroyed.
+pub struct EventLoop {
+    shared: Rc<RefCell<LoopShared>>,
+}
+
+impl Default for EventLoop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventLoop {
+    pub fn new() -> Self {
+        Self {
+            shared: Rc::new(RefCell::new(LoopShared {
+                windows: Vec::new(),
+                quit_code: 0,
+                exiting: false,
+            })),
+        }
+    }
+
+    /// Create and show a window on this loop's thread, running its
+    /// `Host::started` immediately. Call once per top-level window before
+    /// [`EventLoop::run`].
+    pub fn create(&mut self, builder: WindowBuilder) -> crate::platform::RunResult<()> {
+        builder.build(&self.shared).map(|_| ())
+    }
+
+    /// Ask the loop to exit with `code`. Safe to call before or during
+    /// [`EventLoop::run`].
+    pub fn quit(&mut self, code: i32) {
+        self.shared.borrow_mut().quit_code = code;
+        unsafe { PostQuitMessage(code) };
+    }
+
+    /// Run the message loop until `WM_QUIT`, then destroy any windows still
+    /// alive and return the exit code.
+    pub fn run(&mut self) -> crate::platform::RunResult<i32> {
+        let shared = self.shared.clone();
         let mut message = MSG::default();
         loop {
-            let status = unsafe { GetMessageW(&mut message, None, 0, 0) };
-            if status.0 == -1 || !status.as_bool() {
+            if !pump_one_message(&shared, &mut message) {
                 break;
             }
-            // Keyboard messages go to the focused child, so the native editor
-            // is the only place Tab/Enter/Escape can be intercepted. This runs
-            // outside any host callback, so closing the session is safe here.
-            let state = unsafe { &mut *ptr };
-            if message.message == WM_KEYDOWN
-                && let Some(session) = state.edit.as_ref()
-                && message.hwnd == session.hwnd
-            {
-                let vk = message.wParam.0 as u16;
-                let multiline = session.multiline;
-                match vk {
-                    vk if vk == VK_ESCAPE.0 => {
-                        state.queue_edit(EditOp::End { commit: false });
-                        state.process_edit_ops();
-                        continue;
-                    }
-                    vk if vk == VK_RETURN.0 && !multiline => {
-                        state.queue_edit(EditOp::End { commit: true });
-                        state.process_edit_ops();
-                        continue;
-                    }
-                    vk if vk == VK_TAB.0 => {
-                        state.queue_edit(EditOp::End { commit: true });
-                        state.process_edit_ops();
-                        // Hand focus navigation back to the application.
-                        state.dispatch(Event::Key(KeyEvent {
-                            code: KeyCode::Tab,
-                            vk,
-                            ctrl: key_down(VK_CONTROL.0 as i32),
-                            shift: key_down(VK_SHIFT.0 as i32),
-                            alt: key_down(VK_MENU.0 as i32),
-                            repeat: (message.lParam.0 & (1isize << 30)) != 0,
-                        }));
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
+            run_pending_modals(&shared);
+        }
+        let code = if message.message == WM_QUIT {
+            message.wParam.0 as i32
+        } else {
+            shared.borrow().quit_code
+        };
+        shared.borrow_mut().exiting = true;
+        let alive: Vec<isize> = shared.borrow().windows.clone();
+        for raw in alive {
+            let hwnd = HWND(raw as *mut c_void);
             unsafe {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
+                let _ = DestroyWindow(hwnd);
+                reclaim(hwnd);
             }
-            // A callback that hid/minimized/moved the window made the shell
-            // send the notification synchronously, while the host was taken;
-            // deliver it now that the callback has returned.
-            unsafe { &mut *ptr }.flush_lifecycle();
-            // A drag requested from a callback starts here, outside the host
-            // borrow, so OLE's drop-target callbacks can reach the application.
-            unsafe { &mut *ptr }.run_pending_drag();
         }
-        let code = message.wParam.0 as i32;
-
-        // DestroyWindow frees the state in WM_NCDESTROY; if the window is
-        // already gone, reclaim explicitly so nothing leaks.
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-            reclaim(hwnd);
-        }
+        shared.borrow_mut().windows.clear();
         Ok(code)
     }
+}
+
+/// Dispatch one message from the thread queue, with the native-editor key
+/// interception and post-dispatch lifecycle/drag work. Returns `false` when
+/// `WM_QUIT` ended the loop (the code is in `message.wParam`).
+fn pump_one_message(shared: &Rc<RefCell<LoopShared>>, message: &mut MSG) -> bool {
+    let status = unsafe { GetMessageW(message, None, 0, 0) };
+    if status.0 == -1 || !status.as_bool() {
+        return false;
+    }
+    // Keyboard messages go to the focused child, so the native editor is the
+    // only place Tab/Enter/Escape can be intercepted. Resolve the top-level
+    // window that owns the message and intercept only when it really is that
+    // window's native editor.
+    if message.message == WM_KEYDOWN
+        && let Some(ptr) = state_ptr_for_message(shared, message.hwnd)
+        && let Some((editor, multiline)) = unsafe {
+            (&*ptr)
+                .edit
+                .as_ref()
+                .map(|session| (session.hwnd, session.multiline))
+        }
+        && message.hwnd == editor
+    {
+        let state = unsafe { &mut *ptr };
+        let vk = message.wParam.0 as u16;
+        match vk {
+            vk if vk == VK_ESCAPE.0 => {
+                state.queue_edit(EditOp::End { commit: false });
+                state.process_edit_ops();
+                return true;
+            }
+            vk if vk == VK_RETURN.0 && !multiline => {
+                state.queue_edit(EditOp::End { commit: true });
+                state.process_edit_ops();
+                return true;
+            }
+            vk if vk == VK_TAB.0 => {
+                state.queue_edit(EditOp::End { commit: true });
+                state.process_edit_ops();
+                // Hand focus navigation back to the application.
+                state.dispatch(Event::Key(KeyEvent {
+                    code: KeyCode::Tab,
+                    vk,
+                    ctrl: key_down(VK_CONTROL.0 as i32),
+                    shift: key_down(VK_SHIFT.0 as i32),
+                    alt: key_down(VK_MENU.0 as i32),
+                    repeat: (message.lParam.0 & (1isize << 30)) != 0,
+                }));
+                return true;
+            }
+            _ => {}
+        }
+    }
+    unsafe {
+        let _ = TranslateMessage(message);
+        DispatchMessageW(message);
+    }
+    // A callback that hid/minimized/moved its window made the shell send the
+    // notification synchronously, while the host was taken; deliver it now
+    // that the callback has returned. A drag requested from a callback starts
+    // here, outside the host borrow.
+    if let Some(ptr) = state_ptr_for_message(shared, message.hwnd) {
+        let state = unsafe { &mut *ptr };
+        state.flush_lifecycle();
+        state.run_pending_drag();
+    }
+    true
+}
+
+/// Open any deferred modal dialog queued by a Host callback. Runs between
+/// messages, outside every Host borrow.
+fn run_pending_modals(shared: &Rc<RefCell<LoopShared>>) {
+    let live: Vec<isize> = shared.borrow().windows.clone();
+    for raw in live {
+        if !shared.borrow().windows.contains(&raw) {
+            continue;
+        }
+        let hwnd = HWND(raw as *mut c_void);
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+        if ptr.is_null() {
+            continue;
+        }
+        let has_pending = unsafe { !(&*ptr).pending_modal.is_empty() };
+        if has_pending {
+            unsafe { &mut *ptr }.run_pending_modal(shared);
+        }
+    }
+}
+
+/// Nested message pump for a same-thread framework modal window. Returns the
+/// `WM_QUIT` code if the outer loop was asked to quit while the modal was up;
+/// the caller re-posts it after restoring the owner.
+fn run_modal_loop(shared: &Rc<RefCell<LoopShared>>, dialog: HWND) -> Option<i32> {
+    let key = dialog.0 as isize;
+    let mut message = MSG::default();
+    loop {
+        if !shared.borrow().windows.contains(&key) {
+            return None;
+        }
+        if !pump_one_message(shared, &mut message) {
+            return Some(message.wParam.0 as i32);
+        }
+        run_pending_modals(shared);
+    }
+}
+
+/// Resolve the `WindowState` of the top-level crate window that owns `hwnd`
+/// (walking up from a native child control). Returns `None` for windows that
+/// do not belong to an [`EventLoop`] (menus, tooltips, foreign windows).
+fn state_ptr_for_message(
+    shared: &Rc<RefCell<LoopShared>>,
+    hwnd: HWND,
+) -> Option<*mut WindowState> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root.0.is_null() {
+        return None;
+    }
+    let raw = root.0 as isize;
+    if !shared.borrow().windows.contains(&raw) {
+        return None;
+    }
+    let ptr = unsafe { GetWindowLongPtrW(root, GWLP_USERDATA) } as *mut WindowState;
+    (!ptr.is_null()).then_some(ptr)
 }
 
 /// Operations available from inside `Host` callbacks.
@@ -4504,6 +5145,136 @@ impl WindowHandle<'_> {
         self.state.set_timer(interval);
     }
 
+    /// Install (or replace) a named timer. `Host::timer_event(id, ..)` runs
+    /// on the UI thread when it fires; `repeat` keeps it armed, otherwise it
+    /// is removed after one fire. Ids are separate from the animation timer
+    /// and from framework-internal timers.
+    pub fn set_timer(&mut self, id: u32, interval: Duration, repeat: bool) {
+        self.state.set_named_timer(id, interval, repeat);
+    }
+
+    /// Cancel a named timer installed with [`WindowHandle::set_timer`].
+    pub fn clear_timer(&mut self, id: u32) {
+        self.state.clear_named_timer(id);
+    }
+
+    /// A thread-safe handle that wakes this window's UI thread and runs
+    /// [`Host::wake`]. Store it in worker threads (overlay, IPC, media
+    /// services) instead of posting an application message by hand.
+    pub fn waker(&self) -> WindowWaker {
+        WindowWaker {
+            hwnd: self.hwnd.0 as isize,
+        }
+    }
+
+    /// Toggle borderless fullscreen on the monitor that contains the window,
+    /// remembering the windowed style and placement. Leaving fullscreen
+    /// restores them (including a maximized window).
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        if fullscreen == self.state.fullscreen.is_some() {
+            return;
+        }
+        let hwnd = self.hwnd;
+        if fullscreen {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let _ = unsafe { GetWindowPlacement(hwnd, &mut placement) };
+            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+            unsafe {
+                let _ = SetWindowLongPtrW(
+                    hwnd,
+                    GWL_STYLE,
+                    (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN).0 as isize,
+                );
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        info.rcMonitor.left,
+                        info.rcMonitor.top,
+                        info.rcMonitor.right - info.rcMonitor.left,
+                        info.rcMonitor.bottom - info.rcMonitor.top,
+                        SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            self.state.fullscreen = Some(FullscreenState { style, placement });
+        } else {
+            let Some(saved) = self.state.fullscreen.take() else {
+                return;
+            };
+            let normal = saved.placement.rcNormalPosition;
+            let maximized = saved.placement.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+            unsafe {
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, saved.style);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    normal.left,
+                    normal.top,
+                    (normal.right - normal.left).max(1),
+                    (normal.bottom - normal.top).max(1),
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                );
+            }
+            if maximized {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                }
+            }
+        }
+        self.state.refresh_visibility();
+        self.state.invalidate_all();
+    }
+
+    /// Whether the window is in borderless fullscreen (`set_fullscreen`).
+    pub fn is_fullscreen(&self) -> bool {
+        self.state.fullscreen.is_some()
+    }
+
+    /// Effective DPI multiplier (`WindowBuilder::ui_scale`).
+    pub fn ui_scale(&self) -> f32 {
+        self.state.ui_scale
+    }
+
+    /// Change the effective DPI multiplier at runtime. Recomputes the client
+    /// size, drops cached fonts and schedules `Host::dpi_changed` and
+    /// `Host::resize` after the current callback returns.
+    pub fn set_ui_scale(&mut self, scale: f32) {
+        if !scale.is_finite() {
+            return;
+        }
+        let scale = scale.clamp(0.5, 4.0);
+        if (self.state.ui_scale - scale).abs() < 0.0001 {
+            return;
+        }
+        self.state.ui_scale = scale;
+        let hwnd = self.hwnd;
+        let dpi = normalize_dpi(unsafe { GetDpiForWindow(hwnd) }) * scale;
+        self.state.dpi = dpi;
+        let mut client = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut client) };
+        self.state.size = client_size(client, dpi);
+        self.state.painter.set_caret_width(system_caret_width(self.state.scale()));
+        self.state.gdi.clear_fonts();
+        self.state.release_bar_font();
+        unsafe {
+            let _ = DrawMenuBar(hwnd);
+        }
+        self.state.invalidate_all();
+        self.state.update_tooltip(None);
+        self.state.pending_dpi = true;
+        self.state.pending_resize = true;
+        self.state.flush_lifecycle();
+    }
+
     /// Request a cursor shape for the client area.
     pub fn set_cursor(&mut self, cursor: Cursor) {
         if self.state.cursor == cursor {
@@ -4513,6 +5284,28 @@ impl WindowHandle<'_> {
         unsafe {
             SetCursor(Some(cursor_handle(cursor)));
         }
+    }
+
+    /// Install an application-level tooltip target (for hosts that still draw
+    /// pages outside `Ui`). The host owns the dwell, auto-hide and popup.
+    pub fn set_application_tooltip(
+        &mut self,
+        text: &str,
+        widget: Rect,
+        item: Option<usize>,
+        pointer: Point,
+    ) {
+        self.state.update_tooltip(Some(TooltipRequest {
+            text,
+            widget,
+            item,
+            anchor: TooltipAnchor::Pointer(pointer),
+        }));
+    }
+
+    /// Clear the application-level tooltip target.
+    pub fn clear_application_tooltip(&mut self) {
+        self.state.update_tooltip(None);
     }
 
     /// Whether a tooltip popup is currently shown (diagnostics / self-test).
@@ -5175,10 +5968,24 @@ impl WindowHandle<'_> {
         self.state.painter.palette()
     }
 
-    /// Exit the message loop with `code`; the window is destroyed afterwards.
+    /// Exit the event loop with `code`; all windows on the loop are destroyed
+    /// afterwards.
     pub fn quit(&mut self, code: i32) {
         self.state.quit_code = code;
+        self.state.loop_shared.borrow_mut().quit_code = code;
         unsafe { PostQuitMessage(code) };
+    }
+
+    /// Create another top-level window on the same UI thread's event loop
+    /// from inside a callback (for a secondary window such as an editor or a
+    /// lyrics window). The new window runs its own `Host::started` and joins
+    /// the same message loop.
+    pub fn create_window(
+        &mut self,
+        builder: WindowBuilder,
+    ) -> crate::platform::RunResult<()> {
+        let shared = self.state.loop_shared.clone();
+        builder.build(&shared).map(|_| ())
     }
 }
 
@@ -5194,6 +6001,10 @@ impl UiHost for WindowHandle<'_> {
 
     fn move_edit(&mut self, rect: Rect) {
         self.state.queue_edit(EditOp::Move(rect));
+    }
+
+    fn set_edit_clip(&mut self, clip: Option<Rect>) {
+        self.state.queue_edit(EditOp::Clip(clip));
     }
 
     fn editing_id(&self) -> Option<WidgetId> {
@@ -5314,6 +6125,12 @@ unsafe extern "system" fn window_proc(
         return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
     let state = unsafe { &mut *ptr };
+    if let Some(result) = state
+        .call_host(|host, window| host.message_hook(message, wparam.0, lparam.0, window))
+        .flatten()
+    {
+        return LRESULT(result);
+    }
     if state.taskbar_created != 0 && message == state.taskbar_created {
         // The shell (Explorer) restarted and forgot every tray icon.
         state.readd_trays();
@@ -5353,6 +6170,11 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(state.gdi.area_brush(pal.search_bg).0 as isize)
         }
+        WM_APP_WAKE => {
+            state.dispatch_wake();
+            LRESULT(0)
+        }
+        WM_APP_RUN_MODAL => LRESULT(0),
         WM_COMMAND => {
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             let child = HWND(lparam.0 as *mut c_void);
@@ -5485,7 +6307,7 @@ unsafe extern "system" fn window_proc(
         WM_SIZE => {
             let mut client = RECT::default();
             let _ = unsafe { GetClientRect(hwnd, &mut client) };
-            let dpi = normalize_dpi(unsafe { GetDpiForWindow(hwnd) });
+            let dpi = normalize_dpi(unsafe { GetDpiForWindow(hwnd) }) * state.ui_scale;
             state.dpi = dpi;
             state.size = client_size(client, dpi);
             if std::env::var_os("BAMBOO_UI_DEBUG").is_some() {
@@ -5527,7 +6349,7 @@ unsafe extern "system" fn window_proc(
                     )
                 };
             }
-            state.dpi = normalize_dpi(unsafe { GetDpiForWindow(hwnd) });
+            state.dpi = normalize_dpi(unsafe { GetDpiForWindow(hwnd) }) * state.ui_scale;
             state.painter.set_caret_width(system_caret_width(state.scale()));
             state.gdi.clear_fonts();
             // The bar's cached menu font is DPI-specific; rebuild it and
@@ -5645,6 +6467,7 @@ unsafe extern "system" fn window_proc(
                 TOOLTIP_ANIM_TIMER => state.animate_tooltip(),
                 CARET_TIMER => state.blink_caret(),
                 LONG_PRESS_TIMER => state.fire_long_press(),
+                id if id >= NAMED_TIMER_ID_BASE => state.dispatch_named_timer(id),
                 _ => state.dispatch_timer(),
             }
             LRESULT(0)
@@ -6103,7 +6926,19 @@ unsafe extern "system" fn window_proc(
         WM_DESTROY => {
             state.started = false;
             state.dispatch_destroying();
-            unsafe { PostQuitMessage(state.quit_code) };
+            let hwnd_key = hwnd.0 as isize;
+            let quit = {
+                let mut shared = state.loop_shared.borrow_mut();
+                shared.windows.retain(|window| *window != hwnd_key);
+                if shared.windows.is_empty() && !shared.exiting {
+                    Some(shared.quit_code)
+                } else {
+                    None
+                }
+            };
+            if let Some(code) = quit {
+                unsafe { PostQuitMessage(code) };
+            }
             LRESULT(0)
         }
         WM_NCDESTROY => {
@@ -6114,6 +6949,9 @@ unsafe extern "system" fn window_proc(
                     let mut state = Box::from_raw(ptr);
                     if let Some(host) = state.host.as_mut() {
                         host.destroy();
+                    }
+                    if let Some((icon, true)) = state.window_icon.take() {
+                        let _ = DestroyIcon(icon);
                     }
                     state.release_bar_font();
                     state.shutdown_edits();
@@ -6142,7 +6980,12 @@ unsafe extern "system" fn window_proc(
             state.invalidate_all_force();
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        _ => {
+            if let Some(result) = state.dispatch_raw_message(message, wparam.0, lparam.0) {
+                return LRESULT(result);
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
     }
 }
 
@@ -6277,6 +7120,60 @@ fn edit_child_rect(rect: Rect, multiline: bool, scale: f32, font: HFONT) -> Rect
         return inner;
     }
     Rect::new(inner.left, inner.top + pad, inner.right, inner.bottom - pad)
+}
+
+/// Clip the native editor child window to the part of `session.child` that
+/// falls inside `session.clip` (all in client DIPs), using a window region.
+fn apply_edit_clip_region(session: &EditSession) {
+    let scale = session.dpi / 96.0;
+    let child_px = session.child.to_px(scale);
+    let Some(clip) = session.clip else {
+        unsafe {
+            let _ = SetWindowRgn(session.hwnd, None, false);
+        }
+        return;
+    };
+    let clipped = if clip.is_empty() {
+        None
+    } else {
+        clip.to_px(scale).intersect(child_px)
+    };
+    let Some(clipped) = clipped else {
+        let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        if region.0.is_null() {
+            return;
+        }
+        let ok = unsafe { SetWindowRgn(session.hwnd, Some(region), false) };
+        if ok == 0 {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(region.0));
+            }
+        }
+        return;
+    };
+    if clipped == child_px {
+        unsafe {
+            let _ = SetWindowRgn(session.hwnd, None, false);
+        }
+        return;
+    }
+    let region = unsafe {
+        CreateRectRgn(
+            clipped.left - child_px.left,
+            clipped.top - child_px.top,
+            clipped.right - child_px.left,
+            clipped.bottom - child_px.top,
+        )
+    };
+    if region.0.is_null() {
+        return;
+    }
+    let ok = unsafe { SetWindowRgn(session.hwnd, Some(region), false) };
+    if ok == 0 {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(region.0));
+        }
+    }
 }
 
 /// Forward a click that landed in the field's padding to the editor child.

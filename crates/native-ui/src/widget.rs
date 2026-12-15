@@ -419,6 +419,15 @@ pub struct Row {
     pub trailing: String,
     pub current: bool,
     pub disabled: bool,
+    /// Leading cover thumbnail id (registered with `Ui::set_image`).
+    pub cover: Option<crate::backend::ImageId>,
+    /// Leading glyph text (an icon-font run) when no cover is set.
+    pub glyph: Option<String>,
+    /// Small trailing badge (quality, status, count) before the trailing text.
+    pub badge: Option<String>,
+    /// Section header row: painted as a muted label, skipped by selection,
+    /// activation and reordering.
+    pub header: bool,
 }
 
 impl Row {
@@ -449,6 +458,30 @@ impl Row {
         self
     }
 
+    /// Leading cover thumbnail drawn before the title.
+    pub fn cover(mut self, id: crate::backend::ImageId) -> Self {
+        self.cover = Some(id);
+        self
+    }
+
+    /// Leading icon glyph (drawn in the theme's icon face).
+    pub fn glyph(mut self, glyph: impl Into<String>) -> Self {
+        self.glyph = Some(glyph.into());
+        self
+    }
+
+    /// Small badge before the trailing text (e.g. quality or status).
+    pub fn badge(mut self, badge: impl Into<String>) -> Self {
+        self.badge = Some(badge.into());
+        self
+    }
+
+    /// Section header row: muted label, not selectable or activatable.
+    pub fn header(mut self) -> Self {
+        self.header = true;
+        self
+    }
+
     /// Build a row from a skin child element (`<item>`/`<track>`), or `None`
     /// when the required `title` is missing. The caller validates first.
     pub(crate) fn from_skin(element: &crate::skin::SkinElement) -> Option<Self> {
@@ -458,6 +491,10 @@ impl Row {
             trailing: element.attr("trailing").unwrap_or("").to_string(),
             current: element.attr_bool("current").unwrap_or(false),
             disabled: element.attr_bool("disabled").unwrap_or(false),
+            cover: None,
+            glyph: None,
+            badge: None,
+            header: false,
         })
     }
 
@@ -472,6 +509,96 @@ impl Row {
             && element.attr_bool_ok("current")
             && element.attr_bool_ok("disabled")
     }
+}
+
+/// Paint a row's leading cover/glyph, trailing text and badge; returns the
+/// `(left, right)` text bounds left for the title/subtitle.
+pub(crate) fn paint_row_decor(
+    ctx: &mut WidgetPaint<'_>,
+    row: &Row,
+    row_rect: Rect,
+    text_color: crate::Color,
+    muted: crate::Color,
+) -> (f32, f32) {
+    let pal = ctx.palette;
+    let mut text_left = row_rect.left + 12.0;
+    let mut text_right = row_rect.right - 12.0;
+    if let Some(cover) = row.cover {
+        let size = (row_rect.height() - 8.0).clamp(16.0, 48.0);
+        let cover_rect = Rect::new(
+            text_left,
+            row_rect.center().y - size / 2.0,
+            text_left + size,
+            row_rect.center().y + size / 2.0,
+        );
+        if !ctx.image_round(cover_rect, 4.0, true, cover) {
+            ctx.canvas.fill_round_rect(cover_rect, 4.0, pal.cover);
+            ctx.text(
+                cover_rect,
+                "\u{266B}",
+                TextStyleRole::Body,
+                crate::backend::TextAlign::Center,
+                pal.muted,
+            );
+        }
+        text_left = cover_rect.right + 10.0;
+    } else if let Some(glyph) = row.glyph.as_deref() {
+        let size = 28.0_f32.min(row_rect.height());
+        let glyph_rect = Rect::new(
+            text_left,
+            row_rect.center().y - size / 2.0,
+            text_left + size,
+            row_rect.center().y + size / 2.0,
+        );
+        ctx.text(
+            glyph_rect,
+            glyph,
+            TextStyleRole::Glyph,
+            crate::backend::TextAlign::Center,
+            text_color,
+        );
+        text_left = glyph_rect.right + 6.0;
+    }
+    if !row.trailing.is_empty() {
+        let trailing = Rect::new(
+            row_rect.right - 76.0,
+            row_rect.top,
+            row_rect.right - 12.0,
+            row_rect.bottom,
+        );
+        ctx.text_overflow(
+            trailing,
+            &row.trailing,
+            TextStyleRole::Small,
+            crate::backend::TextAlign::Right,
+            muted,
+            crate::backend::TextOverflow::Ellipsis,
+        );
+        text_right = (trailing.left - 6.0).max(text_left);
+    }
+    if let Some(badge) = row.badge.as_deref() {
+        let width = ctx.measure_text(badge, TextStyleRole::Small).width + 12.0;
+        let left = (text_right - width).max(text_left);
+        let badge_rect = Rect::new(
+            left,
+            row_rect.center().y - 9.0,
+            left + width,
+            row_rect.center().y + 9.0,
+        );
+        if badge_rect.width() > 1.0 {
+            ctx.canvas.fill_round_rect(badge_rect, 4.0, pal.button_active);
+            ctx.text_overflow(
+                badge_rect.inset(3.0, 0.0),
+                badge,
+                TextStyleRole::Small,
+                crate::backend::TextAlign::Center,
+                pal.text,
+                crate::backend::TextOverflow::Ellipsis,
+            );
+            text_right = (badge_rect.left - 6.0).max(text_left);
+        }
+    }
+    (text_left, text_right)
 }
 
 /// A retained control. `M` is the application message type.

@@ -241,6 +241,55 @@ fn main() -> windows::core::Result<()> {
 }
 ```
 
+## Windows host extensions
+
+These APIs are available on the Windows host (`bamboo_native_ui::EventLoop`,
+`WindowWaker`, and the extra `Host`/`WindowHandle` methods):
+
+```rust
+// One UI thread hosts several top-level windows; each has its own Host and Ui.
+let mut event_loop = EventLoop::new();
+event_loop.create(WindowBuilder::new(main_host).title("Main").ui_scale(1.25))?;
+event_loop.run()?;
+
+// Inside a callback:
+window.create_window(WindowBuilder::new(editor_host).owner(window.hwnd()))?;
+window.set_timer(7, Duration::from_millis(220), false); // -> Host::timer_event(7, ..)
+window.clear_timer(7);
+let waker: WindowWaker = window.waker(); // Send + Copy; call from worker threads
+waker.wake();                           // -> Host::wake(..)
+
+// Raw GDI escape hatch during a staged migration (GDI renderer only):
+if let Some(hdc) = ctx.canvas.raw_gdi_dc() {
+    legacy_painter.paint_into(HDC(hdc as _), ctx.dirty);
+}
+```
+
+- **`EventLoop`**: the thread-level message pump. `EventLoop::run` returns when
+  `WindowHandle::quit(code)` is called or the last window is destroyed, then
+  destroys any remaining windows. `WindowBuilder::run()` remains the
+  single-window convenience wrapper.
+- **Window options** (`WindowBuilder`): `resizable`, `maximizable`,
+  `minimizable`, `always_on_top`, `no_activate`, `tool_window`, `app_window`,
+  `capture_exclusion`, and `ui_scale` (effective DPI multiplier). Owned dialog
+  windows default to non-resizable/non-minimizable; normal windows default to
+  all three enabled. `WindowHandle::set_fullscreen(bool)` toggles borderless
+  fullscreen on the current monitor and restores the windowed placement/style;
+  `WindowHandle::set_ui_scale(f32)` changes the multiplier at runtime and
+  schedules `dpi_changed` + `resize` after the callback returns.
+- **`Host` additions**: `timer_event(id, window)` for named timers, `wake(window)`
+  for `WindowWaker`, `raw_message(message, wparam, lparam, window)` for messages
+  the framework does not handle (child-window notifications, custom `WM_APP`
+  messages), and `message_hook(message, wparam, lparam, window)` called at the
+  very top of the window procedure for every message. Return `Some(result)` to
+  consume a message. `message_hook` is the staged-migration escape hatch for
+  hosting a legacy window procedure; `WindowBuilder::start_visible(false)` and
+  `system_drop_target(false)` support that hybrid (restore placement before
+  showing; keep an application-installed `IDropTarget`).
+- **Scrolling native editors**: `UiHost::set_edit_clip(Option<Rect>)` keeps an
+  open native `EDIT` child aligned with its scrolling widget and clipped to
+  the scroll viewport (an empty region when scrolled out).
+
 ## Notes and limits
 
 - `Host`, `PaintCtx`, `WindowBuilder`, `WindowHandle`, `CloseReason` and
@@ -268,3 +317,20 @@ fn main() -> windows::core::Result<()> {
 - [Tray icons and notifications](./tray-and-notifications.md)
 - [Button](../widgets/controls/button.md)
 - [First window quickstart](../quickstart/03-first-window.md)
+
+## Deferred modal dialogs and window icon
+
+`WindowHandle::show_dialog` (and `show_color_window`) never run a modal loop
+inside the calling `Host` callback. A modal request is queued, the event pump
+opens it after the callback returns, disables the owner, runs the modal
+(native dialogs use their own OS loop; the framework-painted `ColorWindow` is
+created on the same `EventLoop` with a nested message pump) and finally
+delivers `Host::dialog_finished(id, result, window)`. The nested pump skips
+delivering the queued result to the owner until the dialog closes, so the host
+is never re-entered while borrowed. `Dialog::parallel()` keeps the previous
+worker-thread path for non-modal pickers.
+
+`WindowBuilder::icon_file("app.ico")` and `icon_resource(1)` set the window
+icon (title bar, taskbar, Alt+Tab); `WindowBuilder::start_visible(false)`
+leaves the window hidden so `Host::started` can restore placement before the
+first show.

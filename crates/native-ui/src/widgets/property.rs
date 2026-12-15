@@ -69,17 +69,57 @@ pub enum PropertyKind {
     Check { on: String, off: String },
     /// Star rating; the value is the star count (`0..=stars`).
     Rating { stars: u8 },
+    /// Stepper: `[−] value [+]` in the value cell. Clicking the arrows or
+    /// pressing Left/Right on the cursor row adjusts by `step`; clicking the
+    /// value opens the inline numeric editor.
+    Step {
+        min: f64,
+        max: f64,
+        step: f64,
+        decimals: usize,
+    },
+    /// Segmented buttons drawn inline in the value cell. The value is the
+    /// selected option's text.
+    Segments(Vec<String>),
+    /// Color swatch + value text. Activating emits `on_activate`; the
+    /// application picks a color and writes the value back.
+    Color,
+    /// Action button (`value` is its label). Activating emits `on_activate`.
+    /// With `reset: Some(label)` a trailing restore-default chip emits
+    /// `on_reset`.
+    Action { reset: Option<String> },
+    /// Shortcut field. Activating emits `on_activate` so the application can
+    /// start recording a key or gamepad chord.
+    Shortcut,
 }
 
 impl PropertyKind {
     /// Whether the grid itself edits this row (a read-only kind is inspected
     /// through `on_activate`).
     pub fn is_editable(&self) -> bool {
-        !matches!(self, PropertyKind::ReadOnly)
+        !matches!(
+            self,
+            PropertyKind::ReadOnly
+                | PropertyKind::Color
+                | PropertyKind::Action { .. }
+                | PropertyKind::Shortcut
+        )
+    }
+
+    /// A row whose activation emits `on_activate` instead of editing a value
+    /// inside the grid.
+    fn is_actionable(&self) -> bool {
+        matches!(
+            self,
+            PropertyKind::Color | PropertyKind::Action { .. } | PropertyKind::Shortcut
+        )
     }
 
     fn is_text(&self) -> bool {
-        matches!(self, PropertyKind::Text | PropertyKind::Number { .. })
+        matches!(
+            self,
+            PropertyKind::Text | PropertyKind::Number { .. } | PropertyKind::Step { .. }
+        )
     }
 
     fn choice_value(&self, value: &str) -> Option<usize> {
@@ -114,6 +154,9 @@ impl PropertyKind {
         match self {
             PropertyKind::Text => Some(draft.to_string()),
             PropertyKind::Number {
+                min, max, decimals, ..
+            }
+            | PropertyKind::Step {
                 min, max, decimals, ..
             } => {
                 let value = draft.trim().parse::<f64>().ok()?.clamp(*min, *max);
@@ -205,6 +248,54 @@ impl PropertyRow {
         self.kind = PropertyKind::Rating {
             stars: stars.clamp(1, 10),
         };
+        self
+    }
+
+    /// Stepper row: `[−] value [+]` with range, step and decimal places.
+    pub fn step(mut self, min: f64, max: f64, step: f64, decimals: usize) -> Self {
+        self.kind = PropertyKind::Step {
+            min: min.min(max),
+            max: min.max(max),
+            step: step.abs().max(f64::EPSILON),
+            decimals,
+        };
+        self
+    }
+
+    /// Inline segmented choice (2–5 options).
+    pub fn segments<I, S>(mut self, options: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.kind = PropertyKind::Segments(options.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Color swatch row; activation reaches `on_activate`.
+    pub fn color(mut self) -> Self {
+        self.kind = PropertyKind::Color;
+        self
+    }
+
+    /// Button row (`value` is the button label); activation reaches
+    /// `on_activate`.
+    pub fn action(mut self) -> Self {
+        self.kind = PropertyKind::Action { reset: None };
+        self
+    }
+
+    /// Button row with a trailing restore-default chip labelled `reset`.
+    pub fn action_reset(mut self, reset: impl Into<String>) -> Self {
+        self.kind = PropertyKind::Action {
+            reset: Some(reset.into()),
+        };
+        self
+    }
+
+    /// Shortcut field row; activation reaches `on_activate`.
+    pub fn shortcut(mut self) -> Self {
+        self.kind = PropertyKind::Shortcut;
         self
     }
 
@@ -477,6 +568,21 @@ const CELL_PADDING: f32 = 10.0;
 const FIELD_INSET: f32 = 3.0;
 /// Width reserved at the right of a choice field for its chevron.
 const CHOICE_ARROW_ROOM: f32 = 18.0;
+/// Width of the `−`/`+` hit zones on a `Step` row.
+const STEP_BUTTON_WIDTH: f32 = 28.0;
+/// Width of the restore-default chip on an `action_reset` row.
+const ACTION_RESET_WIDTH: f32 = 64.0;
+
+fn parse_hex_color(text: &str) -> Option<crate::Color> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() < 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(crate::Color::new(r, g, b))
+}
 
 pub struct PropertyGrid<M> {
     id: WidgetId,
@@ -508,6 +614,7 @@ pub struct PropertyGrid<M> {
     read_only_props: bool,
     on_select: Option<Box<dyn Fn(&str) -> M>>,
     on_activate: Option<Box<dyn Fn(&str, &str) -> M>>,
+    on_reset: Option<Box<dyn Fn(&str) -> M>>,
     on_change: Option<Box<dyn Fn(&str, &str) -> M>>,
 }
 
@@ -538,6 +645,7 @@ impl<M> PropertyGrid<M> {
             read_only_props: false,
             on_select: None,
             on_activate: None,
+            on_reset: None,
             on_change: None,
         }
     }
@@ -605,10 +713,16 @@ impl<M> PropertyGrid<M> {
     }
 
     /// The grid committed an edit. The value is already updated; the
-    /// application persists it. Fires for text/number commits, choice picks,
-    /// check box toggles and rating changes.
+    /// application persists it. Fires for text/number/step commits, choice
+    /// and segment picks, check box toggles and rating changes.
     pub fn on_change(mut self, handler: impl Fn(&str, &str) -> M + 'static) -> Self {
         self.on_change = Some(Box::new(handler));
+        self
+    }
+
+    /// The trailing restore-default chip on an `action_reset` row was clicked.
+    pub fn on_reset(mut self, handler: impl Fn(&str) -> M + 'static) -> Self {
+        self.on_reset = Some(Box::new(handler));
         self
     }
 
@@ -1114,7 +1228,7 @@ impl<M> PropertyGrid<M> {
     fn editable_value_at(&self, pos: Point) -> Option<usize> {
         let index = self.row_entry_at(pos)?;
         let row = self.entry_row(self.entries.get(index)?)?;
-        if !row.is_editable() || self.row_locked(row) {
+        if !(row.is_editable() || row.kind.is_actionable()) || self.row_locked(row) {
             return None;
         }
         let rect = self.entry_rect(index)?;
@@ -1195,6 +1309,62 @@ impl<M> PropertyGrid<M> {
 
     fn change_message(&self, key: &str, value: &str) -> Option<M> {
         self.on_change.as_ref().map(|handler| handler(key, value))
+    }
+
+    /// Activation message for the row at `index` (read-only / color / action /
+    /// shortcut rows).
+    fn activate_row(&self, index: usize) -> Option<M> {
+        let row = self.entry_row(self.entries.get(index)?)?;
+        self.on_activate
+            .as_ref()
+            .map(|handler| handler(&row.key, &row.value))
+    }
+
+    /// Step a `Step` row by `delta` steps (keyboard / arrow click).
+    fn step_row(&mut self, index: usize, delta: i32) -> Option<M> {
+        let row = self.entry_row(self.entries.get(index)?)?;
+        let PropertyKind::Step {
+            min,
+            max,
+            step,
+            decimals,
+        } = row.kind
+        else {
+            return None;
+        };
+        let current = row
+            .value
+            .trim()
+            .parse::<f64>()
+            .unwrap_or(min)
+            .clamp(min, max);
+        let next = (current + step * delta as f64).clamp(min, max);
+        let next = if (next - current).abs() < f64::EPSILON {
+            return None;
+        } else {
+            next
+        };
+        let text = if decimals == 0 {
+            format!("{}", next.round() as i64)
+        } else {
+            format!("{next:.decimals$}", decimals = decimals)
+        };
+        self.commit_value(index, text)
+    }
+
+    /// Cycle a `Segments` row by `delta` options.
+    fn cycle_segment(&mut self, index: usize, delta: i32) -> Option<M> {
+        let row = self.entry_row(self.entries.get(index)?)?;
+        let PropertyKind::Segments(options) = &row.kind else {
+            return None;
+        };
+        if options.is_empty() {
+            return None;
+        }
+        let current = options.iter().position(|option| option == &row.value).unwrap_or(0) as i32;
+        let next = (current + delta).rem_euclid(options.len() as i32) as usize;
+        let value = options[next].clone();
+        self.commit_value(index, value)
     }
 
     /// Apply a new value to row `index` and build the `on_change` message.
@@ -1374,12 +1544,20 @@ impl<M> PropertyGrid<M> {
             return;
         }
         if key.code == KeyCode::Up || key.code == KeyCode::Down {
-            let Some(PropertyKind::Number {
-                min,
-                max,
-                step,
-                decimals,
-            }) = kind
+            let Some(
+                PropertyKind::Number {
+                    min,
+                    max,
+                    step,
+                    decimals,
+                }
+                | PropertyKind::Step {
+                    min,
+                    max,
+                    step,
+                    decimals,
+                },
+            ) = kind
             else {
                 self.field.get_mut().key(key);
                 return;
@@ -1472,7 +1650,9 @@ impl<M> PropertyGrid<M> {
         }
         match row.kind.clone() {
             PropertyKind::ReadOnly => self.activate_read_only(),
-            PropertyKind::Text | PropertyKind::Number { .. } => {
+            PropertyKind::Text
+            | PropertyKind::Number { .. }
+            | PropertyKind::Step { .. } => {
                 self.begin_draft(index);
                 None
             }
@@ -1480,10 +1660,14 @@ impl<M> PropertyGrid<M> {
                 self.open_dropdown(index);
                 None
             }
+            PropertyKind::Segments(_) => self.cycle_segment(index, 1),
             PropertyKind::Check { .. } => self.toggle_check(index),
             PropertyKind::Rating { .. } => {
                 let next = row.kind.next_rating(&row.value)?;
                 self.commit_value(index, next)
+            }
+            PropertyKind::Color | PropertyKind::Action { .. } | PropertyKind::Shortcut => {
+                self.activate_row(index)
             }
         }
     }
@@ -1513,12 +1697,78 @@ impl<M> PropertyGrid<M> {
                 let opened = self.begin_draft_at(index, Some(pos));
                 (None, opened)
             }
+            PropertyKind::Step { .. } => {
+                let field = self.value_area(self.entry_rect(index).unwrap_or(self.rect));
+                if pos.x < field.left + STEP_BUTTON_WIDTH {
+                    (self.step_row(index, -1), false)
+                } else if pos.x > field.right - STEP_BUTTON_WIDTH {
+                    (self.step_row(index, 1), false)
+                } else if self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.entry == index)
+                {
+                    (None, false)
+                } else {
+                    let opened = self.begin_draft_at(index, Some(pos));
+                    (None, opened)
+                }
+            }
+            PropertyKind::Segments(options) => {
+                let field = self.value_area(self.entry_rect(index).unwrap_or(self.rect));
+                if options.is_empty() || field.width() <= 0.0 {
+                    (None, false)
+                } else {
+                    let cell = field.width() / options.len() as f32;
+                    let picked = (((pos.x - field.left) / cell).floor().max(0.0) as usize)
+                        .min(options.len() - 1);
+                    (self.commit_value(index, options[picked].clone()), false)
+                }
+            }
             PropertyKind::Choice(_) => {
                 let opened = self.open_dropdown(index);
                 (None, opened)
             }
             PropertyKind::Check { .. } => (self.toggle_check(index), false),
             PropertyKind::Rating { .. } => (self.set_rating_at(index, pos), false),
+            PropertyKind::Action { reset: Some(chip) } => {
+                let field = self.value_area(self.entry_rect(index).unwrap_or(self.rect));
+                let chip_rect = Rect::new(
+                    (field.right - ACTION_RESET_WIDTH).max(field.left),
+                    field.top,
+                    field.right,
+                    field.bottom,
+                );
+                if chip_rect.contains_point(pos) && !chip.is_empty() {
+                    let key = self
+                        .entries
+                        .get(index)
+                        .and_then(|entry| self.entry_row(entry))
+                        .map(|row| row.key.clone())
+                        .unwrap_or_default();
+                    (
+                        self.on_reset
+                            .as_ref()
+                            .map(|handler| handler(&key))
+                            .or_else(|| self.activate_row(index)),
+                        false,
+                    )
+                } else if field.contains_point(pos) {
+                    (self.activate_row(index), false)
+                } else {
+                    (None, false)
+                }
+            }
+            PropertyKind::Action { .. }
+            | PropertyKind::Color
+            | PropertyKind::Shortcut => {
+                let field = self.value_area(self.entry_rect(index).unwrap_or(self.rect));
+                if field.contains_point(pos) {
+                    (self.activate_row(index), false)
+                } else {
+                    (None, false)
+                }
+            }
             PropertyKind::ReadOnly => (None, false),
         }
     }
@@ -1987,14 +2237,24 @@ impl<M: 'static> Widget<M> for PropertyGrid<M> {
                     }
                     KeyCode::Left | KeyCode::Right => {
                         let delta = if key.code == KeyCode::Left { -1 } else { 1 };
-                        let rating = self.selected.is_some_and(|index| {
-                            self.entry_row(&self.entries[index]).is_some_and(|row| {
-                                matches!(row.kind, PropertyKind::Rating { .. })
-                                    && !self.row_locked(row)
+                        let kind = self.selected.and_then(|index| {
+                            self.entry_row(&self.entries[index]).and_then(|row| {
+                                (!self.row_locked(row)).then(|| row.kind.clone())
                             })
                         });
-                        if let Some(index) = self.selected.filter(|_| rating) {
-                            return self.adjust_rating(index, delta);
+                        if let (Some(index), Some(kind)) = (self.selected, kind) {
+                            match kind {
+                                PropertyKind::Rating { .. } => {
+                                    return self.adjust_rating(index, delta);
+                                }
+                                PropertyKind::Step { .. } => {
+                                    return self.step_row(index, delta);
+                                }
+                                PropertyKind::Segments(_) => {
+                                    return self.cycle_segment(index, delta);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     KeyCode::PageUp => {
@@ -2131,9 +2391,14 @@ impl<M: 'static> Widget<M> for PropertyGrid<M> {
             return None;
         }
         let next = match &row.kind {
-            PropertyKind::ReadOnly => return None,
-            PropertyKind::Text | PropertyKind::Number { .. } => row.kind.normalize(text)?,
-            PropertyKind::Choice(options) => {
+            PropertyKind::ReadOnly
+            | PropertyKind::Color
+            | PropertyKind::Action { .. }
+            | PropertyKind::Shortcut => return None,
+            PropertyKind::Text | PropertyKind::Number { .. } | PropertyKind::Step { .. } => {
+                row.kind.normalize(text)?
+            }
+            PropertyKind::Choice(options) | PropertyKind::Segments(options) => {
                 let text = text.trim();
                 options
                     .iter()
@@ -2456,6 +2721,136 @@ impl<M> PropertyGrid<M> {
                         },
                     );
                 }
+            }
+            PropertyKind::Step { .. } => {
+                if !locked {
+                    paint_field(ctx, field, cursor, hovered);
+                }
+                let minus = Rect::new(field.left, field.top, field.left + STEP_BUTTON_WIDTH, field.bottom);
+                let plus = Rect::new(field.right - STEP_BUTTON_WIDTH, field.top, field.right, field.bottom);
+                let value = Rect::new(minus.right, field.top, plus.left, field.bottom);
+                let glyph_color = if locked { pal.text_disabled } else { pal.muted };
+                ctx.text(minus, "\u{2212}", TextStyleRole::Body, TextAlign::Center, glyph_color);
+                ctx.text(plus, "+", TextStyleRole::Body, TextAlign::Center, glyph_color);
+                ctx.text_overflow(
+                    value,
+                    &row.value,
+                    TextStyleRole::Body,
+                    TextAlign::Center,
+                    text_color,
+                    TextOverflow::Ellipsis,
+                );
+            }
+            PropertyKind::Segments(options) => {
+                if options.is_empty() {
+                    return;
+                }
+                let count = options.len() as f32;
+                let cell = field.width() / count;
+                for (option_index, option) in options.iter().enumerate() {
+                    let left = field.left + option_index as f32 * cell;
+                    let cell_rect = Rect::new(left, field.top, left + cell, field.bottom);
+                    let selected = option == &row.value;
+                    if selected {
+                        ctx.canvas.fill_rect(cell_rect, pal.button_active);
+                    } else if hovered && !locked {
+                        ctx.canvas.fill_rect(cell_rect, pal.button_hover);
+                    } else {
+                        ctx.canvas.fill_rect(cell_rect, pal.button_bg);
+                    }
+                    ctx.text_overflow(
+                        cell_rect.inset(4.0, 0.0),
+                        option,
+                        TextStyleRole::Small,
+                        TextAlign::Center,
+                        if locked {
+                            pal.text_disabled
+                        } else if selected {
+                            pal.text
+                        } else {
+                            pal.muted
+                        },
+                        TextOverflow::Ellipsis,
+                    );
+                }
+            }
+            PropertyKind::Color => {
+                if !locked {
+                    paint_field(ctx, field, cursor, hovered);
+                }
+                let swatch_size = (field.height() - 8.0).max(10.0);
+                let swatch = Rect::new(
+                    field.left + 5.0,
+                    field.center().y - swatch_size / 2.0,
+                    field.left + 5.0 + swatch_size,
+                    field.center().y + swatch_size / 2.0,
+                );
+                let color = parse_hex_color(&row.value).unwrap_or(pal.cover);
+                ctx.canvas.fill_round_rect(swatch, 3.0, color);
+                ctx.canvas.stroke_round_rect(swatch, 3.0, 1.0, pal.divider);
+                ctx.text_overflow(
+                    Rect::new(swatch.right + 8.0, field.top, field.right - 6.0, field.bottom),
+                    &row.value,
+                    TextStyleRole::Body,
+                    TextAlign::Left,
+                    text_color,
+                    TextOverflow::Ellipsis,
+                );
+            }
+            PropertyKind::Action { reset } => {
+                let reset_width = if reset.is_some() { ACTION_RESET_WIDTH } else { 0.0 };
+                let button = Rect::new(
+                    field.left,
+                    field.top,
+                    (field.right - reset_width - 6.0).max(field.left),
+                    field.bottom,
+                );
+                if !locked {
+                    ctx.canvas.fill_round_rect(button, 4.0, pal.button_bg);
+                    if cursor || hovered {
+                        ctx.canvas.stroke_round_rect(button, 4.0, 1.0, pal.accent);
+                    }
+                }
+                ctx.text_overflow(
+                    button.inset(8.0, 0.0),
+                    &row.value,
+                    TextStyleRole::Body,
+                    TextAlign::Left,
+                    if locked { pal.text_disabled } else { pal.text },
+                    TextOverflow::Ellipsis,
+                );
+                if let Some(label) = reset {
+                    let chip = Rect::new(
+                        field.right - reset_width,
+                        field.top,
+                        field.right,
+                        field.bottom,
+                    );
+                    if !locked {
+                        ctx.canvas.fill_round_rect(chip, 4.0, pal.button_bg);
+                    }
+                    ctx.text_overflow(
+                        chip.inset(6.0, 0.0),
+                        label,
+                        TextStyleRole::Small,
+                        TextAlign::Center,
+                        if locked { pal.text_disabled } else { pal.muted },
+                        TextOverflow::Ellipsis,
+                    );
+                }
+            }
+            PropertyKind::Shortcut => {
+                if !locked {
+                    paint_field(ctx, field, cursor, hovered);
+                }
+                ctx.text_overflow(
+                    field.inset(6.0, 0.0),
+                    &row.value,
+                    TextStyleRole::Body,
+                    TextAlign::Left,
+                    text_color,
+                    TextOverflow::Ellipsis,
+                );
             }
         }
     }
@@ -3251,5 +3646,74 @@ mod tests {
             &grid,
             &section_of(empty_choice)
         ));
+    }
+
+    #[test]
+    fn settings_row_kinds_edit_and_activate() {
+        let mut grid = PropertyGrid::<String>::new("settings")
+            .sections(vec![
+                PropertySection::new("设置")
+                    .row(PropertyRow::new("音量", "50").step(0.0, 100.0, 10.0, 0))
+                    .row(PropertyRow::new("模式", "标准").segments(["标准", "高品质"]))
+                    .row(PropertyRow::new("颜色", "#7FD3A8").color())
+                    .row(PropertyRow::new("目录", "添加目录").action_reset("恢复默认"))
+                    .row(PropertyRow::new("热键", "Ctrl+Space").shortcut()),
+            ])
+            .on_activate(|key, value| format!("open:{key}={value}"))
+            .on_change(|key, value| format!("change:{key}={value}"))
+            .on_reset(|key| format!("reset:{key}"));
+        grid.set_rect(Rect::from_xywh(0.0, 0.0, 420.0, 260.0));
+
+        // Step row: the right arrow adds one step, the left arrow subtracts.
+        let step = grid.value_rect(0, 0).unwrap();
+        assert_eq!(
+            click(&mut grid, Point::new(step.right - 6.0, step.center().y)),
+            Some("change:音量=60".to_string())
+        );
+        assert_eq!(grid.value("音量"), Some("60"));
+        assert_eq!(
+            click(&mut grid, Point::new(step.left + 6.0, step.center().y)),
+            Some("change:音量=50".to_string())
+        );
+        // Keyboard Left/Right on the selected row also steps.
+        grid.select_key("音量");
+        assert_eq!(
+            grid.input(key(KeyCode::Right)),
+            Some("change:音量=60".to_string())
+        );
+
+        // Segments: clicking the second option selects it.
+        let segments = grid.value_rect(0, 1).unwrap();
+        assert_eq!(
+            click(
+                &mut grid,
+                Point::new(segments.left + segments.width() * 0.75, segments.center().y)
+            ),
+            Some("change:模式=高品质".to_string())
+        );
+
+        // Color / shortcut rows emit on_activate.
+        let color = grid.value_rect(0, 2).unwrap();
+        assert_eq!(
+            click(&mut grid, color.center()),
+            Some("open:颜色=#7FD3A8".to_string())
+        );
+        let shortcut = grid.value_rect(0, 4).unwrap();
+        assert_eq!(
+            click(&mut grid, shortcut.center()),
+            Some("open:热键=Ctrl+Space".to_string())
+        );
+
+        // Action row: the button emits on_activate, the reset chip on_reset.
+        let action = grid.value_rect(0, 3).unwrap();
+        assert_eq!(
+            click(&mut grid, Point::new(action.left + 10.0, action.center().y)),
+            Some("open:目录=添加目录".to_string())
+        );
+        assert_eq!(
+            click(&mut grid, Point::new(action.right - 10.0, action.center().y)),
+            Some("reset:目录".to_string())
+        );
+        paint_blank::<String>(&grid);
     }
 }

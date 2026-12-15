@@ -382,6 +382,14 @@ pub trait Canvas {
     /// DPI value (96 at 100%).
     fn dpi(&self) -> f32;
 
+    /// Raw GDI device context when this canvas paints through GDI (Windows
+    /// only). Lets a migrating host draw legacy GDI content into the same back
+    /// buffer; the caller must save and restore any DC state it changes.
+    /// Backends without raw GDI access return `None`.
+    fn raw_gdi_dc(&mut self) -> Option<isize> {
+        None
+    }
+
     fn fill_rect(&mut self, rect: Rect, color: Color);
 
     /// Fill with a translucent color (`alpha` 0..=1). The default paints the

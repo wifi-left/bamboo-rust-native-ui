@@ -127,7 +127,7 @@ another widget instead (one redirect per move).
 |---|---|
 | `bind`, `on_click`, `on_activate`, `unbind` | Bind a high-level `Trigger` (rebinding replaces); convenience wrappers for Click and Activate. |
 | `on_focus_gained`, `on_focus_lost` | Focus hooks returning `FocusOutcome`. |
-| `set_focus`, `focus_id`, `focus_visible`, `show_focus_ring` | Programmatic focus and ring state. |
+| `set_focus`, `focus_id`, `focus_visible`, `show_focus_ring`, `clear_focus` | Programmatic focus and ring state; `clear_focus` drops focus and repaints the old widget. |
 | `set_focus_scope`, `focus_scope` | Confine Tab navigation (`None` removes the trap). |
 | `set_focusable`, `set_focus_order` | Runtime focusability; Tab weight (smaller first). |
 | `set_props`, `narration` | Apply `WidgetProps` at runtime; read installed narration. |
