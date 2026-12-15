@@ -11,9 +11,13 @@ published, and the list owns its scroll offset, wheel handling and themed
 scrollbar.
 
 A click selects and reports `on_select`; a double click or Enter plays through
-`on_activate`. Pressing a row and dragging it moves the track: the widget paints
-an accent insertion line, auto-scrolls near the viewport edges and reports the
-move through `on_reorder`. The application owns the data and applies the move
+`on_activate`. `.activate_on_click(true)` makes a single click release activate
+instead (queues use this to play the clicked track). Pressing a row and dragging
+it moves the track: the widget paints an accent insertion line, auto-scrolls
+near the viewport edges and reports the move through `on_reorder`.
+`.drag_handle_width(px)` restricts where a drag may start, and
+`.reorder_enabled(bool)` disables reordering (for shuffled order).
+`.on_row_right_click(index)` reports secondary clicks with the row index. The application owns the data and applies the move
 itself; the widget never reorders its copy, so the model and the widget cannot
 drift. `Alt+Up/Down` is the keyboard equivalent.
 
@@ -84,6 +88,10 @@ moves the cursor without reporting a message.
 | `.on_select(handler)` | `Fn(usize) -> M` | none | A click changed the current track. |
 | `.on_activate(handler)` | `Fn(usize) -> M` | none | A double click, Enter or `Activate` plays a track. |
 | `.on_reorder(handler)` | `Fn(usize, usize) -> M` | none | A track was moved; `to` is post-removal. |
+| `.on_row_right_click(handler)` | `Fn(usize) -> M` | none | A secondary click on a row; reports the row index. |
+| `.activate_on_click(bool)` | `bool` | `false` | A single click release activates instead of only selecting. |
+| `.drag_handle_width(f32)` | `f32` | whole row | Restricts drag starts to the leading DIPs of a row. |
+| `.reorder_enabled(bool)` | `bool` | `true` | Enables pointer and `Alt+Up/Down` reordering. |
 | `.scrollbar_style(ScrollBarStyle)` | style | theme default | Bar thickness, insets and colors. |
 
 Typed access and runtime setters:
@@ -100,11 +108,18 @@ Typed access and runtime setters:
 | `.set_alternating(bool)` / `.is_alternating()` | `bool` | Runtime striping. |
 | `.set_empty_text(text)` / `.empty_text_ref()` | text | Runtime empty message. |
 | `.scrollbar()` | `&ScrollBarStyle` | The current bar style. |
+| `.set_activate_on_click(bool)` | `bool` | Runtime click-to-activate switch. |
+| `.set_drag_handle_width(f32)` | `bool` | Runtime drag handle width. |
+| `.set_reorder_enabled(bool)` | `bool` | Runtime reorder switch; cancels an in-flight drag. |
+| `.set_drop_marker(Option<usize>)` / `.drop_marker()` | `bool` / `Option<usize>` | External drag insertion line at a row gap `0..=len`, clipped to the viewport. |
+| `.row_mut(usize)` | `Option<&mut Row>` | Update one row decoration without replacing the model. |
+| `.scroll_to_offset(f32)` | `bool` | Set the scroll offset directly (clamped). |
 
 ### Behaviour
 
 - **Pointer.** A release over the pressed, enabled row selects it without
-  reveal-scrolling. Pressing then dragging begins a reorder; holding the
+  reveal-scrolling (or activates it with `activate_on_click`). Pressing then
+  dragging begins a reorder from within the configured handle; holding the
   pointer within 24 DIP of the top/bottom edge scrolls by half a row per move.
   The insertion slot is the nearest row gap, clamped to the ends.
 - **Keyboard.** Up/Down, PageUp/PageDown, Home/End move the cursor and reveal
