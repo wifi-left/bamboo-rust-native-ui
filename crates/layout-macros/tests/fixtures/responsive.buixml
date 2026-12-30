@@ -1,0 +1,6 @@
+<layouts version="1">
+  <const name="gap" value="max(4, 8)"/>
+  <layout id="base">
+    <widget id="title" x="gap" y="ceil(2.2)" w="clamp(64,round(50%),160)" h="floor(min(25%,48))"/>
+  </layout>
+</layouts>

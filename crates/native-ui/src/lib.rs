@@ -1,19 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 wifi-left
 
-//! Bamboo Native UI — a small, declarative native Windows UI framework.
+//! Bamboo Native UI provides widgets and a window host for Windows, X11 and Wayland.
 //!
-//! Design contract (see `docs/DECISIONS.md`):
-//!
-//! - The application computes widget rectangles; the framework only paints the
-//!   dirty rectangles and routes normalized events. State changes never trigger
-//!   a relayout or a full-window repaint.
-//! - Public types are platform-neutral. The GDI backend lives behind
-//!   `#[cfg(windows)]` and is the only place that touches Win32.
-//! - One persistent back buffer per window; only the dirty bounding box is
-//!   blitted. Idle means zero paints.
-//! - Paint-path allocations are forbidden: dirty rectangles are borrowed, text
-//!   is borrowed, caches live in the backend for the lifetime of the window.
+//! Set widget rectangles directly or enable XML layouts. The host merges
+//! damage, delivers input to the application and keeps rendering resources
+//! alive across frames. Linux uses a software canvas. Windows supports GDI
+//! and Direct2D.
 
 pub mod a11y;
 pub mod backend;

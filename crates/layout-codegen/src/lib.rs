@@ -1036,7 +1036,24 @@ fn vertical_values(form: &Vertical, constants: &LayoutConstants) -> Vec<(&'stati
 }
 
 fn expr_source(expression: &Expr, axis: Axis, constants: &LayoutConstants) -> String {
+    let emit = |e| expr_source(e, axis, constants);
     match expression {
+        // min/max otherwise hide a non-finite argument (e.g. 1 / zero).
+        // Both generated rectangles and scroll heights reject the NaN.
+        Expr::Min(args) | Expr::Max(args) => {
+            let op = if matches!(expression, Expr::Min(_)) { "min" } else { "max" };
+            format!(
+                "{{ let (a, b): (f64, f64) = ({}, {}); if a.is_finite() && b.is_finite() {{ a.{op}(b) }} else {{ f64::NAN }} }}",
+                emit(&args[0]), emit(&args[1])
+            )
+        }
+        Expr::Clamp(args) => format!(
+            "{{ let (lo, v, hi): (f64, f64, f64) = ({}, {}, {}); if lo.is_finite() && v.is_finite() && hi.is_finite() {{ lo.max(v.min(hi)) }} else {{ f64::NAN }} }}",
+            emit(&args[0]), emit(&args[1]), emit(&args[2])
+        ),
+        Expr::Round(e) => format!("f64::round({})", emit(e)),
+        Expr::Floor(e) => format!("f64::floor({})", emit(e)),
+        Expr::Ceil(e) => format!("f64::ceil({})", emit(e)),
         Expr::Num(value) => format!("({})", number64(*value)),
         Expr::Var(var) => match var {
             Var::Left | Var::Top => "(0.0)".to_string(),
@@ -1286,7 +1303,9 @@ fn geometry_has_rust(geometry: &Geometry) -> bool {
 fn expr_has_rust(expression: &Expr) -> bool {
     match expression {
         Expr::Rust(_) => true,
-        Expr::Neg(inner) => expr_has_rust(inner),
+        Expr::Neg(e) | Expr::Round(e) | Expr::Floor(e) | Expr::Ceil(e) => expr_has_rust(e),
+        Expr::Min(args) | Expr::Max(args) => args.iter().any(expr_has_rust),
+        Expr::Clamp(args) => args.iter().any(expr_has_rust),
         Expr::Bin(_, left, right) => expr_has_rust(left) || expr_has_rust(right),
         _ => false,
     }

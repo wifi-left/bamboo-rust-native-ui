@@ -8,6 +8,8 @@
 
 消息携带节点的**路径**（`&[usize]`），而非其标签：`[0, 2, 1]` 表示第一个根节点的第三个子节点的第二个子节点。只要节点存在，路径在重建后仍然有效；选择、激活、切换展开、重命名和拖动移动都会报告路径。
 
+展开和折叠只更新该分支的可见后代。折叠选中节点的祖先时，光标回到该祖先，被隐藏的重命名草稿会取消。
+
 ## 用法（Rust）
 
 ```rust
@@ -50,7 +52,7 @@ ui.set_rect(WidgetId::new("library"), Rect::from_xywh(16.0, 56.0, 320.0, 280.0))
 
 ## 用法（XML）
 
-该控件不由标准注册表创建。请在 Rust 中创建它，并在文档中通过 `id` 引用。嵌套的 `<node>` 元素会替换层次结构：
+标准注册表支持 `type="tree-view"`。也可在 Rust 中创建控件，再用 `id` 引用。嵌套的 `<node>` 元素会替换层次结构：
 
 ```xml
 <widget id="library" x="16" y="56" w="320" h="280"
@@ -167,7 +169,7 @@ ui.bind(WidgetId::new("library"), Trigger::DragEnd, |event, ctx| {
 
 ## XML 定义
 
-该控件不由标准注册表创建。请在 Rust 中创建它，并在文档中通过 `id` 引用。
+标准注册表支持 `type="tree-view"`。也可在 Rust 中创建控件，再用 `id` 引用。
 
 几何布局遵循常规的 `<widget>` 规则。通用属性适用，包括 `selected`（可见行索引）和 `read-only`（锁定重命名）。`font-size`/`font-family` 属于绘制层。树从调色板绘制，没有 `SurfaceStyle`，因此 `radius`、`corners` 和 `background` 会被报告为 `xml.style.unsupported` 并跳过。
 

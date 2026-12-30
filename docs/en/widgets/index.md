@@ -1,6 +1,6 @@
 # Widgets
 
-Bamboo Native UI ships 62 public widgets. Every page follows the same shape:
+Bamboo Native UI ships 65 public widgets. Every page follows the same shape:
 introduction, a Rust example, an XML example, a property table, an Events
 section, and the XML definition rules. Widgets that can be created from a
 layout document by `type="..."` say so; the rest are created in Rust and
@@ -44,6 +44,8 @@ if you are positioning these widgets from a `.buixml` file.
 | [Button](controls/button.md) | Standard click button with variants, glyphs and enabled state. |
 | [Toggle](controls/toggle.md) | On/off switch with optional side labels (alias `Switch`). |
 | [Segmented](controls/segmented.md) | Segmented single-choice strip with per-option disabling. |
+| [Steps](controls/steps.md) | Numbered steps with a current position and keyboard navigation. |
+| [TagGroup](controls/tag-group.md) | A row of independent multi-select filters. |
 | [Tabs](controls/tabs.md) | Tab strip with closable tabs, badges and label alignment. |
 | [Slider](controls/slider.md) | Range slider with steps, ticks and drag callbacks. |
 | [ProgressBar](controls/progress-bar.md) | Determinate or indeterminate progress bar. |
@@ -64,6 +66,7 @@ if you are positioning these widgets from a `.buixml` file.
 |---|---|
 | [Sparkline](data/sparkline.md) | Compact bar strip for a numeric series. |
 | [Gauge](data/gauge.md) | Open-arc zero-to-one gauge. |
+| [LevelMeter](data/level-meter.md) | Segmented level display with a peak marker. |
 | [RatingStars](data/rating-stars.md) | Clickable star rating with keyboard adjustment. |
 | [ListView](data/list-view.md) | Virtualized title/subtitle/trailing row list. |
 | [Table](data/table.md) | Virtualized table with sorting, resizing, reordering and inline editing. |

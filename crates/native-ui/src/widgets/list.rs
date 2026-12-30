@@ -23,6 +23,16 @@ static LIST_SKIN_ATTRS: &[SkinAttrDecl] = &[
     SkinAttrDecl::new("empty-text", SkinValueKind::Text),
 ];
 
+/// XML and programmatic selection can restore disabled rows. Only section
+/// headers are skipped, preferring the following row over a previous one.
+pub(super) fn model_row(rows: &[Row], from: usize) -> Option<usize> {
+    let from = from.min(rows.len());
+    let selectable = |i: &usize| !rows[*i].header;
+    (from..rows.len())
+        .find(selectable)
+        .or_else(|| (0..from).rfind(selectable))
+}
+
 pub struct ListView<M> {
     id: WidgetId,
     rect: Rect,
@@ -300,61 +310,6 @@ impl<M> ListView<M> {
         ((self.rect.height() / self.row_height).floor() as usize).max(1)
     }
 
-    /// Nearest selectable (non-header) row at or after `from`, then before.
-    fn selectable_from(&self, from: usize, forward: bool) -> Option<usize> {
-        if self.rows.is_empty() {
-            return None;
-        }
-        let len = self.rows.len();
-        let from = from.min(len - 1);
-        if !self.rows[from].header {
-            return Some(from);
-        }
-        if forward {
-            (from..len)
-                .find(|index| !self.rows[*index].header)
-                .or_else(|| (0..from).rev().find(|index| !self.rows[*index].header))
-        } else {
-            (0..=from)
-                .rev()
-                .find(|index| !self.rows[*index].header)
-                .or_else(|| (from + 1..len).find(|index| !self.rows[*index].header))
-        }
-    }
-
-    /// Move the keyboard cursor by `delta` rows, skipping section headers.
-    fn move_cursor(&mut self, delta: isize) {
-        let Some(mut index) = self.selectable_from(self.selected, delta >= 0) else {
-            return;
-        };
-        let len = self.rows.len() as isize;
-        let mut remaining = delta.abs();
-        while remaining > 0 {
-            let next = index as isize + delta.signum();
-            if next < 0 || next >= len {
-                break;
-            }
-            index = next as usize;
-            if !self.rows[index].header {
-                remaining -= 1;
-            }
-        }
-        self.select(index);
-    }
-
-    /// Move the keyboard row cursor and keep it scrolled into view.
-    fn select(&mut self, index: usize) {
-        if self.rows.is_empty() {
-            self.selected = 0;
-            return;
-        }
-        let Some(index) = self.selectable_from(index, true) else {
-            return;
-        };
-        self.selected = index;
-        self.scroll_to_selected();
-    }
-
     fn activate(&self) -> Option<M> {
         if self.rows.is_empty() {
             return None;
@@ -456,13 +411,15 @@ impl<M: 'static> Widget<M> for ListView<M> {
 
     fn set_rows(&mut self, rows: Vec<Row>) {
         self.rows = rows;
-        self.selected = self.selectable_from(self.selected, true).unwrap_or(0);
+        self.hover_row = None;
+        self.press_row = None;
+        self.selected = model_row(&self.rows, self.selected).unwrap_or(0);
         self.clamp_scroll();
         self.scroll_to_selected();
     }
 
     fn set_selected(&mut self, index: usize) {
-        self.selected = self.selectable_from(index, true).unwrap_or(0);
+        self.selected = model_row(&self.rows, index).unwrap_or(0);
         self.scroll_to_selected();
     }
 
@@ -531,6 +488,7 @@ impl<M: 'static> Widget<M> for ListView<M> {
                 let rect = rect.intersect(list).unwrap_or(rect);
                 A11yChild::new(index, self.rows[index].title.clone(), rect)
                     .selected(index == self.selected)
+                    .enabled(!self.rows[index].disabled && !self.rows[index].header)
                     .offscreen(offscreen)
             })
             .collect();
@@ -546,7 +504,12 @@ impl<M: 'static> Widget<M> for ListView<M> {
     }
 
     fn a11y_select_child(&mut self, index: usize) -> Option<M> {
-        self.select(index);
+        let row = self.rows.get(index)?;
+        if row.header || row.disabled {
+            return None;
+        }
+        self.selected = index;
+        self.scroll_to_selected();
         None
     }
 
@@ -568,7 +531,7 @@ impl<M: 'static> Widget<M> for ListView<M> {
     }
 
     fn focus_item(&self) -> Option<usize> {
-        (!self.rows.is_empty()).then_some(self.selected.min(self.rows.len() - 1))
+        (!self.rows.is_empty()).then(|| self.selected.min(self.rows.len() - 1))
     }
 
     fn paint(&self, ctx: &mut WidgetPaint<'_>, state: &WidgetState) {
@@ -796,24 +759,18 @@ impl<M: 'static> Widget<M> for ListView<M> {
             }
             WidgetInput::Key(key) => {
                 use crate::event::KeyCode;
-                let page = self.page_rows();
-                match key.code {
-                    KeyCode::Up => self.move_cursor(-1),
-                    KeyCode::Down => self.move_cursor(1),
-                    KeyCode::PageUp => self.move_cursor(-(page as isize)),
-                    KeyCode::PageDown => self.move_cursor(page as isize),
-                    KeyCode::Home => {
-                        if let Some(index) = self.selectable_from(0, true) {
-                            self.select(index);
-                        }
-                    }
-                    KeyCode::End => {
-                        if let Some(index) = self.selectable_from(self.rows.len().saturating_sub(1), false) {
-                            self.select(index);
-                        }
-                    }
-                    KeyCode::Enter => return self.activate(),
-                    _ => {}
+                if let Some(index) = super::navigation_row(
+                    key.code,
+                    self.selected,
+                    self.rows.len(),
+                    self.page_rows(),
+                    |i| !self.rows[i].header && !self.rows[i].disabled,
+                ) {
+                    self.selected = index;
+                    self.scroll_to_selected();
+                }
+                if key.code == KeyCode::Enter {
+                    return self.activate();
                 }
                 None
             }
@@ -834,6 +791,44 @@ mod tests {
         view.set_rect(Rect::from_xywh(0.0, 0.0, 200.0, 400.0));
         view.set_rows((0..rows).map(|i| Row::new(format!("row {i}"))).collect());
         view
+    }
+
+    #[test]
+    fn keyboard_and_accessibility_skip_disabled_rows_and_headers() {
+        use crate::event::KeyCode;
+        let mut list = view(0);
+        list.set_rows(vec![
+            Row::new("a"),
+            Row::new("group").header(),
+            Row::new("b").disabled(true),
+            Row::new("c"),
+        ]);
+        list.input(key(KeyCode::Down));
+        assert_eq!(list.selected_row(), 3);
+        list.a11y_select_child(2);
+        assert_eq!(list.selected_row(), 3);
+        assert!(!list.a11y().unwrap().children[2].enabled);
+        list.set_selected(2);
+        assert_eq!(list.selected_row(), 2);
+        list.input(key(KeyCode::Up));
+        assert_eq!(list.selected_row(), 0);
+    }
+
+    #[test]
+    fn empty_rows_have_no_focus_item() {
+        let mut list = view(2);
+        list.set_rows(Vec::new());
+        assert_eq!(list.focus_item(), None);
+    }
+
+    #[test]
+    fn replacing_rows_cancels_a_pending_click() {
+        let mut list = ListView::new("list").on_activate(|i| i);
+        list.set_rows(vec![Row::new("old")]);
+        let pos = list.selected_row_rect().unwrap().center();
+        list.input(WidgetInput::PressAt(pos));
+        list.set_rows(vec![Row::new("new")]);
+        assert_eq!(list.input(WidgetInput::ReleaseAt(pos)), None);
     }
 
     #[test]

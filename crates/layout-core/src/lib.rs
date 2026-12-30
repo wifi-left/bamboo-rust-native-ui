@@ -39,6 +39,8 @@ pub mod parse;
 pub mod theme_parse;
 #[cfg(feature = "parse")]
 pub mod write;
+#[cfg(feature = "parse")]
+mod xml_position;
 
 pub use diag::{LayoutDiagnostic, LayoutSeverity};
 pub use model::{

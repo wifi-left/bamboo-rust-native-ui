@@ -1,10 +1,5 @@
-# Windows + Linux build/test/smoke gate (M8 P4).
-#
-# Windows exercises the GDI/Direct2D host and the full showcase self-test and
-# accessibility dump. Linux builds the portable X11 host and runs the headless
-# smoke test on Xvfb over TCP (`scripts/linux-smoke.sh`): x11rb does not connect
-# to the abstract Unix socket that `xvfb-run` creates on some runners. M8 has no
-# GPU tests; the software/Direct2D paths are covered by the unit suites.
+# Windows runs a normal startup smoke. Linux exercises X11 on Xvfb
+# and Wayland on private headless Weston and Sway compositors.
 name: CI
 
 on:
@@ -38,18 +33,34 @@ jobs:
         run: |
           $exe = "target\debug\showcase.exe"
           $process = Start-Process -FilePath $exe -PassThru
-          Start-Sleep -Seconds 4
-          if ($process.HasExited) {
-            throw "showcase exited early with code $($process.ExitCode)"
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(20)
+            while ($process.MainWindowHandle -eq 0) {
+              if ($process.HasExited -or [DateTime]::UtcNow -ge $deadline) {
+                throw "showcase did not open a main window"
+              }
+              Start-Sleep -Milliseconds 200
+              $process.Refresh()
+            }
+            Start-Sleep -Seconds 4
+            $process.Refresh()
+            if ($process.HasExited -or $process.MainWindowHandle -eq 0) {
+              throw "showcase window closed early"
+            }
+            if (-not $process.CloseMainWindow() -or -not $process.WaitForExit(5000)) {
+              throw "showcase did not close normally"
+            }
+            if ($process.ExitCode -ne 0) {
+              throw "showcase exited with code $($process.ExitCode)"
+            }
+          } finally {
+            if (-not $process.HasExited) { $process.Kill() }
+            $process.Dispose()
           }
-          $null = $process.CloseMainWindow()
-          if (-not $process.WaitForExit(5000)) {
-            $process.Kill()
-          }
-          "startup smoke: window opened and stayed up"
+          "startup smoke: window opened, stayed up and closed normally"
 
   linux:
-    name: Linux (X11 + software)
+    name: Linux (X11 and Wayland)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,24 +68,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux
-      - name: Install X11 test tooling
+      - name: Install Linux display and test tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config xvfb fonts-noto-cjk dbus libwayland-dev
+            build-essential pkg-config xvfb fonts-noto-cjk dbus libwayland-dev libxkbcommon-dev xkb-data weston sway grim wl-clipboard
       - name: Build (0 warnings)
         run: cargo build --workspace
       - name: Build without default features
         run: cargo build -p bamboo-native-ui --no-default-features
-      # P5k: the opt-in Wayland host and its headless smoke tool. No compositor
-      # is needed to compile; the scripted sway smoke stays a local/WSL check.
-      - name: Build the Wayland host
+      - name: Wayland tests and headless smoke
         run: |
-          cargo build -p bamboo-native-ui --features wayland
           cargo build -p bamboo-native-ui-showcase --features wayland
+          dbus-run-session -- bash scripts/wayland-weston-smoke.sh
+          BAMBOO_TEST_SCALE=2 dbus-run-session -- bash scripts/wayland-weston-smoke.sh
+          timeout 90s dbus-run-session -- bash scripts/wayland-smoke.sh
+          dbus-run-session -- cargo test --workspace --features wayland
+      - name: Build the XML example
+        run: cargo build -p bamboo-native-ui --example responsive --features layout-xml
       # `dbus-run-session` gives the notification tests a private session bus
       # with no notification daemon, where the mock service owns the name.
       - name: Test
         run: dbus-run-session -- cargo test --workspace
       - name: Headless smoke (TCP Xvfb)
-        run: scripts/linux-smoke.sh
+        run: |
+          bash scripts/linux-smoke.sh
+          bash scripts/linux-smoke.sh 99 -extension MIT-SHM

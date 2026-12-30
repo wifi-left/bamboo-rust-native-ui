@@ -66,7 +66,8 @@ Values are expressions. `w`/`h` must be `>= 0`; `right`/`bottom` must be
 ```text
 expr   := term (('+' | '-') term)*
 term   := factor (('*' | '/') factor)*
-factor := number | number '%' | variable | '(' expr ')' | '-' factor
+factor := number | number '%' | variable | '(' expr ')' | '-' factor | call
+call   := ('min' | 'max' | 'clamp' | 'round' | 'floor' | 'ceil') '(' expr (',' expr)* ')'
 ```
 
 | Variable | Value |
@@ -81,6 +82,19 @@ factor := number | number '%' | variable | '(' expr ')' | '-' factor
 `y`/`h`/`bottom` use `ch`). For a horizontal attribute, `50%` is half the
 space width; for a vertical attribute, it is half the height. `rust:` prefixes
 an inline-Rust expression for the compiled mode only.
+
+#### Sizing functions
+
+| Function | Example | Result |
+|---|---|---|
+| `min(a,b)` | `min(50%,320)` | Smaller argument |
+| `max(a,b)` | `max(36,10%)` | Larger argument |
+| `clamp(lo,v,hi)` | `clamp(120,50%,320)` | `max(lo,min(v,hi))`. The lower bound wins if the limits cross |
+| `round(v)` | `round(2.5)` | 3. Ties round away from zero |
+| `floor(v)` | `floor(-1.2)` | -2 |
+| `ceil(v)` | `ceil(-1.2)` | -1 |
+
+Arguments can nest. Percentages inherit the attribute’s axis. Constants can use functions with constant arguments.
 
 #### Worked examples
 
@@ -161,11 +175,11 @@ compiled mode only.
 |---|---|
 | `TEXT` | `TextEdit`, `SearchBox`, `CopyableText`, `MarqueeText` |
 | `LABEL` | `Label`, `Button`, `Badge`, `Divider`, `Avatar`, `Kbd`, `SectionTitle`, `GroupBox`, `StatCard`, `Banner`, `Checkbox`, `RadioButton`, `ColorSwatch`, `RichText`, `CopyableText`, `MarqueeText` |
-| `VALUE` | `Slider`, `RatingStars`, `WaveformSeekBar` |
+| `VALUE` | `Slider`, `RatingStars`, `LevelMeter`, `WaveformSeekBar` |
 | `PROGRESS` | `ProgressBar`, `StatusBar` |
 | `NUMBER` | `NumberInput` |
 | `TOGGLED` | `Toggle`, `Checkbox` |
-| `SELECTION` | `ComboBox`, `Segmented`, `Tabs`, `Pager`, `CoverWall`, `RadioGroup`, `ListView`, `MultiSelectList`, `Accordion`, `Breadcrumb`, `NavRail`, `PlaylistView`, `Table`, `TreeView` |
+| `SELECTION` | `ComboBox`, `Segmented`, `Steps`, `Tabs`, `Pager`, `CoverWall`, `RadioGroup`, `ListView`, `MultiSelectList`, `Accordion`, `Breadcrumb`, `NavRail`, `PlaylistView`, `Table`, `TreeView` |
 
 A widget not listed for a capability reports `xml.content.unsupported`
 (warning) and the attribute is skipped. `Checkbox` accepts both `label` and
@@ -230,6 +244,8 @@ application widgets.
 | `SearchBox` | `cue` | text |
 | `SearchBox` | `color` | color |
 | `SectionTitle` | `color` | color |
+| `LevelMeter` | `segments` | Integer from 1 to 128 |
+| `LevelMeter` | `peak` | Number from 0 to 1 |
 | `Sparkline` | `color` | color |
 | `Sparkline` | `gap` | number `>= 0` |
 | `Spinner` | `phase` | number |
@@ -286,6 +302,8 @@ child attribute is a raw string validated by the widget.
 | `Breadcrumb` | `<step>` | `label` (required, non-empty) |
 | `NavRail` | `<step>` | `label` (required, non-empty), `icon` (one character) |
 | `RichText` | `<run>` | `text` (required, non-empty), `style` (`normal`/`strong`/`muted`/`link`), `link` (`u32`, link runs only) |
+| `Steps` | `<option>` | Nonempty `label` |
+| `TagGroup` | `<option>` | Nonempty `label` and optional booleans `checked` and `disabled` |
 | `Sparkline` | `<point>` | `value` (required, finite number) |
 
 `<row kind="...">` selects its editor and allowed parameters:

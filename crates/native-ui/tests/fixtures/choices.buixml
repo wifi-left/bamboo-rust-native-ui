@@ -1,0 +1,16 @@
+<layouts version="1">
+  <layout id="base">
+    <widget id="steps" type="steps" command="101" selected="1" x="0" y="0" w="300" h="56">
+      <option label="Select"/>
+      <option label="Mix"/>
+      <option label="Export"/>
+    </widget>
+    <widget id="tags" type="tag-group" command="101" x="0" y="60" w="300" h="32">
+      <option label="Voice" checked="true"/>
+      <option label="Piano"/>
+      <option label="Guitar" disabled="true"/>
+    </widget>
+    <widget id="level" type="level-meter" value="0.5" segments="16" peak="0.75"
+            x="0" y="100" w="300" h="20"/>
+  </layout>
+</layouts>

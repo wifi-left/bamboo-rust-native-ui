@@ -45,8 +45,8 @@ pub(super) struct TextInputState {
     pending: Option<Pending>,
     /// v1: the `preedit_cursor` that applies to the next preedit string.
     preedit_cursor: Option<i32>,
-    /// The last v3 `done` serial (the compositor's commit count).
-    serial: u32,
+    /// A stale v3 done still applies edits, but must not publish new state.
+    defer_updates: bool,
 }
 
 #[derive(Default)]
@@ -89,9 +89,14 @@ impl TextInputState {
     pub(super) fn leave(&mut self) -> bool {
         let was = self.focused;
         self.focused = false;
+        self.reset_pending();
+        was
+    }
+
+    pub(super) fn reset_pending(&mut self) {
+        self.defer_updates = false;
         self.pending = None;
         self.preedit_cursor = None;
-        was
     }
 
     pub(super) fn focused(&self) -> bool {
@@ -160,8 +165,10 @@ impl TextInputState {
     /// Apply the state buffered since the last `done`, in the order the spec
     /// names: clear the old composition, delete surrounding text, insert the
     /// commit string, then set the new composition.
-    pub(super) fn v3_done(&mut self, serial: u32) -> Vec<TextInputRequest> {
-        self.serial = serial;
+    pub(super) fn v3_done(&mut self, serial: u32, commits: u32) -> Vec<TextInputRequest> {
+        // The serial acknowledges our commits, not the number of IME edits.
+        // Multiple batches can share it, including the initial serial zero.
+        self.defer_updates = serial != commits;
         let Some(pending) = self.pending.take() else {
             return Vec::new();
         };
@@ -206,8 +213,8 @@ impl TextInputState {
         out
     }
 
-    pub(super) fn last_serial(&self) -> u32 {
-        self.serial
+    pub(super) fn defer_updates(&self) -> bool {
+        self.defer_updates
     }
 
     /// Character counts for the byte lengths `delete_surrounding_text` names.
@@ -308,15 +315,40 @@ mod tests {
         let mut state = TextInputState::default();
         state.enter();
         state.v3_preedit(Some("にほ".to_string()), 3);
-        assert_eq!(state.v3_done(1), vec![preedit("にほ", 1)]);
-        assert_eq!(state.last_serial(), 1);
+        assert_eq!(state.v3_done(1, 1), vec![preedit("にほ", 1)]);
+        assert!(!state.defer_updates());
+    }
+
+    #[test]
+    fn v3_repeated_serial_applies_each_batch_once() {
+        let mut state = TextInputState::default();
+        state.v3_preedit(Some("zhu".into()), 3);
+        assert_eq!(state.v3_done(1, 1), vec![preedit("zhu", 3)]);
+        for text in ["竹", "子"] {
+            state.v3_commit(Some(text.into()));
+            assert_eq!(state.v3_done(1, 1), vec![commit(text)]);
+        }
+        assert!(state.v3_done(1, 1).is_empty());
+    }
+
+    #[test]
+    fn v3_stale_serial_defers_updates_without_losing_text() {
+        let mut state = TextInputState::default();
+        state.v3_commit(Some("竹".into()));
+        assert_eq!(state.v3_done(0, 1), vec![commit("竹")]);
+        assert!(state.defer_updates());
+        assert!(state.v3_done(1, 1).is_empty());
+        assert!(!state.defer_updates());
+        state.v3_done(1, 2);
+        state.leave();
+        assert!(!state.defer_updates());
     }
 
     #[test]
     fn v3_hidden_preedit_cursor_is_zero() {
         let mut state = TextInputState::default();
         state.v3_preedit(Some("abc".to_string()), -1);
-        assert_eq!(state.v3_done(1), vec![preedit("abc", 0)]);
+        assert_eq!(state.v3_done(1, 1), vec![preedit("abc", 0)]);
     }
 
     #[test]
@@ -325,7 +357,7 @@ mod tests {
         state.v3_commit(Some("日".to_string()));
         state.v3_preedit(Some("にほ".to_string()), 0);
         assert_eq!(
-            state.v3_done(1),
+            state.v3_done(1, 1),
             vec![commit("日"), preedit("にほ", 0)]
         );
     }
@@ -337,7 +369,7 @@ mod tests {
         state.set_surrounding("aé日x", 3, 3);
         state.v3_delete(3, 1);
         assert_eq!(
-            state.v3_done(1),
+            state.v3_done(1, 1),
             vec![preedit("", 0), delete(-1, 1), delete(0, 1)]
         );
     }
@@ -347,7 +379,7 @@ mod tests {
         let mut state = TextInputState::default();
         state.set_surrounding("hello", 5, 5);
         state.v3_delete(2, 0);
-        assert_eq!(state.v3_done(1), vec![preedit("", 0), delete(-2, 2)]);
+        assert_eq!(state.v3_done(1, 1), vec![preedit("", 0), delete(-2, 2)]);
     }
 
     #[test]
@@ -358,7 +390,7 @@ mod tests {
         state.v3_commit(Some("X".to_string()));
         // A commit replaces the composition, so no explicit clear is emitted.
         assert_eq!(
-            state.v3_done(1),
+            state.v3_done(1, 1),
             vec![delete(-2, 2), commit("X")]
         );
     }
@@ -413,7 +445,7 @@ mod tests {
         state.v3_preedit(Some("abc".to_string()), 0);
         assert!(state.leave());
         assert!(!state.focused());
-        assert!(state.v3_done(1).is_empty());
+        assert!(state.v3_done(1, 1).is_empty());
     }
 
     #[test]

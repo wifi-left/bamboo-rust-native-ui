@@ -1,22 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 wifi-left
 
-//! M7 — the layout skin (`.buixml`), behind `feature = "layout-xml"`.
+//! XML layouts for existing widgets and registered widget factories.
 //!
-//! A skin is **not** a constructor: it assigns rectangles, runtime properties,
-//! style tokens and static content initial values to widgets the Rust side
-//! already created. A document can never create, remove, reorder or reparent a
-//! widget, so a hot reload keeps every piece of live state it does not
-//! explicitly own.
-//!
-//! The file uses XML syntax with a dedicated `.buixml` extension so it is never
-//! confused with generic XML data files. The schema contract is
-//! `docs/M7-XML.md`; the decisions are D123–D130 and D137.
-//!
-//! The model, parser and canonical writer live in
-//! `bamboo-native-ui-layout-core` (shared with the compiled mode, D128); this
-//! module re-exports them and adds the applier, which needs the live
-//! [`crate::Ui`].
+//! The shared layout core parses and validates documents. This module
+//! applies them to a live Ui. The compiled path accepts generated Rust
+//! without linking the XML reader.
 //!
 //! - [`LayoutDocument::parse`] — pure parse and validation.
 //! - [`crate::Ui::apply_layout`] — atomic apply to the live widget tree.

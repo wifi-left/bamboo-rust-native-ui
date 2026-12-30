@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 wifi-left
 
-//! Wayland host (P5k, stages 1–5).
+//! Linux Wayland host.
 //!
 //! Enabled with `--features wayland` on Linux. It opens an `xdg_toplevel`
 //! through `wl_shm`, paints with the portable [`SoftwareCanvas`] the X11 host
@@ -16,6 +16,9 @@
 //! `wp_viewporter` and only `zwp_text_input_manager_v1`; the host draws no
 //! server title bar there (no `xdg-decoration`) and uses the v1 adapter.
 
+mod keyboard;
+mod pointer;
+mod presentation;
 mod text_input;
 
 use std::io::{self, Read, Write};
@@ -24,7 +27,7 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat,
     wl_shm, wl_shm_pool, wl_surface,
 };
@@ -229,9 +232,8 @@ struct MenuPopup {
     popup: xdg_popup::XdgPopup,
     /// Maps the scaled buffer onto the panel's logical size (stage 5).
     surface_viewport: Option<wp_viewport::WpViewport>,
-    buffer: Option<wl_buffer::WlBuffer>,
-    pool: Option<wl_shm_pool::WlShmPool>,
-    mapped: Option<Mapped>,
+    frames: [Option<Frame>; 2],
+    repaint: bool,
     px_w: u16,
     px_h: u16,
     layout: PanelLayout,
@@ -259,6 +261,13 @@ struct Frame {
     buffer: wl_buffer::WlBuffer,
     mapped: Mapped,
     busy: bool,
+    stale: Option<crate::geometry::PxRect>,
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+    }
 }
 
 /// A mapped tooltip popup: no input region, no grab, destroyed on hide.
@@ -295,7 +304,7 @@ fn create_shm_file(size: usize) -> io::Result<std::fs::File> {
 
 fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok((
@@ -370,7 +379,10 @@ fn create_frame(
     height: u16,
     qh: &QueueHandle<WindowState>,
 ) -> io::Result<(wl_buffer::WlBuffer, Mapped)> {
-    let len = width as usize * height as usize * 4;
+    let len = (width as usize * height as usize)
+        .checked_mul(4)
+        .filter(|&bytes| bytes > 0 && bytes <= i32::MAX as usize)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid Wayland SHM size"))?;
     let file = create_shm_file(len)?;
     let ptr = unsafe {
         libc::mmap(
@@ -486,6 +498,11 @@ fn file_uri_path(uri: &str) -> Option<std::path::PathBuf> {
 /// Turn a `text/uri-list` payload into file paths, or a `text/plain` payload
 /// into text. `#` lines are comments; non-`file:` URIs stay text.
 fn parse_drop_text(text: &str, prefer_files: bool) -> DragData {
+    if !prefer_files {
+        // Plain text can contain comment markers, empty lines and literal
+        // file: URLs. Only a URI list assigns special meaning to those.
+        return DragData::text(text.strip_suffix("\r\n").unwrap_or(text));
+    }
     let mut files = Vec::new();
     let mut other = String::new();
     for line in text.lines() {
@@ -503,7 +520,7 @@ fn parse_drop_text(text: &str, prefer_files: bool) -> DragData {
             }
         }
     }
-    if prefer_files && !files.is_empty() {
+    if !files.is_empty() {
         DragData::Files(files)
     } else if !other.is_empty() {
         DragData::Text(other)
@@ -532,24 +549,54 @@ fn dnd_effect(action: WEnum<wl_data_device_manager::DndAction>) -> DropEffect {
     }
 }
 
-/// Read one MIME payload from a drag offer through a pipe (300 ms cap, like
-/// the clipboard).
-fn read_offer(
-    offer: &wl_data_offer::WlDataOffer,
-    mime: &str,
-    connection: Option<&Connection>,
-) -> Option<String> {
-    let (read_fd, write_fd) = make_pipe().ok()?;
-    offer.receive(mime.to_string(), write_fd.as_fd());
-    if let Some(connection) = connection {
-        let _ = connection.flush();
+/// Keep dispatching Wayland events while the source writes the drop. For a
+/// drag within this window, the same event loop must handle data_source.send.
+struct PendingDrop {
+    offer: wl_data_offer::WlDataOffer,
+    reader: DropReader,
+    pos: Point,
+    uri: bool,
+}
+
+struct DropReader {
+    pipe: std::fs::File,
+    bytes: Vec<u8>,
+    deadline: Instant,
+}
+
+impl DropReader {
+    const IDLE_TIMEOUT: Duration = Duration::from_millis(300);
+
+    fn new() -> io::Result<(Self, OwnedFd)> {
+        let (read, write) = make_pipe()?;
+        // Only our end is nonblocking. Other clients may expect a blocking writer.
+        if unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let reader = Self {
+            pipe: read.into(),
+            bytes: Vec::new(),
+            deadline: Instant::now() + Self::IDLE_TIMEOUT,
+        };
+        Ok((reader, write))
     }
-    drop(write_fd);
-    let bytes = read_pipe(read_fd, 300);
-    if bytes.is_empty() {
-        None
-    } else {
-        Some(String::from_utf8_lossy(&bytes).to_string())
+
+    /// Read at most one chunk per event-loop turn. Only EOF completes a
+    /// transfer; an idle timeout must never turn a prefix into a valid drop.
+    fn poll(&mut self, now: Instant) -> io::Result<bool> {
+        let mut buf = [0; 16384];
+        match self.pipe.read(&mut buf) {
+            Ok(0) if self.bytes.is_empty() => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(0) => Ok(true),
+            Ok(n) => {
+                self.bytes.extend_from_slice(&buf[..n]);
+                self.deadline = now + Self::IDLE_TIMEOUT;
+                Ok(false)
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && now < self.deadline => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -562,12 +609,12 @@ struct WindowState {
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     seat: Option<wl_seat::WlSeat>,
-    output: Option<wl_output::WlOutput>,
+    outputs: Vec<presentation::Output>,
     /// Stage 5: fractional scaling and the viewport that maps scaled buffers
     /// onto logical surface sizes.
     fractional_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
-    fractional_active: bool,
+    preferred_scale: Option<f32>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     viewport: Option<wp_viewport::WpViewport>,
     /// Stage 6 (xdg-foreign): the owner exports its toplevel so a dialog on
@@ -598,6 +645,8 @@ struct WindowState {
     ime_active: bool,
     /// Content-space caret rectangle (DIP) of the focused editor.
     caret: Option<Rect>,
+    caret_on: bool,
+    caret_next: Option<Instant>,
     /// Clear the Ui composition once it leaves a text session.
     clear_composition: bool,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
@@ -607,6 +656,9 @@ struct WindowState {
     xdg_surface: Option<xdg_surface::XdgSurface>,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    layout: Option<keyboard::Layout>,
+    repeat: keyboard::Repeat,
+    input: pointer::Pointer,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_surface: Option<wl_surface::WlSurface>,
     data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
@@ -623,6 +675,7 @@ struct WindowState {
     drag_uri: bool,
     drag_pos: Point,
     drag_entered: bool,
+    pending_drop: Option<PendingDrop>,
     /// The drag this window started (source half).
     drag_source: Option<wl_data_source::WlDataSource>,
     drag_payload: Option<DragData>,
@@ -635,14 +688,17 @@ struct WindowState {
     last_serial: u32,
     menu: Vec<MenuPopup>,
     pending_menu: Option<MenuRequest>,
+    pending_click: Option<(WidgetId, u32)>,
     menu_widget: Option<WidgetId>,
     menu_source: MenuSource,
     menu_deadline: Option<Instant>,
+    deferred_close: Option<(Option<WidgetId>, MenuSource)>,
     type_ahead: TypeAhead,
-    output_px: Size,
     output_size: Size,
     buffers: [Option<Frame>; 2],
     last_frame: Option<usize>,
+    frame_callback: Option<wl_callback::WlCallback>,
+    chrome_dirty: bool,
 
     scale: f32,
     dpi: f32,
@@ -657,6 +713,7 @@ struct WindowState {
     configured: bool,
     pending: Option<(u16, u16)>,
     running: bool,
+    exit_code: i32,
     started: bool,
     loaded: bool,
     active: bool,
@@ -714,6 +771,11 @@ impl WindowState {
             f(host.as_mut(), &mut window)
         };
         self.host = Some(host);
+        // A dialog can dismiss a menu from inside a host callback. Deliver
+        // Closed only after the host is back, without re-entering the callback.
+        if let Some((widget, source)) = self.deferred_close.take() {
+            self.notify_menu_closed(widget, source);
+        }
         Some(result)
     }
 
@@ -773,12 +835,10 @@ impl WindowState {
             return Ok(());
         }
 
-        for slot in self.buffers.iter_mut() {
-            if let Some(frame) = slot.take() {
-                frame.buffer.destroy();
-            }
-        }
+        self.buffers = [None, None];
         self.last_frame = None;
+        self.frame_callback = None;
+        self.chrome_dirty = true;
 
         let shm = self
             .shm
@@ -790,6 +850,7 @@ impl WindowState {
                 buffer,
                 mapped,
                 busy: false,
+                stale: None,
             });
         }
         self.pixels_w = width;
@@ -802,17 +863,17 @@ impl WindowState {
         // buffer does not drift the content size.
         let chrome = self.chrome_dip();
         let size = Size::new(lw as f32, (lh as f32 - chrome).max(1.0));
-        if size != self.size {
-            self.size = size;
-            let dpi = self.dpi;
-            let _ = self.with_host(|host, window| host.resize(size, dpi, window));
-        }
+        // A scale-only change still requires new text/layout metrics.
+        self.size = size;
+        let dpi = self.dpi;
+        let _ = self.with_host(|host, window| host.resize(size, dpi, window));
+        self.dirty.clear();
         self.dirty.push(self.full_rect());
         Ok(())
     }
 
     fn paint(&mut self) -> io::Result<()> {
-        if self.dirty.is_empty() {
+        if self.frame_callback.is_some() || !self.visible || (self.dirty.is_empty() && !self.chrome_dirty) {
             return Ok(());
         }
         let Some(index) = (0..self.buffers.len())
@@ -820,7 +881,14 @@ impl WindowState {
         else {
             return Ok(());
         };
-        let dirty = std::mem::take(&mut self.dirty);
+        let mut dirty = std::mem::take(&mut self.dirty);
+        // A widget may paint its entire bounds. Repaint the whole clip if
+        // there are multiple pieces so overlaps in the gap stay correct.
+        if dirty.len() > 1 {
+            let region = dirty.iter().copied().reduce(Rect::union).unwrap();
+            dirty.clear();
+            dirty.push(region);
+        }
         let width = self.pixels_w as usize;
         let height = self.pixels_h as usize;
         let title_px = self.title_px as usize;
@@ -833,26 +901,32 @@ impl WindowState {
         else {
             return Ok(());
         };
-        // A fresh back buffer does not hold the last presented pixels yet:
-        // copy them over, then paint the damage on top.
-        if let Some(last) = self.last_frame.filter(|&last| last != index) {
-            if let Some(source) = self.buffers[last].as_ref() {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        source.mapped.ptr,
-                        ptr,
-                        len.min(source.mapped.len),
-                    );
-                }
-            }
-        }
         let stride = width * 4;
         let content_h = height - title_px;
-
+        let full = presentation::bounds(width, height);
+        let clip = dirty.first().copied();
+        let mut damage = clip.and_then(|rect| presentation::content_damage(rect, self.scale, title_px, full))
+            .unwrap_or_default();
+        if self.chrome_dirty && title_px > 0 {
+            damage = damage.union(presentation::bounds(width, title_px));
+        }
+        if damage.is_empty() {
+            self.chrome_dirty = false;
+            return Ok(());
+        }
         {
+            // SAFETY: the selected frame has been released. Each slot owns a
+            // different mapping, and the source is only read while in use.
             let pixels = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-            let (chrome, content_pixels) = pixels.split_at_mut(title_px * stride);
+            if let Some(last) = self.last_frame.filter(|&last| last != index)
+                && let Some(source) = self.buffers[last].as_ref()
+                && let Some(stale) = self.buffers[index].as_ref().and_then(|f| f.stale)
             {
+                let src = unsafe { std::slice::from_raw_parts(source.mapped.ptr, source.mapped.len) };
+                presentation::repair(src, pixels, stride, stale);
+            }
+            let (chrome, content_pixels) = pixels.split_at_mut(title_px * stride);
+            if let Some(clip) = clip {
                 let painter = &self.painter;
                 let mut canvas = SoftwareCanvas::new(
                     content_pixels,
@@ -862,6 +936,9 @@ impl WindowState {
                     self.dpi,
                     &mut self.software,
                 );
+                // Widgets may draw beyond their own invalidation. Limit writes
+                // to the region we track for the other buffer.
+                canvas.set_damage_clip(clip);
                 let mut ctx = PaintCtx {
                     painter,
                     canvas: &mut canvas,
@@ -869,7 +946,7 @@ impl WindowState {
                     size: self.size,
                     dpi: self.dpi,
                     editing: None,
-                    caret_on: false,
+                    caret_on: self.active && self.caret_on,
                     overlay: false,
                     overlay_first: false,
                     caret: None,
@@ -879,28 +956,39 @@ impl WindowState {
                 };
                 host.paint(&mut ctx);
                 self.host = Some(host);
+                if ctx.caret != self.caret {
+                    let caret = ctx.caret;
+                    self.set_caret(caret);
+                }
             }
-            draw_chrome(chrome, width, title_px, stride, self.scale, self.close_hover);
-            draw_border(content_pixels, width, content_h, stride, self.scale);
+            if self.chrome_dirty && title_px > 0 {
+                draw_chrome(chrome, width, title_px, stride, self.scale, self.close_hover);
+            }
+            if !self.server_decorated && clip.is_some() {
+                draw_border(content_pixels, width, content_h, stride, self.scale);
+            }
         }
-
-        if let Some(surface) = self.surface.as_ref() {
-            // The destination is the logical surface size; the buffer carries
-            // `scale` times as many pixels.
-            if let Some(viewport) = self.viewport.as_ref() {
-                viewport.set_destination(
-                    self.total.width.round().max(1.0) as i32,
-                    self.total.height.round().max(1.0) as i32,
-                );
-            }
+        if let (Some(surface), Some(qh)) = (&self.surface, &self.queue_handle) {
+            presentation::map_buffer(surface, self.viewport.as_ref(), self.total, self.scale);
             surface.attach(Some(&buffer), 0, 0);
-            surface.damage_buffer(0, 0, width as i32, height as i32);
+            presentation::damage(surface, damage);
+            self.frame_callback = Some(surface.frame(qh, ()));
             surface.commit();
-            if let Some(frame) = self.buffers[index].as_mut() {
-                frame.busy = true;
+            for (slot, frame) in self.buffers.iter_mut().enumerate() {
+                if let Some(frame) = frame {
+                    if slot == index {
+                        frame.busy = true;
+                        frame.stale = None;
+                    } else {
+                        frame.stale = Some(frame.stale.map_or(damage, |area| area.union(damage)));
+                    }
+                }
             }
             self.last_frame = Some(index);
         }
+        self.chrome_dirty = false;
+        dirty.clear();
+        self.dirty = dirty;
         if !self.loaded {
             self.loaded = true;
             let _ = self.with_host(|host, window| host.loaded(window));
@@ -973,6 +1061,7 @@ impl WindowState {
                     // The following state commit applies `enable` too.
                     ti.enable();
                 } else {
+                    self.text_input.reset_pending();
                     ti.disable();
                     ti.commit();
                     self.text_commits = self.text_commits.wrapping_add(1);
@@ -1081,6 +1170,11 @@ impl WindowState {
         if std::mem::take(&mut self.clear_composition) {
             let _ = self.with_host(|host, window| host.ime_compose("", 0, window));
         }
+        // Keep the dirty flag until a matching done arrives. Never defer a
+        // focus change: a disable must reach the compositor immediately.
+        if self.text_input.defer_updates() && self.text_enabled && self.text_input_should_enable() {
+            return;
+        }
         if !std::mem::take(&mut self.text_state_dirty) {
             return;
         }
@@ -1099,8 +1193,12 @@ impl WindowState {
     }
 
     fn set_caret(&mut self, rect: Option<Rect>) {
-        self.caret = rect;
-        self.text_state_dirty = true;
+        if self.caret != rect {
+            self.caret = rect;
+            self.caret_on = true;
+            self.caret_next = rect.filter(|_| self.active).map(|_| Instant::now() + Duration::from_millis(530));
+            self.text_state_dirty = true;
+        }
     }
 
     fn text_input_enter(&mut self) {
@@ -1212,6 +1310,11 @@ impl WindowState {
     }
 
     fn read_clipboard(&mut self) -> Option<String> {
+        // Receiving our own offer synchronously would block the thread
+        // that has to service wl_data_source.send.
+        if self.data_source.is_some() {
+            return Some(self.clipboard.clone());
+        }
         let offer = self.clipboard_offer.clone()?;
         let mime = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
             .iter()
@@ -1231,25 +1334,25 @@ impl WindowState {
         }
     }
 
-    fn write_clipboard(&mut self, text: &str) {
-        self.clipboard = text.to_string();
-        let Some(qh) = self.queue_handle.clone() else {
-            return;
+    fn write_clipboard(&mut self, text: &str) -> bool {
+        let (Some(qh), Some(manager), Some(device)) =
+            (&self.queue_handle, &self.data_manager, &self.data_device)
+        else {
+            return false;
         };
-        let Some(manager) = self.data_manager.as_ref() else {
-            return;
-        };
-        let source = manager.create_data_source(&qh, ());
+        if self.last_serial == 0 {
+            return false;
+        }
+        let source = manager.create_data_source(qh, ());
         for mime in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] {
             source.offer(mime.to_string());
         }
-        if let Some(device) = self.data_device.as_ref() {
-            device.set_selection(Some(&source), self.last_serial);
+        device.set_selection(Some(&source), self.last_serial);
+        if let Some(old) = self.data_source.replace(source) {
+            old.destroy();
         }
-        self.data_source = Some(source);
-        if let Some(connection) = self.connection.as_ref() {
-            let _ = connection.flush();
-        }
+        text.clone_into(&mut self.clipboard);
+        true
     }
 
     fn start_drag(&mut self, data: DragData) -> bool {
@@ -1281,8 +1384,13 @@ impl WindowState {
             }
             DragData::Files(_) => source.offer("text/uri-list".to_string()),
         }
-        source.set_actions(wl_data_device_manager::DndAction::Copy);
+        if source.version() >= 3 {
+            source.set_actions(wl_data_device_manager::DndAction::Copy);
+        }
         device.start_drag(Some(&source), &surface, None, serial);
+        // The compositor takes the grab and consumes the matching release.
+        self.pointer_press_serial = None;
+        self.buttons = 0;
         self.drag_action = DropEffect::None;
         self.drag_payload = Some(data);
         self.drag_source = Some(source);
@@ -1364,18 +1472,17 @@ impl WindowState {
                         self.with_host(|host, window| host.menu_command(widget, chosen, window));
                 }
             }
+        } else if self.host.is_none() {
+            self.deferred_close = Some((widget, source));
         } else {
-            let _ = self.with_host(|host, window| {
-                host.menu_event(
-                    &mut MenuEvent::Closed {
-                        widget,
-                        source,
-                        command: None,
-                    },
-                    window,
-                )
-            });
+            self.notify_menu_closed(widget, source);
         }
+    }
+
+    fn notify_menu_closed(&mut self, widget: Option<WidgetId>, source: MenuSource) {
+        let _ = self.with_host(|host, window| {
+            host.menu_event(&mut MenuEvent::Closed { widget, source, command: None }, window)
+        });
     }
 
     fn close_submenus(&mut self, keep: usize) {
@@ -1478,9 +1585,8 @@ impl WindowState {
             xdg_surface,
             popup,
             surface_viewport,
-            buffer: None,
-            pool: None,
-            mapped: None,
+            frames: [None, None],
+            repaint: false,
             px_w: 0,
             px_h: 0,
             layout,
@@ -1574,9 +1680,8 @@ impl WindowState {
             xdg_surface,
             popup,
             surface_viewport,
-            buffer: None,
-            pool: None,
-            mapped: None,
+            frames: [None, None],
+            repaint: false,
             px_w: 0,
             px_h: 0,
             layout,
@@ -1599,62 +1704,17 @@ impl WindowState {
     }
 
     fn ensure_menu_buffer(&mut self, index: usize, qh: &QueueHandle<Self>) -> io::Result<()> {
-        let (width, height) = match self.menu.get(index) {
-            Some(popup) => (
-                (popup.layout.size.width * self.scale).ceil().max(1.0) as u16,
-                (popup.viewport * self.scale).ceil().max(1.0) as u16,
-            ),
-            None => return Ok(()),
-        };
-        if self
-            .menu
-            .get(index)
-            .is_some_and(|popup| popup.buffer.is_some() && popup.px_w == width && popup.px_h == height)
-        {
-            self.paint_menu(index);
-            return Ok(());
-        }
-
-        let len = width as usize * height as usize * 4;
-        let file = create_shm_file(len)?;
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let mapped = Mapped {
-            ptr: ptr.cast(),
-            len,
-            file,
-        };
-        let pool = {
-            let shm = self
-                .shm
-                .as_ref()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no wl_shm"))?;
-            shm.create_pool(mapped.file.as_fd(), len as i32, qh, ())
-        };
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            width as i32 * 4,
-            wl_shm::Format::Argb8888,
-            qh,
-            (),
-        );
-        if let Some(popup) = self.menu.get_mut(index) {
-            popup.pool = Some(pool);
-            popup.buffer = Some(buffer);
-            popup.mapped = Some(mapped);
+        let Some(popup) = self.menu.get_mut(index) else { return Ok(()) };
+        let width = (popup.layout.size.width.round().max(1.0) * self.scale).ceil() as u16;
+        let height = (popup.viewport.round().max(1.0) * self.scale).ceil() as u16;
+        if popup.px_w != width || popup.px_h != height {
+            let shm = self.shm.as_ref().ok_or_else(|| io::Error::other("no wl_shm"))?;
+            let mut frames = [None, None];
+            for slot in &mut frames {
+                let (buffer, mapped) = create_frame(shm, width, height, qh)?;
+                *slot = Some(Frame { buffer, mapped, busy: false, stale: None });
+            }
+            popup.frames = frames;
             popup.px_w = width;
             popup.px_h = height;
         }
@@ -1663,12 +1723,16 @@ impl WindowState {
     }
 
     fn paint_menu(&mut self, index: usize) {
-        let Some(popup) = self.menu.get(index) else {
+        let Some(popup) = self.menu.get_mut(index) else {
             return;
         };
-        let (Some(buffer), Some(mapped)) = (popup.buffer.as_ref(), popup.mapped.as_ref()) else {
+        let Some(frame) = popup.frames.iter_mut().flatten().find(|f| !f.busy) else {
+            // Coalesce hover changes while the compositor owns both buffers.
+            popup.repaint = true;
             return;
         };
+        popup.repaint = false;
+        let mapped = &frame.mapped;
         let width = popup.px_w as usize;
         let height = popup.px_h as usize;
         if width == 0 || height == 0 {
@@ -1695,14 +1759,13 @@ impl WindowState {
                 popup.viewport,
             );
         }
-        if let Some(viewport) = popup.surface_viewport.as_ref() {
-            viewport.set_destination(
-                popup.layout.size.width.round().max(1.0) as i32,
-                popup.viewport.round().max(1.0) as i32,
-            );
-        }
-        popup.surface.attach(Some(buffer), 0, 0);
-        popup.surface.damage_buffer(0, 0, width as i32, height as i32);
+        presentation::map_buffer(
+            &popup.surface, popup.surface_viewport.as_ref(),
+            Size::new(popup.layout.size.width, popup.viewport), self.scale,
+        );
+        frame.busy = true;
+        popup.surface.attach(Some(&frame.buffer), 0, 0);
+        presentation::damage(&popup.surface, presentation::bounds(width, height));
         popup.surface.commit();
     }
 
@@ -1747,7 +1810,7 @@ impl WindowState {
     ) -> io::Result<()> {
         let (row, is_submenu) = match self.menu.get(index) {
             Some(popup) => {
-                let row = menu_view::row_at(&popup.layout, point);
+                let row = menu_view::row_at(&popup.layout, Point::new(point.x, point.y + popup.scroll));
                 let submenu = row.is_some_and(|row| {
                     menu_view::enabled_row(&popup.menu, &popup.layout, row)
                         && matches!(
@@ -1858,6 +1921,7 @@ impl WindowState {
 
     fn pointer_motion(&mut self, x: f32, y: f32) {
         self.pointer_pos = Point::new(x, y);
+        let hovered = self.close_hover;
         let chrome = self.chrome_dip();
         if y < chrome {
             self.close_hover = self.close_hit(x, y);
@@ -1873,6 +1937,45 @@ impl WindowState {
                 buttons: self.buttons,
             });
         }
+        self.chrome_dirty |= hovered != self.close_hover;
+    }
+
+    fn cancel_drop(&mut self) {
+        if let Some(pending) = self.pending_drop.take() {
+            pending.offer.destroy();
+            let _ = self.with_host(|host, window| host.drag_leave(window));
+        }
+    }
+
+    fn poll_drop(&mut self, now: Instant) {
+        let Some(pending) = &mut self.pending_drop else {
+            return;
+        };
+        match pending.reader.poll(now) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(_) => return self.cancel_drop(),
+        }
+        let pending = self.pending_drop.take().unwrap();
+        let payload = parse_drop_text(&String::from_utf8_lossy(&pending.reader.bytes), pending.uri);
+        let pos = pending.pos;
+        // Only file drops need a copy for the fallback hook.
+        let _ = self.with_host(|host, window| match payload {
+            DragData::Files(paths) => {
+                let effect = host.drag_drop(DragData::Files(paths.clone()), pos, window);
+                if !effect.accepted() && !paths.is_empty() {
+                    let paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    host.files_dropped(paths, window);
+                }
+            }
+            text => {
+                host.drag_drop(text, pos, window);
+            }
+        });
+        if pending.offer.version() >= 3 {
+            pending.offer.finish();
+        }
+        pending.offer.destroy();
     }
 
     fn drag_point(&self, x: f32, y: f32) -> Point {
@@ -1948,8 +2051,8 @@ impl WindowState {
             (text_size.width + TOOLTIP_PAD_X * 2.0).min(max_width).max(40.0),
             text_size.height + TOOLTIP_PAD_Y * 2.0,
         );
-        let px_w = (size.width * scale).ceil().clamp(1.0, u16::MAX as f32) as u16;
-        let px_h = (size.height * scale).ceil().clamp(1.0, u16::MAX as f32) as u16;
+        let px_w = (size.width.round() * scale).ceil().clamp(1.0, u16::MAX as f32) as u16;
+        let px_h = (size.height.round() * scale).ceil().clamp(1.0, u16::MAX as f32) as u16;
 
         let surface = compositor.create_surface(qh, ());
         let surface_viewport = self
@@ -2057,15 +2160,9 @@ impl WindowState {
                 );
             }
         }
-        if let Some(viewport) = tip.surface_viewport.as_ref() {
-            viewport.set_destination(
-                tip.size.width.round().max(1.0) as i32,
-                tip.size.height.round().max(1.0) as i32,
-            );
-        }
+        presentation::map_buffer(&tip.surface, tip.surface_viewport.as_ref(), tip.size, self.scale);
         tip.surface.attach(Some(&tip.buffer), 0, 0);
-        tip.surface
-            .damage_buffer(0, 0, tip.width_px as i32, tip.height_px as i32);
+        presentation::damage(&tip.surface, presentation::bounds(tip.width_px as usize, tip.height_px as usize));
         tip.surface.commit();
         self.tooltip_popup = Some(tip);
         self.tooltip_hide_at = Some(Instant::now() + Duration::from_millis(TOOLTIP_HIDE_MS));
@@ -2197,7 +2294,7 @@ impl UiHost for WindowHandle<'_> {
 
 impl WindowHandle<'_> {
     pub fn invalidate(&mut self, rect: Rect) {
-        self.state.dirty.push(rect);
+        crate::platform::linux_common::invalidate(&mut self.state.dirty, rect, self.state.size);
         self.state.invalidations = self.state.invalidations.wrapping_add(1);
     }
 
@@ -2247,6 +2344,7 @@ impl WindowHandle<'_> {
     }
 
     pub fn set_animation_timer(&mut self, interval: Option<Duration>) {
+        let interval = interval.map(|period| period.max(Duration::from_millis(1)));
         self.state.animation = interval;
         self.state.next_timer = interval.map(|period| Instant::now() + period);
     }
@@ -2284,8 +2382,9 @@ impl WindowHandle<'_> {
         });
     }
 
-    pub fn menu_click(&mut self, _widget: WidgetId, _command: u32) -> bool {
-        false
+    pub fn menu_click(&mut self, widget: WidgetId, command: u32) -> bool {
+        self.state.pending_click = Some((widget, command));
+        true
     }
 
     pub fn set_menu_bar(&mut self, menu_bar: Option<MenuBarModel>) {
@@ -2297,7 +2396,7 @@ impl WindowHandle<'_> {
     }
 
     pub fn menu_bar_installed(&self) -> bool {
-        self.state.menu_bar.is_some()
+        false
     }
 
     pub fn edit_menu_bar(&mut self, edit: impl FnOnce(&mut MenuBarModel) -> bool) -> bool {
@@ -2329,6 +2428,7 @@ impl WindowHandle<'_> {
         self.state.next_dialog_id = self.state.next_dialog_id.wrapping_add(1).max(1);
         // A popup menu would stay above the dialog; close it.
         self.state.close_menu(None);
+        self.state.repeat.cancel();
         self.state.hide_tooltip();
         let modal = dialog.modal();
         let canceled = dialog.canceled_result();
@@ -2547,15 +2647,19 @@ impl WindowHandle<'_> {
         self.state.a11y.announce(text.into(), assertive);
     }
 
-    pub fn copy_text(&mut self, _text: &str) -> bool {
-        false
+    pub fn copy_text(&mut self, text: &str) -> bool {
+        self.state.write_clipboard(text)
     }
 
     pub fn invalidations(&self) -> u64 {
         self.state.invalidations
     }
 
-    pub fn flush(&mut self) {}
+    pub fn flush(&mut self) {
+        if let Some(connection) = &self.state.connection {
+            let _ = connection.flush();
+        }
+    }
 
     pub fn resync_overlay(&mut self) {}
 
@@ -2575,6 +2679,12 @@ impl WindowHandle<'_> {
 
     pub fn hide(&mut self) {
         self.state.visible = false;
+        self.state.configured = false;
+        self.state.repeat.cancel();
+        self.state.caret_next = None;
+        self.state.frame_callback = None;
+        self.state.hide_tooltip();
+        self.state.dismiss_menu();
         if let Some(surface) = self.state.surface.as_ref() {
             surface.attach(None::<&wl_buffer::WlBuffer>, 0, 0);
             surface.commit();
@@ -2623,6 +2733,10 @@ impl WindowHandle<'_> {
     }
 
     pub fn show(&mut self) {
+        if !self.state.visible && let Some(surface) = &self.state.surface {
+            // Unmapping resets xdg_surface. A new empty commit must precede the buffer.
+            surface.commit();
+        }
         self.state.visible = true;
         self.invalidate_all();
     }
@@ -2648,7 +2762,8 @@ impl WindowHandle<'_> {
         self.state.painter.palette()
     }
 
-    pub fn quit(&mut self, _code: i32) {
+    pub fn quit(&mut self, code: i32) {
+        self.state.exit_code = code;
         self.state.running = false;
     }
 }
@@ -2716,7 +2831,7 @@ fn key_code(code: u32) -> Option<KeyCode> {
     Some(match code {
         14 => KeyCode::Backspace,
         15 => KeyCode::Tab,
-        28 => KeyCode::Enter,
+        28 | 96 => KeyCode::Enter,
         EVDEV_ESC => KeyCode::Escape,
         57 => KeyCode::Space,
         105 => KeyCode::Left,
@@ -2732,7 +2847,7 @@ fn key_code(code: u32) -> Option<KeyCode> {
         59..=68 => KeyCode::Function((code - 59 + 1) as u8),
         87 => KeyCode::Function(11),
         88 => KeyCode::Function(12),
-        2..=11 => KeyCode::Digit((code - 2) as u8),
+        2..=11 => KeyCode::Digit(((code - 1) % 10) as u8),
         // The US punctuation keys keep their Windows OEM virtual-key codes so
         // shortcuts written against them work on every backend.
         12 => KeyCode::Other(0xBD),
@@ -2781,11 +2896,9 @@ fn char_for(code: u32, shift: bool) -> Option<char> {
     }
 }
 
-/// Map a `wl_keyboard.key` wire code (the evdev code plus 8, per the
-/// protocol) to the UI key and the character it produces.
-fn wire_key(wire: u32, shift: bool) -> Option<(KeyCode, Option<char>)> {
-    let code = wire.checked_sub(8)?;
-    Some((key_code(code)?, char_for(code, shift)))
+/// US fallback when the seat does not supply an XKB keymap.
+fn wire_key(evdev: u32, shift: bool) -> Option<(KeyCode, Option<char>)> {
+    Some((key_code(evdev)?, char_for(evdev, shift)))
 }
 
 /// Modifier keys carry no [`KeyCode`]; the handlers track them separately.
@@ -2837,6 +2950,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WindowState {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::GlobalRemove { name } = event {
+            if let Some(i) = state.outputs.iter().position(|o| o.name == name) {
+                let output = state.outputs.remove(i);
+                if output.proxy.version() >= 3 {
+                    output.proxy.release();
+                }
+                state.update_output();
+            }
+            return;
+        }
         let wl_registry::Event::Global {
             name,
             interface,
@@ -2849,6 +2972,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WindowState {
             "wl_compositor" if state.compositor.is_none() => {
                 state.compositor = Some(registry.bind(name, version.min(4), qh, ()));
             }
+            "wp_cursor_shape_manager_v1" if state.input.manager.is_none() => {
+                state.input.manager = Some(registry.bind(name, 1, qh, ()));
+            }
             "wl_shm" if state.shm.is_none() => {
                 state.shm = Some(registry.bind(name, 1, qh, ()));
             }
@@ -2859,9 +2985,13 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WindowState {
                 state.seat = Some(registry.bind(name, version.min(7), qh, ()));
                 state.ensure_text_input(qh);
             }
-            "wl_output" if state.output.is_none() => {
-                state.output = Some(registry.bind(name, version.min(3), qh, ()));
-            }
+            "wl_output" => state.outputs.push(presentation::Output {
+                name,
+                proxy: registry.bind(name, version.min(3), qh, ()),
+                entered: false,
+                factor: 1,
+                pixels: Size::new(1280.0, 800.0),
+            }),
             "zwp_text_input_manager_v3" if state.text_input_manager_v3.is_none() => {
                 state.text_input_manager_v3 = Some(registry.bind(name, 1, qh, ()));
                 state.ensure_text_input(qh);
@@ -2899,18 +3029,6 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for WindowState {
         _state: &mut Self,
         _proxy: &wl_compositor::WlCompositor,
         _event: <wl_compositor::WlCompositor as Proxy>::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<wl_surface::WlSurface, ()> for WindowState {
-    fn event(
-        _state: &mut Self,
-        _proxy: &wl_surface::WlSurface,
-        _event: <wl_surface::WlSurface as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -2957,45 +3075,18 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for WindowState {
                     && frame.buffer == *buffer
                 {
                     frame.busy = false;
+                    return;
                 }
             }
-        }
-    }
-}
-
-impl Dispatch<wl_output::WlOutput, ()> for WindowState {
-    fn event(
-        state: &mut Self,
-        _proxy: &wl_output::WlOutput,
-        event: wl_output::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_output::Event::Mode { width, height, .. } => {
-                if width > 0 && height > 0 {
-                    state.output_px = Size::new(width as f32, height as f32);
-                    state.output_size = Size::new(
-                        width as f32 / state.scale,
-                        height as f32 / state.scale,
-                    );
+            for (index, popup) in state.menu.iter_mut().enumerate() {
+                if let Some(frame) = popup.frames.iter_mut().flatten().find(|f| f.buffer == *buffer) {
+                    frame.busy = false;
+                    if popup.repaint {
+                        state.paint_menu(index);
+                    }
+                    return;
                 }
             }
-            wl_output::Event::Scale { factor } => {
-                // The fractional-scale protocol wins once it reports a scale;
-                // `wl_output.scale` stays the integer fallback on compositors
-                // without `wp_fractional_scale_manager_v1`.
-                if factor > 0 && !state.fractional_active {
-                    state.scale = factor as f32;
-                    state.dpi = 96.0 * state.scale;
-                    state.output_size = Size::new(
-                        state.output_px.width / state.scale,
-                        state.output_px.height / state.scale,
-                    );
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -3022,22 +3113,9 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for WindowState {
         _qh: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            if scale > 0 {
-                // The protocol reports 120ths (120 = 1.0, 180 = 1.5).
-                let scale = fractional_scale(scale);
-                if (state.scale - scale).abs() > 0.001 {
-                    state.scale = scale;
-                    state.dpi = 96.0 * scale;
-                    state.fractional_active = true;
-                    state.output_size = Size::new(
-                        state.output_px.width / scale,
-                        state.output_px.height / scale,
-                    );
-                    // Force `ensure_buffer` to rebuild at the new scale.
-                    state.pixels_w = 0;
-                    state.pixels_h = 0;
-                    state.dirty.push(state.full_rect());
-                }
+            if scale > 0 && state.viewport.is_some() {
+                state.preferred_scale = Some(fractional_scale(scale));
+                state.update_output();
             }
         }
     }
@@ -3106,11 +3184,11 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WindowState {
                 after_length,
             } => state.text_input.v3_delete(before_length, after_length),
             zwp_text_input_v3::Event::Done { serial } => {
-                // A repeated serial carries no new state; the compositor
-                // counts our commits.
-                if serial != state.text_input.last_serial() {
-                    let requests = state.text_input.v3_done(serial);
+                if state.text_enabled && state.text_input.focused() {
+                    let requests = state.text_input.v3_done(serial, state.text_commits);
                     state.apply_text_input(requests);
+                } else {
+                    state.text_input.reset_pending();
                 }
             }
             _ => {}
@@ -3182,12 +3260,17 @@ impl Dispatch<wl_seat::WlSeat, ()> for WindowState {
             let WEnum::Value(capabilities) = capabilities else {
                 return;
             };
-            if capabilities.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
-                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            if capabilities.contains(wl_seat::Capability::Keyboard) {
+                state.keyboard.get_or_insert_with(|| seat.get_keyboard(qh, ()));
+            } else if let Some(keyboard) = state.keyboard.take() {
+                state.repeat.cancel();
+                state.layout = None;
+                state.modifiers = 0;
+                if keyboard.version() >= 3 {
+                    keyboard.release();
+                }
             }
-            if capabilities.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
-                state.pointer = Some(seat.get_pointer(qh, ()));
-            }
+            state.pointer_devices(seat, capabilities, qh);
             state.ensure_data_device(qh);
         }
     }
@@ -3203,9 +3286,24 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                state.repeat.cancel();
+                state.layout = match format {
+                    WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) => {
+                        keyboard::Layout::read(fd.into(), size)
+                    }
+                    _ => None,
+                };
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => state.repeat.configure(rate, delay),
             wl_keyboard::Event::Modifiers {
-                mods_depressed, ..
-            } => state.modifiers = mods_depressed,
+                mods_depressed, mods_latched, mods_locked, group, ..
+            } => {
+                state.modifiers = match &mut state.layout {
+                    Some(layout) => layout.update(mods_depressed, mods_latched, mods_locked, group),
+                    None => mods_depressed | mods_latched | mods_locked,
+                };
+            }
             wl_keyboard::Event::Enter { surface, .. } => {
                 // A menu popup holds the keyboard grab while it is open; the
                 // window itself is still the active one, so only the main
@@ -3213,16 +3311,24 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                 let main = state.surface.as_ref() == Some(&surface);
                 if main && !state.active {
                     state.active = true;
+                    state.caret_on = true;
+                    state.caret_next = state.caret.map(|_| Instant::now() + Duration::from_millis(530));
                     state.dispatch(UiEvent::Focus(true));
                     let _ = state.with_host(|host, window| host.activated(true, window));
                 }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
+                state.repeat.cancel();
+                if let Some(layout) = &mut state.layout {
+                    layout.reset_compose();
+                }
                 // The main surface loses the keyboard to its own popup when a
                 // menu opens; that is not a window focus loss.
                 let main = state.surface.as_ref() == Some(&surface);
                 if main && !state.menus_open() && state.active {
                     state.active = false;
+                    state.caret_on = false;
+                    state.caret_next = None;
                     state.modifiers = 0;
                     state.alt_tap_pending = false;
                     state.hide_tooltip();
@@ -3239,108 +3345,128 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                 state: key_state,
                 ..
             } => {
-                if state.modal_dialogs > 0 {
-                    return;
-                }
                 state.last_serial = serial;
-                let (ctrl, shift, alt) = (
-                    state.modifiers & 4 != 0,
-                    state.modifiers & 1 != 0,
-                    state.modifiers & 8 != 0,
-                );
-                let evdev = key.checked_sub(8).unwrap_or(0);
-                let alt_key = matches!(evdev, 56 | 100);
                 match key_state {
-                    WEnum::Value(wl_keyboard::KeyState::Pressed) => {
-                        // Modifier keys have no KeyCode; Alt bookkeeping runs
-                        // before the key table (the Windows SYSKEY rule).
-                        if alt_key {
-                            state.alt_tap_pending = true;
-                            return;
-                        }
-                        if is_modifier_evdev(evdev) {
-                            return;
-                        }
-                        state.alt_tap_pending = false;
-                        if std::mem::take(&mut state.alt_underlines) {
-                            state.dispatch(UiEvent::Alt(false));
-                        }
-                        // Shortcut capture consumes every non-modifier key.
-                        if state.hotkey_capture {
-                            if evdev == 1 {
-                                state.finish_hotkey_capture(None);
-                            } else if let Some((code, _)) = wire_key(key, shift) {
-                                let vk = code.to_vk().unwrap_or(0);
-                                let hotkey = Hotkey::from_vk(hotkey_modifiers(state), vk);
-                                if hotkey.is_global_safe() {
-                                    state.finish_hotkey_capture(Some(hotkey));
-                                }
-                            }
-                            return;
-                        }
-                        let Some((code, ch)) = wire_key(key, shift) else {
-                            return;
-                        };
-                        let vk = code.to_vk().unwrap_or(0);
-                        // Window accelerators win over the focused widget.
-                        if let Some(command) =
-                            hotkey_command(&state.window_hotkeys, vk, hotkey_modifiers(state))
-                        {
-                            let _ = state.with_host(|host, window| {
-                                host.menu_bar_command(command, window)
-                            });
-                            return;
-                        }
-                        let event = KeyEvent {
-                            code,
-                            vk,
-                            ctrl,
-                            shift,
-                            alt,
-                            repeat: false,
-                        };
-                        if state.menus_open() {
-                            state.menu_key(code, ch, _qh);
-                            return;
-                        }
-                        state.dispatch(UiEvent::Key(event));
-                        if let Some(ch) = ch {
-                            if !ctrl && !alt {
-                                state.dispatch(UiEvent::Char(ch));
-                            }
-                        }
-                    }
-                    WEnum::Value(wl_keyboard::KeyState::Released) => {
-                        if alt_key {
-                            // A bare Alt release turns the access-key
-                            // underlines on; a chord cleared the tap first.
-                            if state.alt_tap_pending {
-                                state.alt_tap_pending = false;
-                                if !state.alt_underlines {
-                                    state.alt_underlines = true;
-                                    state.dispatch(UiEvent::Alt(true));
-                                }
-                            }
-                            return;
-                        }
-                        let Some((code, _)) = wire_key(key, shift) else {
-                            return;
-                        };
-                        let vk = code.to_vk().unwrap_or(0);
-                        state.dispatch(UiEvent::KeyUp(KeyEvent {
-                            code,
-                            vk,
-                            ctrl,
-                            shift,
-                            alt,
-                            repeat: false,
-                        }));
+                    WEnum::Value(wl_keyboard::KeyState::Released) => state.repeat.release(key),
+                    WEnum::Value(wl_keyboard::KeyState::Pressed) if !is_modifier_evdev(key) => {
+                        state.repeat.cancel();
                     }
                     _ => {}
                 }
+                handle_key(state, key, key_state, false, _qh);
             }
             _ => {}
         }
+    }
+}
+
+fn handle_key(
+    state: &mut WindowState,
+    key: u32,
+    key_state: WEnum<wl_keyboard::KeyState>,
+    repeat: bool,
+    qh: &QueueHandle<WindowState>,
+) {
+    if state.modal_dialogs > 0 {
+        return;
+    }
+    let (ctrl, shift, alt) = (
+        state.modifiers & 4 != 0,
+        state.modifiers & 1 != 0,
+        state.modifiers & 8 != 0,
+    );
+    let evdev = key;
+    let alt_key = matches!(evdev, 56 | 100);
+    match key_state {
+        WEnum::Value(wl_keyboard::KeyState::Pressed) => {
+            // Modifier keys have no KeyCode; Alt bookkeeping runs
+            // before the key table (the Windows SYSKEY rule).
+            if alt_key {
+                state.alt_tap_pending = true;
+                return;
+            }
+            if is_modifier_evdev(evdev) {
+                return;
+            }
+            state.alt_tap_pending = false;
+            if std::mem::take(&mut state.alt_underlines) {
+                state.dispatch(UiEvent::Alt(false));
+            }
+            // Shortcut capture consumes every non-modifier key.
+            if state.hotkey_capture {
+                if evdev == 1 {
+                    state.finish_hotkey_capture(None);
+                } else if let Some((code, _)) = keyboard::translate(&mut state.layout, key, shift, false) {
+                    let vk = code.to_vk().unwrap_or(0);
+                    let hotkey = Hotkey::from_vk(hotkey_modifiers(state), vk);
+                    if hotkey.is_global_safe() {
+                        state.finish_hotkey_capture(Some(hotkey));
+                    }
+                }
+                return;
+            }
+            let Some((code, ch)) = keyboard::translate(&mut state.layout, key, shift, !ctrl && !alt) else {
+                return;
+            };
+            let vk = code.to_vk().unwrap_or(0);
+            // Window accelerators win over the focused widget.
+            if let Some(command) =
+                hotkey_command(&state.window_hotkeys, vk, hotkey_modifiers(state))
+            {
+                let _ = state.with_host(|host, window| {
+                    host.menu_bar_command(command, window)
+                });
+                return;
+            }
+            let event = KeyEvent {
+                code,
+                vk,
+                ctrl,
+                shift,
+                alt,
+                repeat,
+            };
+            if !repeat && state.layout.as_ref().is_none_or(|layout| layout.repeats(key)) {
+                state.repeat.press(key, Instant::now());
+            }
+            if state.menus_open() {
+                state.menu_key(code, ch, qh);
+                return;
+            }
+            state.dispatch(UiEvent::Key(event));
+            if let Some(ch) = ch {
+                if !ctrl && !alt {
+                    state.dispatch(UiEvent::Char(ch));
+                }
+            }
+        }
+        WEnum::Value(wl_keyboard::KeyState::Released) => {
+            if alt_key {
+                // A bare Alt release turns the access-key
+                // underlines on; a chord cleared the tap first.
+                if state.alt_tap_pending {
+                    state.alt_tap_pending = false;
+                    if !state.alt_underlines {
+                        state.alt_underlines = true;
+                        state.dispatch(UiEvent::Alt(true));
+                    }
+                }
+                return;
+            }
+            let Some((code, _)) = keyboard::translate(&mut state.layout, key, shift, false) else {
+                return;
+            };
+            let vk = code.to_vk().unwrap_or(0);
+            state.dispatch(UiEvent::KeyUp(KeyEvent {
+                code,
+                vk,
+                ctrl,
+                shift,
+                alt,
+                repeat: false,
+            }));
+        }
+        _ => {}
     }
 }
 
@@ -3365,10 +3491,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 surface_x,
                 surface_y,
             } => {
-                state.last_serial = serial;
+                state.input.enter(serial);
                 state.pointer_surface = Some(surface);
                 let point = Point::new(surface_x as f32, surface_y as f32);
                 if let Some(index) = state.menu_under_pointer() {
+                    state.pointer_pos = point;
                     let _ = state.menu_hover(index, point, _qh);
                 } else {
                     state.pointer_motion(point.x, point.y);
@@ -3381,26 +3508,31 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
             } => {
                 let point = Point::new(surface_x as f32, surface_y as f32);
                 if let Some(index) = state.menu_under_pointer() {
+                    state.pointer_pos = point;
                     let _ = state.menu_hover(index, point, _qh);
                 } else {
                     state.pointer_motion(point.x, point.y);
                 }
             }
             wl_pointer::Event::Leave { .. } => {
+                state.input.leave();
                 state.hide_tooltip();
                 if state.menu_under_pointer().is_none() {
-                    state.close_hover = false;
+                    state.chrome_dirty |= std::mem::take(&mut state.close_hover);
                     state.in_content = false;
                     state.dispatch(UiEvent::PointerLeave);
                 }
+                state.pointer_surface = None;
             }
             wl_pointer::Event::Button {
+                time,
                 serial,
                 button,
                 state: button_state,
                 ..
             } => {
                 state.last_serial = serial;
+                state.pointer_kind(crate::event::PointerKind::Mouse);
                 let button = match button {
                     0x110 => Some(MouseButton::Left),
                     0x111 => Some(MouseButton::Right),
@@ -3423,7 +3555,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                         let row = state
                             .menu
                             .get(index)
-                            .and_then(|popup| menu_view::row_at(&popup.layout, Point::new(x, y)));
+                            .and_then(|popup| menu_view::row_at(&popup.layout, Point::new(x, y + popup.scroll)));
                         if let Some(row) = row {
                             if state.menu.get(index).is_some_and(|popup| {
                                 menu_view::enabled_row(&popup.menu, &popup.layout, row)
@@ -3442,6 +3574,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                         if std::mem::take(&mut state.alt_underlines) {
                             state.dispatch(UiEvent::Alt(false));
                         }
+                        if button == MouseButton::Left && !state.server_decorated
+                            && state.visual == WindowVisualState::Normal
+                            && let Some(edge) = pointer::resize_edge(state.pointer_pos, state.total)
+                            && let (Some(seat), Some(top)) = (&state.seat, &state.toplevel)
+                        {
+                            top.resize(seat, serial, edge);
+                            return;
+                        }
                         if y < chrome {
                             if state.close_hit(x, y) {
                                 state.request_close();
@@ -3453,14 +3593,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                             return;
                         }
                         state.buttons |= bit;
-                        state.dispatch(UiEvent::PointerDown {
-                            pos: Point::new(x, y - chrome),
-                            button,
-                            modifiers,
-                        });
+                        let pos = Point::new(x, y - chrome);
+                        state.dispatch(UiEvent::PointerDown { pos, button, modifiers });
+                        if state.input.double_click(time, pos, button) {
+                            state.dispatch(UiEvent::PointerDoubleClick { pos, button });
+                        }
                     }
                     WEnum::Value(wl_pointer::ButtonState::Released) => {
-                        if y < chrome {
+                        state.pointer_press_serial = None;
+                        if state.buttons & bit == 0 {
                             return;
                         }
                         state.buttons &= !bit;
@@ -3475,7 +3616,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
             }
             wl_pointer::Event::Axis { axis, value, .. } => {
                 if let Some(index) = state.menu_under_pointer() {
-                    let delta = (-value as f32 / 10.0 * wheel_lines()).round();
+                    let delta = -value as f32 / 10.0 * wheel_lines();
                     state.menu_scroll(index, delta * 20.0);
                     return;
                 }
@@ -3484,7 +3625,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 if y < chrome {
                     return;
                 }
-                let delta = (-value as f32 / 10.0 * wheel_lines()).round();
+                let delta = -value as f32 / 10.0 * wheel_lines();
                 let (delta_x, delta_y) = match axis {
                     WEnum::Value(wl_pointer::Axis::VerticalScroll) => (0.0, delta),
                     WEnum::Value(wl_pointer::Axis::HorizontalScroll) => (delta, 0.0),
@@ -3527,12 +3668,16 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WindowState {
         match event {
             wl_data_device::Event::DataOffer { .. } => state.pending_mimes.clear(),
             wl_data_device::Event::Selection { id } => {
+                if let Some(previous) = state.clipboard_offer.take() {
+                    previous.destroy();
+                }
                 state.clipboard_mimes = std::mem::take(&mut state.pending_mimes);
                 state.clipboard_offer = id;
             }
             wl_data_device::Event::Enter {
                 serial, x, y, id, ..
             } => {
+                state.cancel_drop();
                 state.drag_offer = None;
                 state.drag_mimes = std::mem::take(&mut state.pending_mimes);
                 let Some(offer) = id else {
@@ -3549,10 +3694,12 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WindowState {
                 state.drag_pos = state.drag_point(x as f32, y as f32);
                 state.drag_entered = true;
                 offer.accept(serial, Some(mime.to_string()));
-                offer.set_actions(
-                    wl_data_device_manager::DndAction::Copy,
-                    wl_data_device_manager::DndAction::Copy,
-                );
+                if offer.version() >= 3 {
+                    offer.set_actions(
+                        wl_data_device_manager::DndAction::Copy,
+                        wl_data_device_manager::DndAction::Copy,
+                    );
+                }
                 state.drag_offer = Some(offer);
                 let payload = state.drag_hint();
                 let pos = state.drag_pos;
@@ -3585,34 +3732,18 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WindowState {
                 let Some(offer) = state.drag_offer.take() else {
                     return;
                 };
-                let mime = state.drag_mime.take();
-                let uri = state.drag_uri;
-                let connection = state.connection.clone();
-                let text = mime.and_then(|mime| read_offer(&offer, &mime, connection.as_ref()));
-                let payload = match text {
-                    Some(text) => parse_drop_text(&text, uri),
-                    None => state.drag_hint(),
-                };
-                let pos = state.drag_pos;
-                let effect = state
-                    .with_host(|host, window| host.drag_drop(payload.clone(), pos, window))
-                    .unwrap_or(DropEffect::None);
-                // A drop no widget claimed still reports its files, mirroring
-                // `WM_DROPFILES` on Windows and the XDND target.
-                if !effect.accepted() {
-                    if let DragData::Files(paths) = &payload {
-                        if !paths.is_empty() {
-                            let paths: Vec<String> = paths
-                                .iter()
-                                .map(|path| path.to_string_lossy().into_owned())
-                                .collect();
-                            let _ = state
-                                .with_host(|host, window| host.files_dropped(paths, window));
-                        }
-                    }
+                if let (Some(mime), Ok((reader, write))) = (state.drag_mime.take(), DropReader::new()) {
+                    offer.receive(mime, write.as_fd());
+                    state.pending_drop = Some(PendingDrop {
+                        offer,
+                        reader,
+                        pos: state.drag_pos,
+                        uri: state.drag_uri,
+                    });
+                } else {
+                    offer.destroy();
+                    let _ = state.with_host(|host, window| host.drag_leave(window));
                 }
-                offer.finish();
-                offer.destroy();
                 state.drag_entered = false;
                 state.drag_uri = false;
                 state.drag_mimes.clear();
@@ -3659,14 +3790,17 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WindowState {
                         DragData::Text(text) if is_text_mime(&mime_type) => text.clone(),
                         DragData::Text(_) => String::new(),
                     })
-                } else if is_text_mime(&mime_type) {
+                } else if state.data_source.as_ref() == Some(source) && is_text_mime(&mime_type) {
                     Some(state.clipboard.clone())
                 } else {
                     None
                 };
                 if let Some(data) = data {
-                    let mut file = std::fs::File::from(fd);
-                    let _ = file.write_all(data.as_bytes());
+                    // A receiver may drain its pipe slowly. Never block input
+                    // or frame callbacks while it reads a large selection.
+                    let _ = std::thread::Builder::new().name("wayland-transfer".into()).spawn(move || {
+                        let _ = std::fs::File::from(fd).write_all(data.as_bytes());
+                    });
                 }
             }
             wl_data_source::Event::Cancelled => {
@@ -3676,8 +3810,12 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WindowState {
                     state.drag_action = DropEffect::None;
                     let _ = state
                         .with_host(|host, window| host.drag_finished(DropEffect::None, window));
-                } else {
+                } else if state.data_source.as_ref() == Some(source) {
                     state.data_source = None;
+                    state.clipboard.clear();
+                }
+                if source.is_alive() {
+                    source.destroy();
                 }
             }
             wl_data_source::Event::Action { dnd_action } => {
@@ -3688,6 +3826,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WindowState {
             wl_data_source::Event::DndFinished => {
                 if is_drag {
                     let effect = state.drag_action;
+                    source.destroy();
                     state.drag_source = None;
                     state.drag_payload = None;
                     state.drag_action = DropEffect::None;
@@ -3814,6 +3953,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for WindowState {
         if let xdg_surface::Event::Configure { serial } = event {
             xdg_surface.ack_configure(serial);
             state.configured = true;
+            if state.started && !state.visible {
+                return;
+            }
             state.visible = true;
             if !state.started {
                 state.started = true;
@@ -3836,9 +3978,16 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WindowState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            xdg_toplevel::Event::Configure { width, height, .. } => {
-                if width > 0 && height > 0 {
-                    state.pending = Some((width as u16, height as u16));
+            xdg_toplevel::Event::Configure { width, height, states } => {
+                let maximized = states.chunks_exact(4).any(|bytes| {
+                    u32::from_ne_bytes(bytes.try_into().unwrap()) == xdg_toplevel::State::Maximized as u32
+                });
+                state.visual = if maximized { WindowVisualState::Maximized } else { WindowVisualState::Normal };
+                // Zero on either axis leaves just that dimension to the client.
+                if width > 0 || height > 0 {
+                    let (w, h) = state.logical_total();
+                    let axis = |v: i32, fallback| if v > 0 { v.min(u16::MAX as i32) as u16 } else { fallback };
+                    state.pending = Some((axis(width, w), axis(height, h)));
                 }
             }
             xdg_toplevel::Event::Close => {
@@ -4054,7 +4203,7 @@ impl WindowBuilder {
 
     #[cfg(feature = "custom-backend")]
     pub fn custom_backend(
-        mut self,
+        self,
         _backend: Box<dyn crate::backend::custom::CustomBackend>,
     ) -> Self {
         self
@@ -4137,10 +4286,10 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         shm: None,
         wm_base: None,
         seat: None,
-        output: None,
+        outputs: Vec::new(),
         fractional_manager: None,
         fractional: None,
-        fractional_active: false,
+        preferred_scale: None,
         viewporter: None,
         viewport: None,
         exporter: None,
@@ -4160,6 +4309,8 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         ime_enabled,
         ime_active: false,
         caret: None,
+        caret_on: true,
+        caret_next: None,
         clear_composition: false,
         decoration_manager: None,
         decoration: None,
@@ -4168,6 +4319,9 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         xdg_surface: None,
         toplevel: None,
         keyboard: None,
+        layout: None,
+        repeat: keyboard::Repeat::default(),
+        input: pointer::Pointer::default(),
         pointer: None,
         pointer_surface: None,
         data_manager: None,
@@ -4183,6 +4337,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         drag_uri: false,
         drag_pos: Point::new(0.0, 0.0),
         drag_entered: false,
+        pending_drop: None,
         drag_source: None,
         drag_payload: None,
         drag_action: DropEffect::None,
@@ -4193,14 +4348,17 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         last_serial: 0,
         menu: Vec::new(),
         pending_menu: None,
+        pending_click: None,
         menu_widget: None,
         menu_source: MenuSource::Programmatic,
         menu_deadline: None,
+        deferred_close: None,
         type_ahead: TypeAhead::default(),
-        output_px: Size::new(1280.0, 800.0),
         output_size: Size::new(1280.0, 800.0),
         buffers: [None, None],
         last_frame: None,
+        frame_callback: None,
+        chrome_dirty: true,
         scale: 1.0,
         dpi: 96.0,
         size: builder.size,
@@ -4214,6 +4372,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         configured: false,
         pending: None,
         running: true,
+        exit_code: 0,
         started: false,
         loaded: false,
         active: false,
@@ -4270,6 +4429,20 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
             let logical = state.logical_total();
             state.ensure_buffer(logical, &qh)?;
         }
+        let now = Instant::now();
+        if state.caret_next.is_some_and(|deadline| now >= deadline) {
+            state.caret_on = !state.caret_on;
+            state.caret_next = state.caret.map(|_| now + Duration::from_millis(530));
+            if let Some(rect) = state.caret {
+                crate::platform::linux_common::invalidate(&mut state.dirty, rect, state.size);
+            }
+        }
+        state.poll_drop(now);
+        state.tick_touch(now);
+        state.apply_cursor();
+        if let Some(key) = state.repeat.tick(Instant::now()) {
+            handle_key(&mut state, key, WEnum::Value(wl_keyboard::KeyState::Pressed), true, &qh);
+        }
         if let Some(period) = state.animation {
             let now = Instant::now();
             if state.next_timer.is_none_or(|at| now >= at) {
@@ -4294,22 +4467,44 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         {
             state.hide_tooltip();
         }
+        if let Some((widget, mut command)) = state.pending_click.take() {
+            let source = if state.menu_widget == Some(widget) {
+                state.menu_source
+            } else {
+                MenuSource::Programmatic
+            };
+            let _ = state.with_host(|host, window| {
+                let decision = host.menu_event(&mut MenuEvent::Selected {
+                    widget: Some(widget), source, command: &mut command,
+                }, window);
+                if decision != MenuDecision::Handled {
+                    host.menu_command(widget, command, window);
+                }
+            });
+        }
         state.open_pending_menu(&qh)?;
         if state.configured {
             state.paint()?;
         }
+        state.flush_text_input();
         conn.flush()
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
 
-        let timeout = [state.next_timer, state.tooltip_due, state.tooltip_hide_at]
+        if !state.running {
+            break;
+        }
+        if state.pending_click.is_some() || state.pending_menu.is_some() {
+            continue;
+        }
+        let timeout = [
+            state.next_timer, state.tooltip_due, state.tooltip_hide_at, state.caret_next,
+            state.menu_deadline, state.repeat.deadline(), state.input.long_press,
+            state.pending_drop.as_ref().map(|drop| drop.reader.deadline),
+        ]
             .into_iter()
             .flatten()
             .min()
-            .map(|at| {
-                at.saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(1000) as i32
-            })
+            .map(|at| crate::platform::linux_common::poll_timeout(at.saturating_duration_since(Instant::now())))
             .unwrap_or(-1);
         let guard = match queue.prepare_read() {
             Some(guard) => guard,
@@ -4334,14 +4529,34 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
                 revents: 0,
             },
             libc::pollfd {
+                fd: state.pending_drop.as_ref().map_or(-1, |drop| drop.reader.pipe.as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
                 fd: state.a11y_wake_read.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
-        if ready > 0 && fds[0].revents & libc::POLLIN != 0 {
-            let _ = guard.read();
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "Wayland compositor disconnected"));
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            if let Err(error) = guard.read() {
+                match error {
+                    wayland_client::backend::WaylandError::Io(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    error => return Err(io::Error::other(error)),
+                }
+            }
         } else {
             drop(guard);
         }
@@ -4355,6 +4570,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
             state.refresh_a11y();
         }
     }
+    let _ = state.with_host(|host, window| host.destroying(window));
     // The dialog-parent objects are only meaningful while the window lives;
     // revoking them keeps the compositor's bookkeeping tidy.
     if let Some(imported) = state.imported.take() {
@@ -4370,7 +4586,7 @@ fn run(builder: WindowBuilder) -> io::Result<i32> {
         importer.destroy();
     }
     let _ = conn.flush();
-    Ok(0)
+    Ok(state.exit_code)
 }
 
 fn create_window(
@@ -4397,6 +4613,7 @@ fn create_window(
     let fractional = state
         .fractional_manager
         .as_ref()
+        .filter(|_| viewport.is_some())
         .map(|manager| manager.get_fractional_scale(&surface, qh, ()));
     let xdg_surface = wm_base.get_xdg_surface(&surface, qh, ());
     let toplevel = xdg_surface.get_toplevel(qh, ());
@@ -4423,6 +4640,7 @@ fn create_window(
     state.toplevel = Some(toplevel);
     state.viewport = viewport;
     state.fractional = fractional;
+    state.update_output();
     Ok(())
 }
 
@@ -4431,7 +4649,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wire_keycodes_are_offset_by_eight() {
+    fn wire_keycodes_are_evdev_codes() {
         for (evdev, key) in [
             (1, KeyCode::Escape),
             (14, KeyCode::Backspace),
@@ -4450,7 +4668,7 @@ mod tests {
             (111, KeyCode::Delete),
         ] {
             assert_eq!(
-                wire_key(evdev + 8, false).map(|(code, _)| code),
+                wire_key(evdev, false).map(|(code, _)| code),
                 Some(key),
                 "evdev {evdev}"
             );
@@ -4491,12 +4709,12 @@ mod tests {
         for (evdev, index) in LETTERS {
             let lower = (b'a' + index) as char;
             assert_eq!(
-                wire_key(evdev + 8, false),
+                wire_key(evdev, false),
                 Some((KeyCode::Letter(index), Some(lower))),
                 "evdev {evdev}"
             );
             assert_eq!(
-                wire_key(evdev + 8, true),
+                wire_key(evdev, true),
                 Some((KeyCode::Letter(index), Some(lower.to_ascii_uppercase()))),
                 "evdev {evdev} with shift"
             );
@@ -4505,23 +4723,57 @@ mod tests {
 
     #[test]
     fn digits_punctuation_and_space_type_their_characters() {
-        assert_eq!(wire_key(2 + 8, false), Some((KeyCode::Digit(0), Some('1'))));
-        assert_eq!(wire_key(2 + 8, true), Some((KeyCode::Digit(0), Some('!'))));
-        assert_eq!(wire_key(11 + 8, false), Some((KeyCode::Digit(9), Some('0'))));
-        assert_eq!(wire_key(11 + 8, true), Some((KeyCode::Digit(9), Some(')'))));
-        assert_eq!(wire_key(57 + 8, false), Some((KeyCode::Space, Some(' '))));
-        assert_eq!(wire_key(12 + 8, false), Some((KeyCode::Other(0xBD), Some('-'))));
-        assert_eq!(wire_key(12 + 8, true), Some((KeyCode::Other(0xBD), Some('_'))));
-        assert_eq!(wire_key(53 + 8, false), Some((KeyCode::Other(0xBF), Some('/'))));
-        assert_eq!(wire_key(53 + 8, true), Some((KeyCode::Other(0xBF), Some('?'))));
+        assert_eq!(wire_key(2, false), Some((KeyCode::Digit(1), Some('1'))));
+        assert_eq!(wire_key(2, true), Some((KeyCode::Digit(1), Some('!'))));
+        assert_eq!(wire_key(11, false), Some((KeyCode::Digit(0), Some('0'))));
+        assert_eq!(wire_key(11, true), Some((KeyCode::Digit(0), Some(')'))));
+        assert_eq!(wire_key(57, false), Some((KeyCode::Space, Some(' '))));
+        assert_eq!(wire_key(12, false), Some((KeyCode::Other(0xBD), Some('-'))));
+        assert_eq!(wire_key(12, true), Some((KeyCode::Other(0xBD), Some('_'))));
+        assert_eq!(wire_key(53, false), Some((KeyCode::Other(0xBF), Some('/'))));
+        assert_eq!(wire_key(53, true), Some((KeyCode::Other(0xBF), Some('?'))));
     }
 
     #[test]
-    fn unmapped_and_underflow_keys_are_ignored() {
+    fn unmapped_keys_are_ignored() {
         // Modifier keys are tracked by the `modifiers` event, not dispatched.
-        assert_eq!(wire_key(42 + 8, false), None);
-        // A code below the wire offset cannot be an evdev key.
-        assert_eq!(wire_key(7, false), None);
+        assert_eq!(wire_key(42, false), None);
+        assert_eq!(wire_key(0, false), None);
+    }
+
+    #[test]
+    fn drop_waits_for_eof_even_across_split_utf8_characters() {
+        let (mut reader, write) = DropReader::new().unwrap();
+        let mut writer = std::fs::File::from(write);
+        let now = Instant::now();
+        let bytes = "竹".as_bytes();
+        assert!(!reader.poll(now).unwrap());
+        writer.write_all(&bytes[..1]).unwrap();
+        assert!(!reader.poll(now).unwrap());
+        assert!(!reader.poll(now).unwrap());
+        writer.write_all(&bytes[1..]).unwrap();
+        drop(writer);
+        assert!(!reader.poll(now).unwrap());
+        assert!(reader.poll(now).unwrap());
+        assert_eq!(reader.bytes, bytes);
+    }
+
+    #[test]
+    fn stalled_and_empty_transfers_are_not_drops() {
+        let (mut reader, write) = DropReader::new().unwrap();
+        let mut writer = std::fs::File::from(write);
+        writer.write_all(b"prefix").unwrap();
+        assert!(!reader.poll(Instant::now()).unwrap());
+        assert!(reader.poll(reader.deadline).is_err());
+        let (mut reader, write) = DropReader::new().unwrap();
+        drop(write);
+        assert!(reader.poll(Instant::now()).is_err());
+    }
+
+    #[test]
+    fn plain_text_drops_preserve_spacing_and_literal_urls() {
+        let text = "  # header\n\nfile:///tmp/example\n  ";
+        assert_eq!(parse_drop_text(text, false), DragData::text(text));
     }
 
     #[test]

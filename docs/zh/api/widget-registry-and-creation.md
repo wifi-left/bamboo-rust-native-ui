@@ -45,7 +45,7 @@ impl<M> WidgetRegistry<M> {
 ```
 
 `new()` 是空的：此时文档中的 `type` 条目会变成 `xml.type.unknown`。`register` 会替换同名
-工厂。`standard()` 安装 `STANDARD_TYPES` 中的全部 62 个文档化控件；值上报控件（`toggle`、
+工厂。`standard()` 安装 `STANDARD_TYPES` 中的全部 65 个文档化控件；值上报控件（`toggle`、
 `slider`，以及任何在每次回调时产出同一消息的创建型控件）在每次变化时都会报告其命令，因此
 `standard()` 要求 `M: Clone`。
 
@@ -58,13 +58,13 @@ pub const STANDARD_TYPES: &[&str] = &[
     "checkbox", "radio-button", "radio-group", "search-box", "text-edit",
     "number-input", "combo-box", "multi-select-list",
     // 控件
-    "button", "toggle", "segmented", "tabs", "slider", "progress", "pager",
-    "color-swatch",
+    "button", "toggle", "segmented", "steps", "tag-group", "tabs", "slider",
+    "progress", "pager", "color-swatch",
     // 选择器
     "color-picker", "date-picker", "time-picker",
     // 数据
-    "sparkline", "gauge", "rating-stars", "list-view", "table", "tree-view",
-    "property-grid",
+    "sparkline", "level-meter", "gauge", "rating-stars", "list-view", "table",
+    "tree-view", "property-grid",
     // 导航
     "accordion", "breadcrumb", "nav-rail", "splitter",
     // 反馈

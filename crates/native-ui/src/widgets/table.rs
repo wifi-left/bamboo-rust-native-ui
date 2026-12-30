@@ -204,6 +204,9 @@ pub struct Table<M> {
     id: WidgetId,
     rect: Rect,
     columns: Vec<TableColumn>,
+    /// Trailing column edges as cumulative (fixed DIPs, flex count).
+    /// Resizing the viewport only changes the flex multiplier.
+    edges: Vec<(f32, usize)>,
     rows: Vec<TableRow>,
     header_height: f32,
     row_height: f32,
@@ -250,6 +253,8 @@ pub struct Table<M> {
     on_column_resize: Option<Box<dyn Fn(usize, f32) -> M>>,
     on_column_reorder: Option<Box<dyn Fn(usize, usize) -> M>>,
     on_cell_edit: Option<Box<dyn Fn(usize, usize, String) -> M>>,
+    // A release can commit an edit and select another row.
+    extra: Option<M>,
 }
 
 /// A header-divider drag: the fixed column being widened and the press offset.
@@ -293,6 +298,7 @@ impl<M> Table<M> {
             id: WidgetId::new(id),
             rect: Rect::from_xywh(0.0, 0.0, 480.0, 260.0),
             columns: Vec::new(),
+            edges: Vec::new(),
             rows: Vec::new(),
             header_height: 30.0,
             row_height: 32.0,
@@ -326,12 +332,12 @@ impl<M> Table<M> {
             on_column_resize: None,
             on_column_reorder: None,
             on_cell_edit: None,
+            extra: None,
         }
     }
 
     pub fn columns(mut self, columns: Vec<TableColumn>) -> Self {
-        self.columns = columns;
-        self.clamp_sort();
+        self.set_columns(columns);
         self
     }
 
@@ -603,11 +609,13 @@ impl<M> Table<M> {
 
     /// Cell text, or `None` for an out-of-range cell.
     pub fn cell_text(&self, row: usize, column: usize) -> Option<&str> {
-        self.rows.get(row).map(|row| row.cell(column))
+        self.columns.get(column)?;
+        Some(self.rows.get(row)?.cell(column))
     }
 
     /// Client rectangle of a cell, clipped to the scrolling body. The
-    /// application can use it to place its own editor over a cell.
+    /// application can use it to place its own editor over a cell. Returns
+    /// `None` for an unknown or fully offscreen cell.
     pub fn cell_rect(&self, row: usize, column: usize) -> Option<Rect> {
         if row >= self.rows.len() || column >= self.columns.len() {
             return None;
@@ -616,7 +624,7 @@ impl<M> Table<M> {
         let top = body.top + row as f32 * self.row_height - self.scroll;
         let (left, width) = self.column_span(column)?;
         let rect = Rect::new(left, top, left + width, top + self.row_height);
-        Some(rect.intersect(self.content_rect()).unwrap_or(rect))
+        rect.intersect(self.content_rect())
     }
 
     /// Whether an inline cell session is open.
@@ -654,7 +662,7 @@ impl<M> Table<M> {
             return false;
         }
         column.width = width;
-        self.clamp_scroll();
+        self.rebuild_edges();
         true
     }
 
@@ -674,6 +682,24 @@ impl<M> Table<M> {
         }
         let column = self.columns.remove(from);
         self.columns.insert(to, column);
+        // Trailing cells are implicitly empty. Only materialise gaps when
+        // moving a real cell past the end of a short row.
+        for row in &mut self.rows {
+            let cells = &mut row.cells;
+            if from < cells.len() {
+                let value = cells.remove(from);
+                if to > cells.len() {
+                    cells.resize(to, String::new());
+                }
+                cells.insert(to, value);
+            } else if to < cells.len() {
+                cells.insert(to, String::new());
+            }
+        }
+        if let Some(draft) = &mut self.draft {
+            draft.column = remap_index(draft.column, from, to);
+        }
+        self.rebuild_edges();
         if let Some((sort, ascending)) = self.sort {
             self.sort = Some((remap_index(sort, from, to), ascending));
         }
@@ -709,6 +735,12 @@ impl<M> Table<M> {
             return false;
         }
         self.columns = columns;
+        self.hover_header = None;
+        self.press_header = None;
+        self.press_row = None;
+        self.reordering = None;
+        self.resizing = None;
+        self.rebuild_edges();
         self.clamp_sort();
         self.selected_col = self
             .selected_col
@@ -723,6 +755,8 @@ impl<M> Table<M> {
             return false;
         }
         self.rows = rows;
+        self.hover_row = None;
+        self.press_row = None;
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         // A draft points at a row index that may now hold different data.
         self.close_draft();
@@ -732,15 +766,18 @@ impl<M> Table<M> {
     }
 
     pub fn set_cell(&mut self, row: usize, column: usize, text: impl Into<String>) -> bool {
-        let text = text.into();
+        if column >= self.columns.len() {
+            return false;
+        }
         let Some(row) = self.rows.get_mut(row) else {
             return false;
         };
+        let text = text.into();
+        if row.cell(column) == text {
+            return false;
+        }
         if row.cells.len() <= column {
             row.cells.resize(column + 1, String::new());
-        }
-        if row.cells[column] == text {
-            return false;
         }
         row.cells[column] = text;
         true
@@ -898,16 +935,23 @@ impl<M> Table<M> {
         )
     }
 
-    /// `(fixed width sum, flex column count)` for the current columns.
+    fn rebuild_edges(&mut self) {
+        self.edges.clear();
+        let mut fixed = 0.0;
+        let mut flex = 0;
+        for column in &self.columns {
+            if column.flex {
+                flex += 1;
+            } else {
+                fixed += column.width;
+            }
+            self.edges.push((fixed, flex));
+        }
+        self.clamp_scroll();
+    }
+
     fn width_split(&self) -> (f32, usize) {
-        let fixed = self
-            .columns
-            .iter()
-            .filter(|column| !column.flex)
-            .map(|column| column.width)
-            .sum();
-        let flex = self.columns.iter().filter(|column| column.flex).count();
-        (fixed, flex)
+        self.edges.last().copied().unwrap_or_default()
     }
 
     /// Width a flex column receives; `0` when there is none.
@@ -932,12 +976,32 @@ impl<M> Table<M> {
             .unwrap_or(0.0)
     }
 
-    /// Whole column extent (flex columns fill the viewport, fixed columns can
-    /// overflow it and drive the horizontal bar).
+    fn boundary(&self, slot: usize) -> f32 {
+        if slot == 0 {
+            return 0.0;
+        }
+        let (fixed, flex) = self.edges[slot - 1];
+        fixed + flex as f32 * self.flex_width()
+    }
+
     fn columns_total(&self) -> f32 {
-        (0..self.columns.len())
-            .map(|index| self.column_width(index))
-            .sum()
+        self.boundary(self.columns.len())
+    }
+
+    /// Half-open range of columns intersecting the horizontal viewport.
+    pub fn visible_columns(&self) -> std::ops::Range<usize> {
+        let width = self.content_rect().width();
+        if width <= 0.0 {
+            return 0..0;
+        }
+        let flex_width = self.flex_width();
+        let start = self.edges.partition_point(|&(fixed, flex)| {
+            fixed + flex as f32 * flex_width <= self.scroll_x
+        });
+        let end = self.edges.partition_point(|&(fixed, flex)| {
+            fixed + flex as f32 * flex_width < self.scroll_x + width
+        });
+        start..(end + 1).min(self.columns.len())
     }
 
     /// Left edge and width of one column in client coordinates (including the
@@ -947,17 +1011,8 @@ impl<M> Table<M> {
         if index >= self.columns.len() {
             return None;
         }
-        let mut left = self.content_rect().left - self.scroll_x;
-        for position in 0..index {
-            left += self.column_width(position);
-        }
+        let left = self.rect.left - self.scroll_x + self.boundary(index);
         Some((left, self.column_width(index)))
-    }
-
-    /// Client x of a column's trailing divider.
-    fn divider_x(&self, index: usize) -> Option<f32> {
-        self.columns.get(index)?;
-        Some(self.column_span(index)?.0 + self.column_width(index))
     }
 
     /// The fixed column whose trailing divider is under `pos`.
@@ -969,12 +1024,20 @@ impl<M> Table<M> {
         if pos.x < content.left || pos.x > content.right {
             return None;
         }
-        for index in 0..self.columns.len().saturating_sub(1) {
-            if self.columns[index].flex {
-                continue;
+        let x = pos.x - content.left + self.scroll_x;
+        let flex_width = self.flex_width();
+        let first = self.edges.partition_point(|&(fixed, flex)| {
+            fixed + flex as f32 * flex_width < x - RESIZE_GRAB
+        });
+        for index in first..self.columns.len().saturating_sub(1) {
+            let edge = self.boundary(index + 1);
+            if edge > x + RESIZE_GRAB {
+                break;
             }
-            let edge = self.divider_x(index)?;
-            if edge >= content.left && edge <= content.right && (pos.x - edge).abs() <= RESIZE_GRAB {
+            if !self.columns[index].flex
+                && edge >= self.scroll_x
+                && edge <= self.scroll_x + content.width()
+            {
                 return Some(index);
             }
         }
@@ -983,35 +1046,29 @@ impl<M> Table<M> {
 
     fn column_at(&self, x: f32) -> Option<usize> {
         let content = self.content_rect();
-        if x < content.left || x > content.right {
+        if x < content.left || x >= content.right {
             return None;
         }
-        let mut left = content.left - self.scroll_x;
-        for (index, _) in self.columns.iter().enumerate() {
-            let width = self.column_width(index);
-            if x >= left && x < left + width {
-                return Some(index);
-            }
-            left += width;
-        }
-        None
+        let x = x - content.left + self.scroll_x;
+        let width = self.flex_width();
+        let index = self.edges.partition_point(|&(fixed, flex)| fixed + flex as f32 * width <= x);
+        (index < self.columns.len()).then_some(index)
     }
 
-    /// Insertion slot for a header drag: the number of column centres left of
-    /// `x` (`0..=columns.len()`).
+    /// Number of column centres to the left of a header drag.
     fn insertion_slot(&self, x: f32) -> usize {
-        let mut left = self.content_rect().left - self.scroll_x;
-        let mut slot = 0;
-        for index in 0..self.columns.len() {
-            let width = self.column_width(index);
-            if x >= left + width * 0.5 {
-                slot = index + 1;
+        let x = x - self.rect.left + self.scroll_x;
+        let mut lo = 0;
+        let mut hi = self.columns.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.boundary(mid) + self.column_width(mid) * 0.5 <= x {
+                lo = mid + 1;
             } else {
-                break;
+                hi = mid;
             }
-            left += width;
         }
-        slot
+        lo
     }
 
     fn header_rect(&self) -> Rect {
@@ -1050,7 +1107,7 @@ impl<M> Table<M> {
         if self.rows.is_empty() {
             return (0, 0);
         }
-        let body = self.body_rect().height();
+        let body = self.content_rect().height();
         if body <= 0.0 {
             return (0, 0);
         }
@@ -1061,7 +1118,7 @@ impl<M> Table<M> {
     }
 
     fn page_rows(&self) -> usize {
-        ((self.body_rect().height() / self.row_height).floor() as usize).max(1)
+        ((self.content_rect().height() / self.row_height).floor() as usize).max(1)
     }
 
     fn clamp_scroll(&mut self) {
@@ -1095,8 +1152,12 @@ impl<M> Table<M> {
             return;
         };
         let content = self.content_rect();
-        let left = left - self.cell_padding;
-        let right = left + width + self.cell_padding;
+        // If the cell fills the viewport, keep its leading edge in view.
+        // Reapplying padding on the next navigation would scroll it back.
+        let width = width.min(content.width());
+        let padding = self.cell_padding.min((content.width() - width) * 0.5);
+        let right = left + width + padding;
+        let left = left - padding;
         let offset = self.scroll_x;
         if left < content.left {
             self.scroll_x = (offset - (content.left - left)).max(0.0);
@@ -1181,22 +1242,10 @@ impl<M> Table<M> {
     fn commit_draft(&mut self) -> Option<M> {
         let draft = self.draft.take()?;
         let text = self.field.get_mut().finish(true)?;
-        let changed = {
-            let row = self.rows.get_mut(draft.row)?;
-            if row.cells.len() <= draft.column {
-                row.cells.resize(draft.column + 1, String::new());
-            }
-            if row.cells[draft.column] == text {
-                false
-            } else {
-                row.cells[draft.column] = text.clone();
-                true
-            }
-        };
-        if !changed {
+        let CellDraft { row, column } = draft;
+        if !self.set_cell(row, column, text.clone()) {
             return None;
         }
-        let CellDraft { row, column } = draft;
         self.on_cell_edit
             .as_ref()
             .map(|handler| handler(row, column, text))
@@ -1232,16 +1281,19 @@ impl<M> Table<M> {
         field.paint(ctx, state);
     }
 
-    fn select(&mut self, index: usize) -> Option<M> {
-        if self.rows.is_empty() {
-            self.selected = 0;
+    /// Update both cursor coordinates only on a completed row click.
+    fn release_row(&mut self, pos: Point) -> Option<M> {
+        let pressed = self.press_row.take()?;
+        let row = self.row_at(pos)?;
+        if row != pressed || self.rows[row].disabled {
             return None;
         }
-        self.selected = index.min(self.rows.len() - 1);
+        self.selected = row;
+        if let Some(column) = self.column_at(pos.x) {
+            self.selected_col = column;
+        }
         self.ensure_selected_visible();
-        self.on_select
-            .as_ref()
-            .map(|handler| handler(self.selected))
+        self.on_select.as_ref().map(|handler| handler(row))
     }
 
     fn activate(&self) -> Option<M> {
@@ -1415,7 +1467,7 @@ impl<M: 'static> Widget<M> for Table<M> {
     }
 
     fn set_selected(&mut self, index: usize) {
-        self.selected = index;
+        self.selected = index.min(self.rows.len().saturating_sub(1));
         self.selected_col = self
             .selected_col
             .min(self.columns.len().saturating_sub(1));
@@ -1458,6 +1510,10 @@ impl<M: 'static> Widget<M> for Table<M> {
         self.bar.hovered || self.hbar.hovered || header != self.hover_header || row != self.hover_row
     }
 
+    fn take_extra_message(&mut self) -> Option<M> {
+        self.extra.take()
+    }
+
     /// Bar-hover/press chrome changes repaint the scrollbar strip only.
     fn take_repaint_hint(&mut self) -> Option<Rect> {
         self.repaint_hint.take()
@@ -1466,6 +1522,17 @@ impl<M: 'static> Widget<M> for Table<M> {
     /// The table scrolls its rows with the wheel (D65).
     fn scrolls_with_wheel(&self) -> bool {
         true
+    }
+
+    fn wheel_xy(&mut self, delta_x: f32, delta_y: f32) -> Option<M> {
+        if delta_x != 0.0 && self.draft.is_none() {
+            let step = self.row_height * scrollbar::wheel_lines();
+            self.set_scroll_x(self.scroll_x - delta_x * step);
+        }
+        if delta_y != 0.0 {
+            return self.input(WidgetInput::Wheel(delta_y));
+        }
+        None
     }
 
     /// Enter enters row navigation; arrows/PageUp/PageDown/Home/End move the
@@ -1506,19 +1573,20 @@ impl<M: 'static> Widget<M> for Table<M> {
             // use an out-of-range child index so they never alias a cell.
             if self.header_height > 0.0 {
                 let header = self.header_rect();
+                let band = Rect::new(content.left, header.top, content.right, header.bottom);
                 for (column, model) in self.columns.iter().enumerate() {
                     let Some((left, width)) = self.column_span(column) else {
                         continue;
                     };
-                    let rect = Rect::new(left, header.top, left + width, header.bottom)
-                        .intersect(content)
-                        .unwrap_or(Rect::new(left, header.top, left + width, header.top));
+                    let bounds = Rect::new(left, header.top, left + width, header.bottom);
+                    let rect = bounds.intersect(band);
                     children.push(
                         A11yChild::new(
                             HEADER_INDEX_BASE + column,
                             model.title().to_string(),
-                            rect,
+                            rect.unwrap_or(bounds),
                         )
+                        .offscreen(rect.is_none())
                         .role(A11yRole::ColumnHeader),
                     );
                 }
@@ -1526,16 +1594,12 @@ impl<M: 'static> Widget<M> for Table<M> {
             for index in start..end {
                 let row = &self.rows[index];
                 let top = body.top + index as f32 * self.row_height - self.scroll;
-                let row_rect = Rect::new(content.left, top, content.right, top + self.row_height);
-                let offscreen = !row_rect.intersects(body);
-                let row_rect = row_rect.intersect(body).unwrap_or(row_rect);
                 for column in 0..columns {
                     let Some((left, width)) = self.column_span(column) else {
                         continue;
                     };
-                    let rect = Rect::new(left, row_rect.top, left + width, row_rect.bottom)
-                        .intersect(content)
-                        .unwrap_or(Rect::new(left, top, left + width, top + self.row_height));
+                    let bounds = Rect::new(left, top, left + width, top + self.row_height);
+                    let rect = bounds.intersect(content);
                     let selected = index == self.selected
                         && column == self.selected_col.min(columns - 1);
                     // The editing cell publishes the session's text, so a
@@ -1552,10 +1616,10 @@ impl<M: 'static> Widget<M> for Table<M> {
                     };
                     let editable = self.cell_editable(index, column);
                     children.push(
-                        A11yChild::new(self.cell_index(index, column), text.clone(), rect)
+                        A11yChild::new(self.cell_index(index, column), text.clone(), rect.unwrap_or(bounds))
                             .selected(selected)
                             .enabled(!row.disabled)
-                            .offscreen(offscreen)
+                            .offscreen(rect.is_none())
                             .grid_cell(index, column)
                             .value(text)
                             .editable(editable),
@@ -1590,7 +1654,7 @@ impl<M: 'static> Widget<M> for Table<M> {
         let columns = self.columns.len().max(1);
         let row = index / columns;
         let column = index % columns;
-        if row >= self.rows.len() || column >= self.columns.len() {
+        if self.rows.get(row)?.disabled || column >= self.columns.len() {
             return None;
         }
         self.selected = row;
@@ -1768,9 +1832,12 @@ impl<M: 'static> Widget<M> for Table<M> {
             let band = Rect::new(content.left, header.top, content.right, header.bottom);
             ctx.canvas.push_clip(band);
             ctx.canvas.fill_rect(band, pal.panel);
-            let mut left = content.left - self.scroll_x;
-            for (index, column) in self.columns.iter().enumerate() {
-                let width = self.column_width(index);
+            for index in self.visible_columns() {
+                let column = &self.columns[index];
+                let (left, width) = self.column_span(index).unwrap();
+                if width <= 0.0 {
+                    continue;
+                }
                 let cell = Rect::new(
                     left + self.cell_padding,
                     header.top,
@@ -1809,7 +1876,6 @@ impl<M: 'static> Widget<M> for Table<M> {
                         pal.divider,
                     );
                 }
-                left += width;
             }
             ctx.canvas.pop_clip();
             if self.grid_lines {
@@ -1825,7 +1891,7 @@ impl<M: 'static> Widget<M> for Table<M> {
             }
         }
 
-        ctx.canvas.push_clip(body);
+        ctx.canvas.push_clip(content);
         if self.rows.is_empty() {
             if !self.empty_text.is_empty() {
                 ctx.text(
@@ -1838,11 +1904,12 @@ impl<M: 'static> Widget<M> for Table<M> {
             }
         } else {
             let (start, end) = self.visible_range();
+            let columns = self.visible_columns();
             for index in start..end {
                 let row = &self.rows[index];
                 let top = body.top + index as f32 * self.row_height - self.scroll;
                 let row_rect = Rect::new(content.left, top, content.right, top + self.row_height);
-                if !row_rect.intersects(body) {
+                if !row_rect.intersects(content) {
                     continue;
                 }
                 if self.striped && index % 2 == 1 {
@@ -1860,14 +1927,12 @@ impl<M: 'static> Widget<M> for Table<M> {
                 } else {
                     pal.text
                 };
-                let mut left = content.left - self.scroll_x;
-                for (column, _) in self.columns.iter().enumerate() {
-                    let width = self.column_width(column);
-                    let align = self
-                        .columns
-                        .get(column)
-                        .map(|column| column.align)
-                        .unwrap_or(TextAlign::Left);
+                for column in columns.clone() {
+                    let (left, width) = self.column_span(column).unwrap();
+                    if width <= 0.0 {
+                        continue;
+                    }
+                    let align = self.columns[column].align;
                     let cell = Rect::new(
                         left + self.cell_padding,
                         top,
@@ -1896,7 +1961,6 @@ impl<M: 'static> Widget<M> for Table<M> {
                             pal.divider,
                         );
                     }
-                    left += width;
                 }
                 if self.grid_lines {
                     ctx.canvas.fill_rect(
@@ -1936,10 +2000,7 @@ impl<M: 'static> Widget<M> for Table<M> {
         // Column drag: an accent line marks the insertion slot across the
         // header and body, so the drop position is visible while moving.
         if let Some(drag) = self.reordering {
-            let mut x = content.left - self.scroll_x;
-            for index in 0..drag.insert.min(self.columns.len()) {
-                x += self.column_width(index);
-            }
+            let x = content.left - self.scroll_x + self.boundary(drag.insert.min(self.columns.len()));
             let x = x.clamp(content.left, (content.right - 2.0).max(content.left));
             ctx.canvas.fill_rect(
                 Rect::new(x, header.top, x + 2.0, content.bottom),
@@ -2032,6 +2093,10 @@ impl<M: 'static> Widget<M> for Table<M> {
                     self.field.get_mut().input(WidgetInput::PressAt(pos));
                     return None;
                 }
+                // A header or bar press starts its own gesture. Commit now
+                // so its release can finish the drag or report a sort.
+                let leaving = self.draft.is_some() && !self.content_rect().contains_point(pos);
+                let committed = if leaving { self.commit_draft() } else { None };
                 if self.has_scrollbar() {
                     let track = self.scrollbar_rect();
                     let thumb = self.thumb_rect();
@@ -2041,8 +2106,10 @@ impl<M: 'static> Widget<M> for Table<M> {
                                 self.bar.active = true;
                                 self.bar.hovered = true;
                                 self.bar.grab = pos.y - thumb.top;
-                                self.repaint_hint = Some(self.scrollbar_rect());
-                                return None;
+                                if !leaving {
+                                    self.repaint_hint = Some(self.scrollbar_rect());
+                                }
+                                return committed;
                             }
                         }
                         Some(BarHit::Track) => {
@@ -2061,7 +2128,7 @@ impl<M: 'static> Widget<M> for Table<M> {
                                 self.bar.active = true;
                                 self.bar.hovered = true;
                                 self.bar.grab = thumb.height() * 0.5;
-                                return None;
+                                return committed;
                             }
                         }
                         None => {}
@@ -2076,8 +2143,10 @@ impl<M: 'static> Widget<M> for Table<M> {
                                 self.hbar.active = true;
                                 self.hbar.hovered = true;
                                 self.hbar.grab = pos.x - thumb.left;
-                                self.repaint_hint = Some(self.hscrollbar_rect());
-                                return None;
+                                if !leaving {
+                                    self.repaint_hint = Some(self.hscrollbar_rect());
+                                }
+                                return committed;
                             }
                         }
                         Some(BarHit::Track) => {
@@ -2096,7 +2165,7 @@ impl<M: 'static> Widget<M> for Table<M> {
                                 self.hbar.active = true;
                                 self.hbar.hovered = true;
                                 self.hbar.grab = thumb.width() * 0.5;
-                                return None;
+                                return committed;
                             }
                         }
                         None => {}
@@ -2112,24 +2181,16 @@ impl<M: 'static> Widget<M> for Table<M> {
                     });
                     self.press_header = None;
                     self.press_row = None;
-                    return None;
+                    return committed;
                 }
                 self.press_header = self.header_at(pos);
                 self.press_x = pos.x;
                 self.press_row = if self.press_header.is_some() {
                     None
                 } else {
-                    self.row_at(pos)
+                    self.row_at(pos).filter(|&row| !self.rows[row].disabled)
                 };
-                // A press on a cell moves the cell cursor there too, so the
-                // accent frame (and `selected_cell`) follows a pointer click
-                // into another column, not just a keyboard move.
-                if self.press_row.is_some() {
-                    if let Some(column) = self.column_at(pos.x) {
-                        self.selected_col = column.min(self.columns.len().saturating_sub(1));
-                    }
-                }
-                None
+                committed
             }
             WidgetInput::DragTo(pos) => {
                 if self.bar.active {
@@ -2140,10 +2201,7 @@ impl<M: 'static> Widget<M> for Table<M> {
                 if let Some(resize) = self.resizing {
                     let width = (resize.start_width + pos.x - resize.start_x)
                         .max(MIN_COLUMN_WIDTH);
-                    if let Some(column) = self.columns.get_mut(resize.column) {
-                        column.width = width;
-                    }
-                    self.clamp_scroll();
+                    self.set_column_width(resize.column, width);
                 } else if let Some(from) = self.press_header {
                     // A header drag past the threshold becomes a column move;
                     // below it the release stays a header click.
@@ -2177,24 +2235,13 @@ impl<M: 'static> Widget<M> for Table<M> {
                         self.press_row = None;
                         return None;
                     }
-                    {
-                        let message = self.commit_draft();
-                        let moved = if let Some((row, column)) = self.cell_at(pos) {
-                            self.selected = row;
-                            self.selected_col = column;
-                            self.ensure_selected_visible();
-                            true
-                        } else {
-                            false
-                        };
-                        self.press_row = None;
-                        if let Some(message) = message {
-                            return Some(message);
-                        }
-                        return moved
-                            .then(|| self.on_select.as_ref().map(|handler| handler(self.selected)))
-                            .flatten();
+                    let committed = self.commit_draft();
+                    let selection = self.release_row(pos);
+                    if committed.is_some() {
+                        self.extra = selection;
+                        return committed;
                     }
+                    return selection;
                 }
                 if self.bar.active {
                     self.bar.active = false;
@@ -2235,15 +2282,7 @@ impl<M: 'static> Widget<M> for Table<M> {
                     }
                     return None;
                 }
-                let pressed = self.press_row.take();
-                let hit = self.row_at(pos);
-                if let (Some(pressed), Some(hit)) = (pressed, hit)
-                    && pressed == hit
-                    && !self.rows.get(hit).map(|row| row.disabled).unwrap_or(true)
-                {
-                    return self.select(hit);
-                }
-                None
+                self.release_row(pos)
             }
             WidgetInput::ClickAt(pos) => {
                 // Selection already ran on the release; a bar click changes
@@ -2308,18 +2347,18 @@ impl<M: 'static> Widget<M> for Table<M> {
                     self.key_in_draft(key);
                     return None;
                 }
-                let page = self.page_rows();
+                if let Some(index) = super::navigation_row(
+                    key.code,
+                    self.selected,
+                    self.rows.len(),
+                    self.page_rows(),
+                    |i| !self.rows[i].disabled,
+                ) {
+                    self.selected = index;
+                    self.ensure_selected_visible();
+                    return None;
+                }
                 match key.code {
-                    KeyCode::Up => {
-                        self.selected = self.selected.saturating_sub(1);
-                        self.ensure_selected_visible();
-                    }
-                    KeyCode::Down => {
-                        if self.selected + 1 < self.rows.len() {
-                            self.selected += 1;
-                        }
-                        self.ensure_selected_visible();
-                    }
                     KeyCode::Left if !self.columns.is_empty() => {
                         self.selected_col = self.selected_col.saturating_sub(1);
                         self.ensure_selected_visible();
@@ -2327,23 +2366,6 @@ impl<M: 'static> Widget<M> for Table<M> {
                     KeyCode::Right if !self.columns.is_empty() => {
                         self.selected_col =
                             (self.selected_col + 1).min(self.columns.len() - 1);
-                        self.ensure_selected_visible();
-                    }
-                    KeyCode::PageUp => {
-                        self.selected = self.selected.saturating_sub(page);
-                        self.ensure_selected_visible();
-                    }
-                    KeyCode::PageDown => {
-                        self.selected =
-                            (self.selected + page).min(self.rows.len().saturating_sub(1));
-                        self.ensure_selected_visible();
-                    }
-                    KeyCode::Home => {
-                        self.selected = 0;
-                        self.ensure_selected_visible();
-                    }
-                    KeyCode::End => {
-                        self.selected = self.rows.len().saturating_sub(1);
                         self.ensure_selected_visible();
                     }
                     // Enter edits the cursor cell when the table is editable
@@ -2722,6 +2744,32 @@ mod tests {
     }
 
     #[test]
+    fn wide_table_shares_column_edges_across_paint_input_and_accessibility() {
+        let mut table = Table::<()>::new("wide")
+            .columns((0..4096).map(|_| TableColumn::new("x", 40.0)).collect())
+            .rows(vec![TableRow::new(["first"])]);
+        table.set_rect(Rect::from_xywh(8.0, 5.0, 120.0, 100.0));
+        assert_eq!(table.visible_columns(), 0..3);
+        assert!(table.set_scroll_x(120_010.0));
+        assert_eq!(table.visible_columns(), 3000..3004);
+        assert_eq!(table.column_at(8.0), Some(3000));
+        assert_eq!(table.column_at(38.0), Some(3001));
+        assert_eq!(table.resize_target(Point::new(38.0, 10.0)), Some(3000));
+        let children = table.a11y().unwrap().children;
+        assert!(children[0].offscreen && children[4096].offscreen);
+        assert_eq!(children[3000].rect, Rect::from_xywh(8.0, 5.0, 30.0, 30.0));
+        assert!(!children[4096 + 3000].offscreen);
+        assert!(table.set_column_width(3000, 70.0));
+        assert_eq!(table.column_span(3001), Some((68.0, 40.0)));
+        table.set_columns(vec![TableColumn::flex("x"), TableColumn::new("y", 30.0)]);
+        assert_eq!(table.scroll_x_offset(), 0.0);
+        assert_eq!(table.column_span(1), Some((98.0, 30.0)));
+        assert!(table.move_column(0, 1));
+        assert_eq!(table.rows_ref()[0].cells, ["", "first"]);
+        assert_eq!(table.column_span(1), Some((38.0, 90.0)));
+    }
+
+    #[test]
     fn a11y_publishes_cells_rows_and_columns_offscreen_and_clipped() {
         let table = table(100);
         let info = table.a11y().expect("table is exposed");
@@ -2936,6 +2984,21 @@ mod tests {
         table.input(key(KeyCode::Enter));
         assert!(!table.field.borrow().text().contains('\n'));
         table.finish_edit(false);
+    }
+
+    #[test]
+    fn moving_a_column_carries_the_active_draft_and_sparse_cells() {
+        let mut table = editable_table();
+        table.set_rows(vec![TableRow::new(["id", "value"]), TableRow::new(["id2"])]);
+        assert!(table.edit_cell(0, 1));
+        assert!(table.insert_text("changed"));
+        assert!(table.move_column(1, 0));
+        assert_eq!(table.selected_cell(), (0, 0));
+        assert_eq!(table.finish_edit(true), Some((0, 0, "changed".into())));
+        assert_eq!(table.row(0).unwrap().cells, ["changed", "id"]);
+        assert_eq!(table.row(1).unwrap().cells, ["", "id2"]);
+        table.set_selected(usize::MAX);
+        assert_eq!(table.selected_row(), 1);
     }
 
     #[test]
@@ -3163,6 +3226,7 @@ mod tests {
             .map(|column| column.title())
             .collect();
         assert_eq!(titles, ["B", "C", "A"]);
+        assert_eq!(table.rows_ref()[0].cells, ["b", "c", "a"]);
         assert_eq!(
             table.sort_order(),
             Some((2, true)),
@@ -3176,6 +3240,120 @@ mod tests {
         let point = Point::new(left + width * 0.5, 10.0);
         table.input(WidgetInput::PressAt(point));
         assert_eq!(table.input(WidgetInput::ReleaseAt(point)), Some((100, 1)));
+    }
+
+    #[test]
+    fn repeatedly_revealing_a_wide_column_keeps_its_leading_edge_stable() {
+        for width in [200.0, 300.0] {
+            let mut table = Table::<()>::new("wide")
+                .columns(vec![
+                    TableColumn::new("first", 80.0),
+                    TableColumn::new("wide", width),
+                    TableColumn::new("last", 100.0),
+                ])
+                .rows(vec![TableRow::new(["a", "b", "c"])]);
+            table.set_rect(Rect::from_xywh(0.0, 0.0, 200.0, 160.0));
+            assert!(table.select_cell(0, 1));
+            assert_eq!(table.scroll_x_offset(), 80.0);
+            assert!(!table.select_cell(0, 1));
+            assert_eq!(table.scroll_x_offset(), 80.0);
+        }
+    }
+
+    #[test]
+    fn cell_access_respects_columns_and_the_clipped_viewport() {
+        let mut table = table(50);
+        table.set_rows(vec![TableRow::new(["one"]), TableRow::new(["two"])]);
+        assert_eq!(table.cell_text(0, 2), Some(""));
+        assert_eq!(table.cell_text(0, 3), None);
+        assert!(!table.set_cell(0, usize::MAX, "invalid"));
+        assert!(!table.set_cell(0, 2, ""));
+        assert_eq!(table.row(0).unwrap().cells.len(), 1);
+        assert!(table.set_cell(0, 2, "three"));
+        assert_eq!(table.cell_text(0, 2), Some("three"));
+
+        table.set_rect(Rect::from_xywh(0.0, 0.0, 75.0, 65.0));
+        assert!(table.cell_rect(1, 0).is_none());
+        assert!(table.set_scroll_x(80.0));
+        assert!(table.cell_rect(0, 0).is_none());
+        assert_eq!(
+            table.cell_rect(0, 2).unwrap().right,
+            table.content_rect().right
+        );
+    }
+
+    #[test]
+    fn keyboard_skips_disabled_rows_and_a_click_can_report_both_edit_and_selection() {
+        let mut table = table(3).editable(true).on_cell_edit(|_, _, _| 999);
+        table.set_rows(vec![
+            TableRow::new(["a"]),
+            TableRow::new(["b"]).disabled(true),
+            TableRow::new(["c"]),
+        ]);
+        table.input(key(KeyCode::Down));
+        assert_eq!(table.selected_row(), 2);
+        assert!(table.edit_cell(2, 0));
+        assert!(table.insert_text("updated"));
+        let point = table.cell_rect(0, 1).unwrap().center();
+        table.input(WidgetInput::PressAt(point));
+        assert_eq!(table.input(WidgetInput::ReleaseAt(point)), Some(999));
+        assert_eq!(table.take_extra_message(), Some(0));
+        assert_eq!(table.selected_cell(), (0, 1));
+    }
+
+    #[test]
+    fn disabled_cells_ignore_selection_even_when_an_edit_is_committed() {
+        let mut table = editable_table();
+        table.set_rows(vec![
+            TableRow::new(["a"]),
+            TableRow::new(["b"]).disabled(true),
+        ]);
+        let disabled = table.cell_rect(1, 2).unwrap().center();
+        table.input(WidgetInput::PressAt(disabled));
+        table.input(WidgetInput::ReleaseAt(disabled));
+        assert_eq!(table.selected_cell(), (0, 0));
+        table.a11y_select_child(table.cell_index(1, 1));
+        assert_eq!(table.selected_cell(), (0, 0));
+        assert!(table.edit_cell(0, 1));
+        assert!(table.insert_text("x"));
+        table.input(WidgetInput::PressAt(disabled));
+        assert_eq!(
+            table.input(WidgetInput::ReleaseAt(disabled)),
+            Some((0, 1, "x".into()))
+        );
+        assert_eq!(table.selected_cell(), (0, 1));
+    }
+
+    #[test]
+    fn editing_does_not_swallow_a_header_click_or_leave_a_scrollbar_drag_active() {
+        let mut table = table(50).editable(true).on_cell_edit(|_, _, _| 999);
+        assert!(table.edit_cell(0, 0));
+        assert!(table.insert_text("updated"));
+        let header = Point::new(20.0, 10.0);
+        assert_eq!(table.input(WidgetInput::PressAt(header)), Some(999));
+        assert_eq!(table.input(WidgetInput::ReleaseAt(header)), Some(100));
+        assert_eq!(table.cell_text(0, 0), Some("updated"));
+
+        assert!(table.edit_cell(0, 0));
+        let thumb = table.thumb_rect().unwrap().center();
+        table.input(WidgetInput::PressAt(thumb));
+        table.input(WidgetInput::ReleaseAt(thumb));
+        assert!(!table.bar.active);
+        assert!(!table.is_editing_cell());
+    }
+
+    #[test]
+    fn replacing_columns_cancels_the_previous_divider_drag() {
+        let mut table = table(2);
+        let divider = Point::new(60.0, 15.0);
+        table.input(WidgetInput::PressAt(divider));
+        table.set_columns(vec![
+            TableColumn::new("new", 120.0),
+            TableColumn::flex("other"),
+        ]);
+        table.input(WidgetInput::DragTo(Point::new(150.0, 15.0)));
+        table.input(WidgetInput::ReleaseAt(Point::new(150.0, 15.0)));
+        assert_eq!(table.columns_ref()[0].width(), 120.0);
     }
 
     #[test]

@@ -269,7 +269,7 @@ widgets exist without useful rectangles. Nothing visible changes until
 ### 2b. Optional — let the document create a widget
 
 Install a `WidgetRegistry` to let `type="…"` entries create widgets whose ids
-do not exist yet. The standard registry knows all 62 documented widgets
+do not exist yet. The standard registry knows all 65 documented widgets
 (`label`, `button`, `list-view`, `table`, `menu-bar`, …; see
 `creation::STANDARD_TYPES`); a third-party widget registers its own type name
 from Rust. `Ui::with_standard_registry()` installs the standard set in one call.

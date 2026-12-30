@@ -75,7 +75,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, KillTimer, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadCursorW, LoadIconW, LoadImageW,
     MINMAXINFO, MSG, NONCLIENTMETRICSW, OBJID_CLIENT, PostMessageW,
     PostQuitMessage, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    GetSystemMetrics, SM_CXMENUCHECK, SM_CXSMICON, SM_CYMENU, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor,
+    GetSystemMetrics, SM_CXMENUCHECK, SM_CXSMICON, SM_CYMENU, SWP_FRAMECHANGED, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer,
     SetWindowDisplayAffinity, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, SW_SHOWMAXIMIZED, SPI_GETCARETWIDTH,
@@ -127,6 +127,7 @@ use crate::hotkey::{Hotkey, HotkeyModifiers, is_modifier_vk};
 use crate::menu::{Menu, MenuBarModel, MenuDecision, MenuEvent, MenuSource};
 use crate::notification::{Notification, NotificationResult};
 use crate::painter::Painter;
+use crate::platform::edit_clip;
 use super::dark_theme;
 use super::dialog as native_dialog;
 use super::drag_drop;
@@ -945,35 +946,6 @@ impl WindowState {
             .flatten()
     }
 
-    /// The built-in canvas for this renderer (GDI or Direct2D, with the GDI
-    /// fallback). Split out so the custom-backend branch can reuse it without
-    /// duplicating the match.
-    fn builtin_canvas<'a>(
-        back: HDC,
-        gdi: &'a mut GdiResources,
-        d2d: &'a mut D2dResources,
-        scale: f32,
-        dpi: f32,
-        client_w: i32,
-        client_h: i32,
-        renderer: Renderer,
-        d2d_failed: &mut bool,
-    ) -> Box<dyn crate::backend::Canvas + 'a> {
-        debug_assert_eq!(renderer.present_kind(), PresentKind::Gdi);
-        match renderer.canvas_kind() {
-            CanvasKind::Gdi => Box::new(GdiCanvas::new(back, gdi, scale, dpi)),
-            CanvasKind::D2dSoftware | CanvasKind::D2dHardware => match D2dCanvas::new(
-                back, d2d, scale, dpi, client_w, client_h, renderer,
-            ) {
-                Some(canvas) => Box::new(canvas),
-                None => {
-                    *d2d_failed = true;
-                    Box::new(GdiCanvas::new(back, gdi, scale, dpi))
-                }
-            },
-        }
-    }
-
     #[cfg(feature = "custom-backend")]
     fn custom_surface(
         &self,
@@ -992,7 +964,6 @@ impl WindowState {
     fn paint(&mut self, hdc: windows::Win32::Graphics::Gdi::HDC, rc: RECT) {
         let scale = self.scale();
         let full = Rect::from_size(self.size);
-        let debug = std::env::var_os("BAMBOO_UI_DEBUG").is_some();
         let mut dirty = std::mem::take(&mut self.dirty);
         for rect in &mut dirty {
             *rect = rect.intersect(full).unwrap_or_default();
@@ -1033,7 +1004,7 @@ impl WindowState {
             })
             .filter(|rect| !rect.is_empty());
         if dirty.is_empty() {
-            if debug {
+            if std::env::var_os("BAMBOO_UI_DEBUG").is_some() {
                 eprintln!(
                     "bamboo-ui: paint with an empty queue (rcPaint={:?})",
                     (rc.left, rc.top, rc.right, rc.bottom)
@@ -1072,7 +1043,7 @@ impl WindowState {
                 || update.right > queued.right
                 || update.bottom > queued.bottom;
             if exposed {
-                if debug {
+                if std::env::var_os("BAMBOO_UI_DEBUG").is_some() {
                     eprintln!(
                         "bamboo-ui: unqueued exposure -> full frame (update={:?} queued={:?})",
                         (update.left, update.top, update.right, update.bottom),
@@ -1109,11 +1080,16 @@ impl WindowState {
         // pixel inside a dirty piece is covered only by widgets that intersect
         // that piece.
         let client = full.to_px(scale);
-        let boxes: Vec<PxRect> = dirty
-            .iter()
-            .filter_map(|rect| rect.to_px(scale).intersect(client))
-            .filter(|rect| !rect.is_empty())
-            .collect();
+        // Invalidation caps the queue, so no second heap allocation is needed.
+        let mut pieces = [PxRect::default(); MAX_DIRTY_PIECES];
+        let mut count = 0;
+        for rect in &dirty {
+            if let Some(piece) = rect.to_px(scale).intersect(client) {
+                pieces[count] = piece;
+                count += 1;
+            }
+        }
+        let boxes = &pieces[..count];
         if boxes.is_empty() {
             return;
         }
@@ -1149,47 +1125,42 @@ impl WindowState {
                 .and_then(|backend| backend.create_canvas(surface))
         });
 
+        #[cfg(not(feature = "custom-backend"))]
+        let custom_canvas: Option<Box<dyn crate::backend::Canvas>> = None;
         let mut d2d_failed = false;
         let caret = {
             let painter = &self.painter;
-            // The back buffer and the dirty blit are identical in every mode;
-            // only the drawing half of the frame changes.
-            let mut canvas: Box<dyn crate::backend::Canvas> = {
-                #[cfg(feature = "custom-backend")]
-                {
-                    match custom_canvas {
-                        Some(custom) => custom,
-                        None => Self::builtin_canvas(
-                            back,
-                            &mut self.gdi,
-                            &mut self.d2d,
-                            scale,
-                            self.dpi,
-                            client_w,
-                            client_h,
-                            renderer,
-                            &mut d2d_failed,
-                        ),
-                    }
-                }
-                #[cfg(not(feature = "custom-backend"))]
-                {
-                    Self::builtin_canvas(
-                        back,
-                        &mut self.gdi,
-                        &mut self.d2d,
-                        scale,
-                        self.dpi,
-                        client_w,
-                        client_h,
-                        renderer,
-                        &mut d2d_failed,
+            // Keep the built-in canvas on the stack. Its Drop (D2D EndDraw)
+            // must run before the back buffer is presented.
+            let mut custom = custom_canvas;
+            let mut d2d;
+            let mut gdi;
+            let canvas: &mut dyn crate::backend::Canvas = if let Some(canvas) = custom.as_deref_mut() {
+                canvas
+            } else {
+                debug_assert_eq!(renderer.present_kind(), PresentKind::Gdi);
+                let use_d2d = matches!(
+                    renderer.canvas_kind(),
+                    CanvasKind::D2dSoftware | CanvasKind::D2dHardware
+                );
+                d2d = if use_d2d {
+                    D2dCanvas::new(
+                        back, &mut self.d2d, scale, self.dpi, client_w, client_h, renderer,
                     )
+                } else {
+                    None
+                };
+                if let Some(canvas) = d2d.as_mut() {
+                    canvas
+                } else {
+                    d2d_failed = use_d2d;
+                    gdi = GdiCanvas::new(back, &mut self.gdi, scale, self.dpi);
+                    &mut gdi
                 }
             };
             let mut ctx = PaintCtx {
                 painter,
-                canvas: &mut *canvas,
+                canvas,
                 dirty: &dirty,
                 size: self.size,
                 dpi: self.dpi,
@@ -1230,7 +1201,7 @@ impl WindowState {
                     let frame = crate::backend::custom::FrameInfo {
                         surface,
                         pixels,
-                        dirty: &boxes,
+                        dirty: boxes,
                     };
                     if backend.present(&frame) {
                         custom_presented = true;
@@ -1251,9 +1222,14 @@ impl WindowState {
             self.invalidate_all();
         }
         if !custom_presented {
-            for piece in &boxes {
+            for piece in boxes {
                 self.buffer.blit(hdc, *piece);
             }
+        }
+        // A callback (e.g. present fallback) may already have queued another frame.
+        if self.dirty.is_empty() {
+            dirty.clear();
+            self.dirty = dirty;
         }
     }
 
@@ -1873,11 +1849,20 @@ impl WindowState {
                 self.edit_ops.clear();
                 break;
             }
-            let ops = std::mem::take(&mut self.edit_ops);
-            for op in ops {
+            let mut ops = std::mem::take(&mut self.edit_ops).into_iter().peekable();
+            while let Some(op) = ops.next() {
+                // Ui queues geometry and its viewport together. Never apply
+                // the previous client-space clip to a newly positioned HWND.
+                let mut next_clip = || match ops.next_if(|op| matches!(op, EditOp::Clip(_))) {
+                    Some(EditOp::Clip(clip)) => Some(clip),
+                    _ => None,
+                };
                 match op {
-                    EditOp::Begin(params) => self.open_edit(params),
-                    EditOp::Move(rect) => self.move_edit(rect),
+                    EditOp::Begin(params) => self.open_edit(params, next_clip().flatten()),
+                    EditOp::Move(rect) => {
+                        let clip = next_clip().unwrap_or_else(|| self.edit.as_ref().and_then(|s| s.clip));
+                        self.move_edit(rect, clip);
+                    }
                     EditOp::Clip(clip) => self.set_edit_clip(clip),
                     EditOp::End { commit } => self.close_edit(commit),
                 }
@@ -1898,7 +1883,7 @@ impl WindowState {
         id
     }
 
-    fn open_edit(&mut self, params: EditParams) {
+    fn open_edit(&mut self, params: EditParams, clip: Option<Rect>) {
         // The native child owns the caret from now on.
         self.set_caret_rect(None);
         if std::env::var_os("BAMBOO_UI_DEBUG").is_some() {
@@ -2007,9 +1992,8 @@ impl WindowState {
                 );
             }
             SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
-        self.edit = Some(EditSession {
+        let session = EditSession {
             hwnd,
             id: params.id,
             rect: params.rect,
@@ -2019,9 +2003,14 @@ impl WindowState {
             font_family: params.font_family.clone(),
             multiline: params.multiline,
             dpi: self.dpi,
-            clip: None,
-        });
+            clip,
+        };
+        if clip.is_some() {
+            apply_edit_clip_region(&session);
+        }
+        self.edit = Some(session);
         unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetFocus(Some(hwnd));
         }
         // Repaint the frame around the child (its border turns accent).
@@ -2031,15 +2020,18 @@ impl WindowState {
     /// Child rectangle for the editor, in client DIPs. Multiline editors fill
     /// the field; single-line editors are a text-height strip centered
     /// vertically, because the classic `EDIT` class top-aligns its text.
-    fn move_edit(&mut self, rect: Rect) {
+    fn move_edit(&mut self, rect: Rect, clip: Option<Rect>) {
         let Some(session) = self.edit.as_ref() else {
             return;
         };
         let dpi = self.dpi;
         let refont = session.dpi != dpi;
         if session.rect == rect && !refont {
+            self.set_edit_clip(clip);
             return;
         }
+        let old_rect = session.rect;
+        let update_region = session.clip.is_some() || clip.is_some();
         let scale = dpi / 96.0;
         let multiline = session.multiline;
         // Create the replacement font before touching the session so a failed
@@ -2069,6 +2061,7 @@ impl WindowState {
         session.rect = rect;
         session.child = child;
         session.dpi = dpi;
+        session.clip = clip;
         unsafe {
             let _ = SetWindowPos(
                 session.hwnd,
@@ -2077,12 +2070,13 @@ impl WindowState {
                 px.top,
                 px.width().max(1),
                 px.height().max(1),
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
             );
         }
-        if session.clip.is_some() {
+        if update_region {
             apply_edit_clip_region(session);
         }
+        self.invalidate(old_rect);
         self.invalidate(rect);
     }
 
@@ -2099,6 +2093,8 @@ impl WindowState {
         }
         session.clip = clip;
         apply_edit_clip_region(session);
+        let rect = session.rect;
+        self.invalidate(rect);
     }
 
     fn close_edit(&mut self, commit: bool) {
@@ -7125,53 +7121,25 @@ fn edit_child_rect(rect: Rect, multiline: bool, scale: f32, font: HFONT) -> Rect
 /// Clip the native editor child window to the part of `session.child` that
 /// falls inside `session.clip` (all in client DIPs), using a window region.
 fn apply_edit_clip_region(session: &EditSession) {
-    let scale = session.dpi / 96.0;
-    let child_px = session.child.to_px(scale);
-    let Some(clip) = session.clip else {
-        unsafe {
-            let _ = SetWindowRgn(session.hwnd, None, false);
-        }
-        return;
-    };
-    let clipped = if clip.is_empty() {
-        None
-    } else {
-        clip.to_px(scale).intersect(child_px)
-    };
-    let Some(clipped) = clipped else {
-        let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+    let bounds = edit_clip::region(session.child, session.clip, session.dpi / 96.0);
+    let region = if let Some(rect) = bounds {
+        let region = unsafe { CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom) };
         if region.0.is_null() {
             return;
         }
-        let ok = unsafe { SetWindowRgn(session.hwnd, Some(region), false) };
-        if ok == 0 {
-            unsafe {
+        Some(region)
+    } else {
+        None
+    };
+    // On success Windows owns the HRGN. The parent has WS_CLIPCHILDREN,
+    // so invalidating it alone cannot repaint a newly exposed EDIT.
+    unsafe {
+        if SetWindowRgn(session.hwnd, region, true) == 0 {
+            if let Some(region) = region {
                 let _ = DeleteObject(HGDIOBJ(region.0));
             }
-        }
-        return;
-    };
-    if clipped == child_px {
-        unsafe {
-            let _ = SetWindowRgn(session.hwnd, None, false);
-        }
-        return;
-    }
-    let region = unsafe {
-        CreateRectRgn(
-            clipped.left - child_px.left,
-            clipped.top - child_px.top,
-            clipped.right - child_px.left,
-            clipped.bottom - child_px.top,
-        )
-    };
-    if region.0.is_null() {
-        return;
-    }
-    let ok = unsafe { SetWindowRgn(session.hwnd, Some(region), false) };
-    if ok == 0 {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(region.0));
+        } else if bounds.is_none_or(|rect| !rect.is_empty()) {
+            let _ = InvalidateRect(Some(session.hwnd), None, true);
         }
     }
 }
@@ -7184,7 +7152,7 @@ fn forward_edit_click(state: &WindowState, lparam: LPARAM, wparam: WPARAM) -> bo
     };
     let scale = state.scale();
     let pos = point_from_lparam(lparam, scale);
-    if !session.rect.contains_point(pos) {
+    if !edit_clip::hit(session.rect, session.clip, pos) {
         return false;
     }
     let width = (session.child.width() * scale).round().max(1.0) as i32;
@@ -7210,7 +7178,7 @@ fn forward_edit_context(state: &WindowState, lparam: LPARAM) -> bool {
     };
     let scale = state.scale();
     let pos = point_from_lparam(lparam, scale);
-    if !session.rect.contains_point(pos) {
+    if !edit_clip::hit(session.rect, session.clip, pos) {
         return false;
     }
     let mut screen = POINT {

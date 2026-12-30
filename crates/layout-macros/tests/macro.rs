@@ -113,3 +113,40 @@ fn the_macro_expands_a_context_module() {
         "the <rust> binding ran through the macro expansion"
     );
 }
+
+layout_xml!("tests/fixtures/responsive.buixml", module = responsive);
+
+#[test]
+fn compiled_responsive_geometry_uses_the_current_axis() {
+    let mut ui: Ui<()> = Ui::new();
+    ui.add(Label::new("title", "Test"));
+    let palette = Palette::new(&ThemeSettings::default(), false);
+    for (w, h, expected) in [(80.0, 43.0, (64.0, 10.0)), (201.0, 400.0, (101.0, 48.0)), (600.0, 100.0, (160.0, 25.0))] {
+        ui.apply_compiled(&responsive::LAYOUT, &palette, Size::new(w, h), &mut TestHost)
+            .expect("responsive layout");
+        assert_eq!(
+            ui.installed_layout().and_then(|layout| layout.rect(WidgetId::new("title"))),
+            Some(Rect::from_xywh(8.0, 3.0, expected.0, expected.1))
+        );
+    }
+}
+
+layout_xml!("../native-ui/tests/fixtures/choices.buixml", module = choices_layout);
+
+#[test]
+fn compiled_choices_apply_children_selection_and_meter_attributes() {
+    use bamboo_native_ui::creation::WidgetRegistry;
+    use bamboo_native_ui::widgets::{LevelMeter, Steps, TagGroup};
+    let mut registry = WidgetRegistry::standard();
+    registry.set_commands(|command| (command == 101).then_some("go"));
+    let mut ui = Ui::new();
+    ui.set_widget_registry(registry);
+    let palette = Palette::new(&ThemeSettings::default(), false);
+    ui.apply_compiled(&choices_layout::LAYOUT, &palette, Size::new(320.0, 160.0), &mut TestHost)
+        .expect("the generated choices should be registered");
+    assert_eq!(ui.with_widget::<Steps<&str>, _>(WidgetId::new("steps"), Steps::current), Some(Some(1)));
+    assert_eq!(ui.with_widget::<TagGroup<&str>, _>(WidgetId::new("tags"), TagGroup::selected), Some(vec![0]));
+    assert_eq!(ui.with_widget::<LevelMeter, _>(WidgetId::new("level"), |meter| {
+        (meter.value_now(), meter.segment_count(), meter.peak_value())
+    }), Some((0.5, 16, Some(0.75))));
+}

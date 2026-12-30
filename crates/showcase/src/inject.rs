@@ -11,6 +11,7 @@
 //!
 //! ```text
 //! key <text>           type US characters
+//! ctrl <letter>        press a US Ctrl shortcut
 //! keycode <wire>       press and release one XKB keycode (evdev + 8)
 //! tap <evdev>          press and release one evdev keycode
 //! down [button]        pointer button press (left by default)
@@ -23,8 +24,7 @@
 //! quit
 //! ```
 //!
-//! The keyboard uploads the standard evdev/US keymap, so the host's evdev + 8
-//! mapping sees what a real keyboard would send. The `abs` extent comes from
+//! Both virtual and physical devices send evdev codes. The `abs` extent comes from
 //! `BAMBOO_UI_INJECT_EXTENT` (`WxH`, default `1000x700`).
 
 use std::io::{self, BufRead, Write};
@@ -68,8 +68,7 @@ use virtual_keyboard::v1::client::{
     zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
 };
 
-/// The standard evdev/US keymap a real keyboard sends; the host's key table
-/// assumes it (evdev + 8 wire codes, US letters).
+/// Use the same keymap for every test session.
 const KEYMAP: &str = r#"xkb_keymap {
     xkb_keycodes  { include "evdev+aliases(qwerty)" };
     xkb_types     { include "complete" };
@@ -206,14 +205,22 @@ pub fn run() -> io::Result<()> {
         let time = start.elapsed().as_millis() as u32;
         match command {
             "key" => type_text(keyboard, time, rest),
+            "ctrl" => {
+                if let [letter @ b'a'..=b'z'] = rest.as_bytes() {
+                    // The injector's US keymap assigns Control to modifier bit 2.
+                    keyboard.modifiers(1 << 2, 0, 0, 0);
+                    press(keyboard, time, LETTERS[(letter - b'a') as usize]);
+                    keyboard.modifiers(0, 0, 0, 0);
+                }
+            }
             "keycode" => {
-                if let Some(wire) = number(rest) {
-                    press(keyboard, time, wire);
+                if let Some(evdev) = number(rest).and_then(|xkb| xkb.checked_sub(8)) {
+                    press(keyboard, time, evdev);
                 }
             }
             "tap" => {
                 if let Some(evdev) = number(rest) {
-                    press(keyboard, time, evdev + 8);
+                    press(keyboard, time, evdev);
                 }
             }
             "down" => {
@@ -308,12 +315,14 @@ fn type_text(
             continue;
         };
         if shift {
-            keyboard.key(time, SHIFT_EVDEV + 8, 1);
+            keyboard.key(time, SHIFT_EVDEV, 1);
+            keyboard.modifiers(1, 0, 0, 0);
         }
-        keyboard.key(time, evdev + 8, 1);
-        keyboard.key(time, evdev + 8, 0);
+        keyboard.key(time, evdev, 1);
+        keyboard.key(time, evdev, 0);
         if shift {
-            keyboard.key(time, SHIFT_EVDEV + 8, 0);
+            keyboard.key(time, SHIFT_EVDEV, 0);
+            keyboard.modifiers(0, 0, 0, 0);
         }
     }
 }

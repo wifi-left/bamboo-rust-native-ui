@@ -3,13 +3,8 @@
 
 //! Linux smoke page for the showcase.
 //!
-//! The full catalog needs native dialogs, tray and UIA, which are Windows-only
-//! in this milestone. This page exercises the shared container, widgets,
-//! software canvas, cosmic-text, the X11 host, the self-painted popup menus and
-//! the themed dialogs and the tooltip popup. `--self-test` paints a few
-//! frames, opens and closes a menu, opens a message dialog, hovers a widget
-//! for its tooltip and exits after every result arrives (suitable for
-//! `xvfb-run`).
+//! The same Linux page exercises X11 and Wayland. Its unattended smoke
+//! checks popup menus, dialogs, tooltip display and shutdown.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -19,16 +14,18 @@ use bamboo_native_ui::dialog::{
     DialogId, DialogResult, FileDialog, MessageButtons, MessageDialog, MessageIcon,
 };
 use bamboo_native_ui::props::WidgetProps;
-use bamboo_native_ui::widgets::{Button, Label, MenuBar, TextEdit};
+use bamboo_native_ui::widgets::{Button, Label, LevelMeter, MenuBar, Steps, TagGroup, TextEdit};
 use bamboo_native_ui::{
-    Event, Host, Menu, MenuDecision, MenuEvent, PaintCtx, Point, Rect, Size, ThemeSettings, Ui,
-    WidgetId, WindowBuilder, WindowHandle,
+    DragData, DropEffect, Event, Host, Menu, MenuDecision, MenuEvent, PaintCtx, Point, Rect, Size,
+    ThemeSettings, Ui, WidgetId, WindowBuilder, WindowHandle,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Msg {
     Greet,
     Text(String),
+    Step(usize),
+    Tags(Vec<usize>),
     Menu,
     Dialog,
     TallMenu,
@@ -109,11 +106,16 @@ impl App {
     fn new(limit: Option<u32>) -> Self {
         let mut ui = Ui::new();
         ui.add(menu_bar_model());
-        ui.add(Label::new("title", "Bamboo Native UI — Linux/X11"));
+        let title = if cfg!(feature = "wayland") {
+            "Bamboo Native UI — Wayland"
+        } else {
+            "Bamboo Native UI — X11"
+        };
+        ui.add(Label::new("title", title));
         ui.add(Label::new("status", "Software canvas + cosmic-text"));
         ui.add_with(
             Button::new("greet", "Say hello", Msg::Greet),
-            WidgetProps::new().tooltip("Greets you; also has a context menu"),
+            WidgetProps::new().tooltip("Click to greet or drag Hello into the text field"),
         );
         // The field keeps its built-in Undo/Cut/Copy/Paste/Select All menu
         // (the application did not install one), which is the edit box menu.
@@ -121,7 +123,15 @@ impl App {
         ui.add(Button::new("menu", "Open menu", Msg::Menu));
         ui.add(Button::new("dialog", "Open dialog", Msg::Dialog));
         ui.add(Button::new("tall", "Tall menu", Msg::TallMenu));
+        ui.add(Steps::new("steps", &["Select", "Mix", "Export"], 1, Msg::Step));
+        ui.add(TagGroup::new("tags", &["Voice", "Piano", "Guitar"], Msg::Tags).checked(&[0, 2]));
+        ui.add_with(
+            LevelMeter::new("level", 2.0 / 3.0).peak(0.85),
+            WidgetProps::new().expose(true),
+        );
         ui.set_context_menu(WidgetId::new("greet"), Some(context_menu()));
+        ui.set_drag_source(WidgetId::new("greet"), || Some(DragData::text("Hello")));
+        ui.set_text_drop_target(WidgetId::new("input"), |text, _| Some(Msg::Text(text)));
         Self {
             ui,
             clicks: 0,
@@ -145,6 +155,13 @@ impl App {
 
     fn apply(&mut self, message: Msg) {
         match message {
+            Msg::Step(index) => {
+                self.ui.set_label(WidgetId::new("status"), format!("Step {} of 3", index + 1));
+            }
+            Msg::Tags(indices) => {
+                self.ui.set_label(WidgetId::new("status"), format!("{} of 3 tracks", indices.len()));
+                self.ui.set_value(WidgetId::new("level"), indices.len() as f32 / 3.0);
+            }
             Msg::Greet => {
                 self.clicks += 1;
                 self.ui.set_label(
@@ -243,6 +260,10 @@ impl Host for App {
             WidgetId::new("tall"),
             Rect::from_xywh(384.0, 224.0, 160.0, 40.0),
         );
+        let width = (size.width - 88.0).max(0.0) * 0.5;
+        self.ui.set_rect(WidgetId::new("steps"), Rect::from_xywh(32.0, 280.0, width, 56.0));
+        self.ui.set_rect(WidgetId::new("tags"), Rect::from_xywh(56.0 + width, 280.0, width, 32.0));
+        self.ui.set_rect(WidgetId::new("level"), Rect::from_xywh(56.0 + width, 322.0, width, 14.0));
         window.invalidate_all();
     }
 
@@ -259,6 +280,18 @@ impl Host for App {
                 button,
                 modifiers,
             } => self.ui.pointer_up_with(pos, button, modifiers, window),
+            Event::PointerKind(kind) => {
+                self.ui.set_pointer_kind(kind);
+                false
+            }
+            Event::PointerDoubleClick { pos, button: MouseButton::Left } => self.ui.pointer_double_click(pos, window),
+            Event::PointerLeave => {
+                self.ui.pointer_leave(window);
+                false
+            }
+            Event::LongPress { pos } => self.ui.long_press(pos, window),
+            Event::Wheel { pos, delta_x, delta_y } => self.ui.wheel_xy(pos, delta_x, delta_y, window),
+            Event::KeyUp(key) => self.ui.key_up(key, window),
             Event::Key(key) => self.ui.key(key, window),
             Event::Char(ch) => self.ui.char(ch, window),
             _ => false,
@@ -271,6 +304,7 @@ impl Host for App {
                 other => self.apply(other),
             }
         }
+        window.set_cursor(self.ui.hover_cursor());
         self.ui.flush_damage(window);
         handled
     }
@@ -299,8 +333,47 @@ impl Host for App {
         MenuDecision::Pass
     }
 
-    // The X11 host routes an active IBus engine's results and composition
-    // through these hooks; the page forwards them to its `Ui`.
+    fn drag_enter(
+        &mut self,
+        data: &DragData,
+        pos: Point,
+        window: &mut WindowHandle<'_>,
+    ) -> DropEffect {
+        self.ui.drag_enter(data, pos, window)
+    }
+
+    fn drag_over(
+        &mut self,
+        data: &DragData,
+        pos: Point,
+        window: &mut WindowHandle<'_>,
+    ) -> DropEffect {
+        self.ui.drag_over(data, pos, window)
+    }
+
+    fn drag_leave(&mut self, window: &mut WindowHandle<'_>) {
+        self.ui.drag_leave(window);
+    }
+
+    fn drag_drop(
+        &mut self,
+        data: DragData,
+        pos: Point,
+        window: &mut WindowHandle<'_>,
+    ) -> DropEffect {
+        let effect = self.ui.drag_drop(data, pos, window);
+        for message in self.ui.drain_messages() {
+            self.apply(message);
+        }
+        self.ui.flush_damage(window);
+        effect
+    }
+
+    fn drag_finished(&mut self, _effect: DropEffect, window: &mut WindowHandle<'_>) {
+        self.ui.drag_finished(window);
+    }
+
+    // Forward X11 IBus and Wayland text-input events to the painted editor.
     fn ime_compose(&mut self, text: &str, cursor: usize, window: &mut WindowHandle<'_>) {
         self.ui.ime_compose(text, cursor, window);
     }

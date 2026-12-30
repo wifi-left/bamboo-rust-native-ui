@@ -6,7 +6,8 @@
 //! ```text
 //! expr     := term (('+' | '-') term)*
 //! term     := factor (('*' | '/') factor)*
-//! factor   := number | number '%' | variable | '(' expr ')' | '-' factor
+//! factor   := number | number '%' | variable | '(' expr ')' | '-' factor | call
+//! call     := ('min' | 'max' | 'clamp' | 'round' | 'floor' | 'ceil') '(' expr (',' expr)* ')'
 //! ```
 //!
 //! Expressions are parsed once and evaluated on every apply against the
@@ -120,6 +121,13 @@ pub enum Expr {
     Rust(String),
     Neg(Box<Expr>),
     Bin(BinOp, Box<Expr>, Box<Expr>),
+    Min(Box<[Expr; 2]>),
+    Max(Box<[Expr; 2]>),
+    /// CSS order: lower bound, preferred value, upper bound. The lower bound wins.
+    Clamp(Box<[Expr; 3]>),
+    Round(Box<Expr>),
+    Floor(Box<Expr>),
+    Ceil(Box<Expr>),
 }
 
 /// One expression problem, with its stable diagnostic code.
@@ -211,6 +219,20 @@ fn eval_inner(
             };
             value / 100.0 * base
         }
+        Expr::Min(args) | Expr::Max(args) => {
+            let a = eval(&args[0], width, height, axis, constants)?;
+            let b = eval(&args[1], width, height, axis, constants)?;
+            if matches!(expr, Expr::Min(_)) { a.min(b) } else { a.max(b) }
+        }
+        Expr::Clamp(args) => {
+            let min = eval(&args[0], width, height, axis, constants)?;
+            let value = eval(&args[1], width, height, axis, constants)?;
+            let max = eval(&args[2], width, height, axis, constants)?;
+            min.max(value.min(max))
+        }
+        Expr::Round(inner) => eval_inner(inner, width, height, axis, constants)?.round(),
+        Expr::Floor(inner) => eval_inner(inner, width, height, axis, constants)?.floor(),
+        Expr::Ceil(inner) => eval_inner(inner, width, height, axis, constants)?.ceil(),
         Expr::Neg(inner) => -eval_inner(inner, width, height, axis, constants)?,
         Expr::Bin(op, left, right) => {
             let left = eval_inner(left, width, height, axis, constants)?;
@@ -233,7 +255,7 @@ fn eval_inner(
 /// Evaluate a constant definition: no space variables, no percent, and only
 /// constants declared above it.
 pub fn eval_constant(expr: &Expr, constants: &LayoutConstants) -> Result<f64, ExprError> {
-    if contains_var(expr) || contains_percent(expr) {
+    if depends_on_space(expr) {
         return Err(ExprError::new(
             "xml.const.vars",
             "a constant may not use space variables or percent",
@@ -249,20 +271,13 @@ pub fn eval_constant(expr: &Expr, constants: &LayoutConstants) -> Result<f64, Ex
     Ok(value)
 }
 
-fn contains_var(expr: &Expr) -> bool {
+fn depends_on_space(expr: &Expr) -> bool {
     match expr {
-        Expr::Var(_) => true,
-        Expr::Neg(inner) => contains_var(inner),
-        Expr::Bin(_, left, right) => contains_var(left) || contains_var(right),
-        _ => false,
-    }
-}
-
-fn contains_percent(expr: &Expr) -> bool {
-    match expr {
-        Expr::Percent(_) => true,
-        Expr::Neg(inner) => contains_percent(inner),
-        Expr::Bin(_, left, right) => contains_percent(left) || contains_percent(right),
+        Expr::Var(_) | Expr::Percent(_) => true,
+        Expr::Neg(e) | Expr::Round(e) | Expr::Floor(e) | Expr::Ceil(e) => depends_on_space(e),
+        Expr::Bin(_, left, right) => depends_on_space(left) || depends_on_space(right),
+        Expr::Min(args) | Expr::Max(args) => args.iter().any(depends_on_space),
+        Expr::Clamp(args) => args.iter().any(depends_on_space),
         _ => false,
     }
 }
@@ -270,8 +285,10 @@ fn contains_percent(expr: &Expr) -> bool {
 fn depth(expr: &Expr) -> usize {
     match expr {
         Expr::Num(_) | Expr::Var(_) | Expr::Const(_) | Expr::Percent(_) | Expr::Rust(_) => 1,
-        Expr::Neg(inner) => 1 + depth(inner),
+        Expr::Neg(e) | Expr::Round(e) | Expr::Floor(e) | Expr::Ceil(e) => 1 + depth(e),
         Expr::Bin(_, left, right) => 1 + depth(left).max(depth(right)),
+        Expr::Min(args) | Expr::Max(args) => 1 + depth(&args[0]).max(depth(&args[1])),
+        Expr::Clamp(args) => 1 + args.iter().map(depth).max().unwrap_or(0),
     }
 }
 
@@ -281,6 +298,18 @@ pub fn to_source(expr: &Expr) -> String {
     let mut out = String::new();
     write_expr(expr, &mut out);
     out
+}
+
+fn write_call(name: &str, args: &[Expr], out: &mut String) {
+    out.push_str(name);
+    out.push('(');
+    for (index, arg) in args.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        write_expr(arg, out);
+    }
+    out.push(')');
 }
 
 fn write_expr(expr: &Expr, out: &mut String) {
@@ -296,6 +325,12 @@ fn write_expr(expr: &Expr, out: &mut String) {
             out.push_str("rust:");
             out.push_str(text);
         }
+        Expr::Min(args) => write_call("min", args.as_ref(), out),
+        Expr::Max(args) => write_call("max", args.as_ref(), out),
+        Expr::Clamp(args) => write_call("clamp", args.as_ref(), out),
+        Expr::Round(e) => write_call("round", std::slice::from_ref(e.as_ref()), out),
+        Expr::Floor(e) => write_call("floor", std::slice::from_ref(e.as_ref()), out),
+        Expr::Ceil(e) => write_call("ceil", std::slice::from_ref(e.as_ref()), out),
         Expr::Neg(inner) => {
             out.push('-');
             if matches!(**inner, Expr::Bin(..) | Expr::Neg(_)) {
@@ -368,6 +403,7 @@ enum Token {
     Slash,
     Open,
     Close,
+    Comma,
 }
 
 fn tokenize(text: &str) -> Result<Vec<Token>, ExprError> {
@@ -396,6 +432,10 @@ fn tokenize(text: &str) -> Result<Vec<Token>, ExprError> {
             }
             b'%' => {
                 tokens.push(Token::Percent);
+                index += 1;
+            }
+            b',' => {
+                tokens.push(Token::Comma);
                 index += 1;
             }
             b'(' => {
@@ -500,6 +540,7 @@ impl<'a> Parser<'a> {
 
     fn expr(&mut self) -> Result<Expr, ExprError> {
         let mut left = self.term()?;
+        let mut operators = 0;
         loop {
             match self.peek() {
                 Some(Token::Plus) => {
@@ -514,11 +555,18 @@ impl<'a> Parser<'a> {
                 }
                 _ => return Ok(left),
             }
+            // Bound a left-associative chain before recursively inspecting
+            // or dropping its tree. Parenthesis depth alone cannot do this.
+            operators += 1;
+            if operators >= MAX_DEPTH {
+                return Err(ExprError::new("xml.expr.depth", "operator chain is too deep"));
+            }
         }
     }
 
     fn term(&mut self) -> Result<Expr, ExprError> {
         let mut left = self.factor()?;
+        let mut operators = 0;
         loop {
             match self.peek() {
                 Some(Token::Star) => {
@@ -533,7 +581,43 @@ impl<'a> Parser<'a> {
                 }
                 _ => return Ok(left),
             }
+            // Bound a left-associative chain before recursively inspecting
+            // or dropping its tree. Parenthesis depth alone cannot do this.
+            operators += 1;
+            if operators >= MAX_DEPTH {
+                return Err(ExprError::new("xml.expr.depth", "operator chain is too deep"));
+            }
         }
+    }
+
+    fn call(&mut self, name: &str) -> Result<Expr, ExprError> {
+        let arity = match name {
+            "min" | "max" => 2,
+            "clamp" => 3,
+            "round" | "floor" | "ceil" => 1,
+            _ => return Err(ExprError::new("xml.expr.syntax", format!("unknown function `{name}`"))),
+        };
+        let bad_args = || ExprError::new("xml.expr.syntax", format!("`{name}` expects {arity} argument(s)"));
+        let first = self.expr()?;
+        let mut next_arg = || {
+            if self.next() != Some(Token::Comma) {
+                return Err(bad_args());
+            }
+            self.expr()
+        };
+        let expr = match name {
+            "min" => Expr::Min(Box::new([first, next_arg()?])),
+            "max" => Expr::Max(Box::new([first, next_arg()?])),
+            "clamp" => Expr::Clamp(Box::new([first, next_arg()?, next_arg()?])),
+            "round" => Expr::Round(Box::new(first)),
+            "floor" => Expr::Floor(Box::new(first)),
+            "ceil" => Expr::Ceil(Box::new(first)),
+            _ => unreachable!(),
+        };
+        if self.next() != Some(Token::Close) {
+            return Err(bad_args());
+        }
+        Ok(expr)
     }
 
     fn factor(&mut self) -> Result<Expr, ExprError> {
@@ -561,6 +645,13 @@ impl<'a> Parser<'a> {
                     Some(Token::Close) => Ok(inner),
                     _ => Err(ExprError::new("xml.expr.syntax", "missing `)`")),
                 }
+            }
+            Some(Token::Ident(name)) if self.peek() == Some(&Token::Open) => {
+                self.position += 1;
+                self.enter()?;
+                let result = self.call(&name);
+                self.leave();
+                result
             }
             Some(Token::Ident(name)) => {
                 if let Some(var) = Var::from_name(&name) {
@@ -612,6 +703,24 @@ mod tests {
     fn code(text: &str) -> &'static str {
         let constants = constants();
         parse_expr(text, &constants).expect_err("invalid expression").code
+    }
+
+    #[test]
+    fn responsive_functions_round_trip_and_validate_arguments() {
+        let expr = parse("clamp( 40, round(50% - 0.5), max(80, min(160, cw)))");
+        assert_eq!(to_source(&expr), "clamp(40,round(50%-0.5),max(80,min(160,cw)))");
+        assert_eq!(expr, parse(&to_source(&expr)));
+        for (w, expected) in [(60.0, 40.0), (200.0, 100.0), (600.0, 160.0)] {
+            assert_eq!(eval(&expr, w, 40.0, Axis::Horizontal, &constants()).unwrap(), expected);
+        }
+        assert_eq!(evaluate("ceil(25%)+floor(-1.2)", 20.0, 42.0, Axis::Vertical), 9.0);
+        assert_eq!(evaluate("clamp(10,5,2)", 1.0, 1.0, Axis::Vertical), 10.0);
+        assert!(eval_constant(&expr, &constants()).is_err());
+        assert_eq!(eval_constant(&parse("min(4,round(1.5))"), &constants()).unwrap(), 2.0);
+        for bad in ["max()", "min(1)", "clamp(1,2)", "ceil(1,2)", "foo(1)", "round(2"] {
+            assert_eq!(code(bad), "xml.expr.syntax", "{bad}");
+        }
+        assert_eq!(code(&format!("{}1{}", "ceil(".repeat(40), ")".repeat(40))), "xml.expr.depth");
     }
 
     #[test]
@@ -681,6 +790,8 @@ mod tests {
         let deep = "(".repeat(MAX_DEPTH + 2) + "1" + &")".repeat(MAX_DEPTH + 2);
         let error = parse_expr(&deep, &constants).expect_err("too deep");
         assert_eq!(error.code, "xml.expr.depth");
+        assert_eq!(code(&"1+".repeat(50_000)), "xml.expr.depth");
+        assert_eq!(code(&"1*".repeat(50_000)), "xml.expr.depth");
         let huge = "9".repeat(400);
         let error = parse_expr(&huge, &constants).expect_err("not finite");
         assert_eq!(error.code, "xml.expr.non-finite");

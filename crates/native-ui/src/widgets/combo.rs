@@ -208,6 +208,11 @@ impl<M> ComboBox<M> {
 
     pub fn set_items(&mut self, items: Vec<String>) {
         self.items = items;
+        self.hover = None;
+        self.bar.reset();
+        if self.items.is_empty() {
+            self.open = false;
+        }
         if self.selected >= self.items.len() {
             self.selected = self.items.len().saturating_sub(1);
         }
@@ -312,6 +317,9 @@ impl<M> ComboBox<M> {
     }
 
     fn open_list(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
         self.open = true;
         self.highlighted = self.selected;
         self.scroll_into_view();
@@ -724,15 +732,17 @@ impl<M: 'static> Widget<M> for ComboBox<M> {
                     None
                 }
                 KeyCode::PageUp if self.open => {
-                    let step = self.visible_rows().saturating_sub(1).max(1) as i32;
-                    self.highlighted = (self.highlighted as i32 - step).max(0) as usize;
+                    let step = self.visible_rows().saturating_sub(1).max(1);
+                    self.highlighted = self.highlighted.saturating_sub(step);
                     self.scroll_into_view();
                     None
                 }
                 KeyCode::PageDown if self.open => {
-                    let step = self.visible_rows().saturating_sub(1).max(1) as i32;
-                    self.highlighted =
-                        (self.highlighted as i32 + step).min(self.items.len() as i32 - 1) as usize;
+                    let step = self.visible_rows().saturating_sub(1).max(1);
+                    self.highlighted = self
+                        .highlighted
+                        .saturating_add(step)
+                        .min(self.items.len().saturating_sub(1));
                     self.scroll_into_view();
                     None
                 }
@@ -798,6 +808,29 @@ mod tests {
 
     fn place<M: 'static>(combo: &mut ComboBox<M>, rect: Rect) {
         combo.set_rect(rect);
+    }
+
+    #[test]
+    fn empty_options_close_the_overlay_and_ignore_page_keys() {
+        let mut combo = ComboBox::new("c", &["first", "last"], 1, |index| index);
+        combo.input(WidgetInput::Activate);
+        assert!(combo.is_open());
+        combo.set_items(Vec::new());
+        assert!(!combo.is_open());
+        combo.input(WidgetInput::Activate);
+        combo.input(WidgetInput::Key(crate::event::KeyEvent {
+            code: KeyCode::PageDown,
+            vk: 0,
+            ctrl: false,
+            shift: false,
+            alt: false,
+            repeat: false,
+        }));
+        assert!(!combo.overlay());
+        assert_eq!(combo.selected_text(), None);
+        combo.set_items(vec!["new".into()]);
+        combo.input(WidgetInput::Activate);
+        assert_eq!(combo.input(WidgetInput::Activate), Some(0));
     }
 
     #[test]

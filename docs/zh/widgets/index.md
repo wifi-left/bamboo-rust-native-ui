@@ -1,6 +1,6 @@
 # 控件
 
-Bamboo Native UI 提供 62 个公开控件。每个页面都遵循相同的结构：
+Bamboo Native UI 提供 65 个公开控件。每个页面都遵循相同的结构：
 介绍、Rust 示例、XML 示例、属性表、事件章节，以及 XML 定义规则。
 能够通过 `type="..."` 从布局文档创建的控件会特别说明；其余控件在 Rust 中创建，
 并在文档中用 `id` 引用。
@@ -42,6 +42,8 @@ Bamboo Native UI 提供 62 个公开控件。每个页面都遵循相同的结�
 | [Button](controls/button.md) | 带变体、字形和启用状态的标准点击按钮。 |
 | [Toggle](controls/toggle.md) | 带可选侧边标签的开关（别名 `Switch`）。 |
 | [Segmented](controls/segmented.md) | 可按选项禁用的分段单选条。 |
+| [Steps](controls/steps.md) | 可用键盘切换的编号步骤条。 |
+| [TagGroup](controls/tag-group.md) | 一行可独立开关的多选筛选标签。 |
 | [Tabs](controls/tabs.md) | 带可关闭标签页、徽标和标签对齐的标签条。 |
 | [Slider](controls/slider.md) | 带步长、刻度和拖动回调的范围滑块。 |
 | [ProgressBar](controls/progress-bar.md) | 确定或不确定进度条。 |
@@ -62,6 +64,7 @@ Bamboo Native UI 提供 62 个公开控件。每个页面都遵循相同的结�
 |---|---|
 | [Sparkline](data/sparkline.md) | 用于数值序列的紧凑条形条。 |
 | [Gauge](data/gauge.md) | 从零到一的开口弧形仪表。 |
+| [LevelMeter](data/level-meter.md) | 带峰值标记的分段仪表。 |
 | [RatingStars](data/rating-stars.md) | 可点击并支持键盘调整的星级评分。 |
 | [ListView](data/list-view.md) | 虚拟化的标题/副标题/尾部行列表。 |
 | [Table](data/table.md) | 支持排序、调整大小、重排序和内联编辑的虚拟化表格。 |

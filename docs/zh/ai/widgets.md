@@ -36,6 +36,8 @@
 | [`Button`](../widgets/controls/button.md) | `Button::new(id, label, M)` | `M` | `type="button"`，`command` 必需 |
 | [`Toggle`](../widgets/controls/toggle.md) | `Toggle::new(id, label, on, Fn(bool) -> M)` | `Fn(bool) -> M` | `type="toggle"`，`command` 必需；别名 `Switch` |
 | [`Segmented`](../widgets/controls/segmented.md) | `Segmented::new(id, &[&str], selected, Fn(usize) -> M)` | `Fn(usize) -> M` | type="segmented" ；`<option>`|
+| [`Steps`](../widgets/controls/steps.md) | `Steps::new(id, &[&str], current, on_select)` | `Fn(usize) -> M` | `type="steps"`, `<option>` |
+| [`TagGroup`](../widgets/controls/tag-group.md) | `TagGroup::new(id, &[&str], on_change)` | `Fn(Vec<usize>) -> M` | `type="tag-group"`, `<option>` |
 | [`Tabs`](../widgets/controls/tabs.md) | `Tabs::new(id, &[&str], selected, Fn(usize) -> M)` | `Fn(usize) -> M`；`.closable(Fn(usize) -> M)` | type="tabs" ；`<option>`|
 | [`Slider`](../widgets/controls/slider.md) | `Slider::new(id, f32, RangeInclusive<f32>, Fn(f32) -> M)` | `Fn(f32) -> M`；拖拽回调 | `type="slider"`，`command` 必需 |
 | [`ProgressBar`](../widgets/controls/progress-bar.md) | `ProgressBar::new(id, value: f32)` | — | `type="progress"` |
@@ -55,6 +57,7 @@
 | 控件 | 构造器 | 消息 | XML |
 |---|---|---|---|
 | [`Sparkline`](../widgets/data/sparkline.md) | `Sparkline::new(id, &[f32])` | — | type="sparkline" ；`<point value>`|
+| [`LevelMeter`](../widgets/data/level-meter.md) | `LevelMeter::new(id, value: f32)` | — | `type="level-meter"` |
 | [`Gauge`](../widgets/data/gauge.md) | `Gauge::new(id, value: f32)` | — | type="gauge"|
 | [`RatingStars`](../widgets/data/rating-stars.md) | `RatingStars::new(id, stars, value, Fn(u8) -> M)` | `Fn(u8) -> M` | type="rating-stars"|
 | [`ListView`](../widgets/data/list-view.md) | `ListView::new(id).rows(Vec<Row>)` | `.on_activate(Fn(usize) -> M)` | type="list-view" ；`<item>`|

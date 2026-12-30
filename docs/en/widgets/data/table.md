@@ -12,6 +12,8 @@ index, the application re-sorts and calls `set_sort`, which paints the
 indicator. Dividers resize fixed columns, a header drag reorders a column, and
 an editable table edits cells in place.
 
+`visible_columns()` returns a half-open range for the horizontal viewport. Dragging a header moves the cells, sort marker, active edit and selection together. Persist the new order once in `on_column_reorder`.
+
 ## Usage (Rust)
 
 ```rust
@@ -62,8 +64,7 @@ ui.edit_widget(WidgetId::new("tracks"), |table: &mut Table<Msg>| {
 
 ## Usage (XML)
 
-This widget is not created by the standard registry. Create it in Rust and
-address it by `id` from the document. A table child list is the complete data:
+The standard registry supports `type="table"`. You can also create the widget in Rust and reference its `id`. A table child list is the complete data:
 `<column>` elements replace the columns and `<row>` elements replace the rows.
 
 ```xml
@@ -109,10 +110,18 @@ Typed access and runtime setters:
 | `.columns_ref()` / `.rows_ref()` / `.row(usize)` / `.row_count()` / `.set_columns(..)` / `.set_rows(..)` | mixed | Current data; the setters replace it. |
 | `.selected_row()` / `.selected_cell()` / `.select_cell(row, column)` | cursors | Row cursor, cell cursor, clamped move. |
 | `.cell_text(row, column)` / `.cell_rect(row, column)` / `.column_span(usize)` / `.set_column_width(usize, f32)` | mixed | Cell text, clipped cell rectangle, column extent; resize (flex ignores it). |
-| `.set_cell(row, column, text)` | `bool` | Writes one cell, padding the row if needed. |
+| `.set_cell(row, column, text)` | `bool` | Writes a cell in a declared column, padding short rows as needed. Invalid indices and unchanged values return `false`. |
 | `.set_sort(Option<(usize, bool)>)` / `.sort_order()` / `.move_column(from, to)` | mixed | Paint/clear the arrow; remove and reinsert a column. |
 | `.edit_cell(row, column)` / `.is_editing_cell()` | `bool` | Open or query an inline session. |
 | `.scroll_to_row`, `.ensure_row_visible`, `.scroll_offset`, `.scroll_x_offset`, `.visible_rows` | mixed | Scrolling and viewport. |
+
+`cell_text` returns `None` for an invalid row or column. A missing value in a
+declared column reads as `Some("")`. `cell_rect` returns `None` for cells outside
+the viewport and clips partially visible cells to the body.
+
+A horizontal wheel gesture scrolls overflowing columns. Pressing the header or
+a scrollbar commits an open draft before the new gesture starts. Clicking
+another enabled row queues the edit before the selection message.
 
 Behaviour: the header reserves sort-arrow room. Resize targets only fixed
 columns and stop at 24 DIPs; a header drag travels at least 6 DIPs before it
@@ -188,8 +197,7 @@ reordering respond to press/move/release input rather than to these triggers;
 
 ## XML definition
 
-This widget is not created by the standard registry. Create it in Rust and
-address it by `id` from the document.
+The standard registry supports `type="table"`. You can also create the widget in Rust and reference its `id`.
 
 Geometry follows the normal `<widget>` rules. Generic properties apply,
 including `selected` (a row index), `read-only` (locks cell editing) and

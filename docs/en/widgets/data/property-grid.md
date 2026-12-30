@@ -14,6 +14,8 @@ values) and applies an edit before reporting it through `on_change(key,
 value)`, so the application only persists it. `on_activate(key, value)` remains
 for read-only rows inspected elsewhere. The grid paints no background.
 
+Key lookups use the first matching row in section order. Renaming a key or replacing a section refreshes the index. Scrolling locates the visible entries by their vertical bounds.
+
 ## Usage (Rust)
 
 ```rust
@@ -49,8 +51,7 @@ its key, so stored values go back through `set_value`, `set_checked` or
 
 ## Usage (XML)
 
-This widget is not created by the standard registry. Create it in Rust and
-address it by `id` from the document. `<section>` elements replace every
+The standard registry supports `type="property-grid"`. You can also create the widget in Rust and reference its `id`. `<section>` elements replace every
 section; their `<row>` children select a kind and its parameters:
 
 ```xml
@@ -113,7 +114,8 @@ Behaviour: a text or number row opens an inline field on click or Enter/Space;
 Enter/Tab commits and Escape reverts. A number draft accepts only digits, `.`
 and `-`, clamps to `min..=max` on commit, formats with `decimals` places and
 steps by `step` with Up/Down. A choice opens an overlay list (arrows and
-Home/End move, Enter/Space commits, Escape closes); a check toggles between its
+Home/End move, PageUp/PageDown move by a page, the wheel scrolls,
+Enter/Space commits, Escape closes); a check toggles between its
 two value strings; a rating sets the clicked star or increments from the
 keyboard. `on_change` fires after the model holds the text; a read-only kind
 (or locked row) is inspected through `on_activate`.
@@ -146,7 +148,12 @@ anything else goes through `Ui::bind`.
 | `.on_activate(handler)` | `impl Fn(&str, &str) -> M + 'static` | A `ReadOnly` row (or a locked row) was activated; editable rows edit themselves instead. |
 | `.on_change(handler)` | `impl Fn(&str, &str) -> M + 'static` | A text/number field committed, a choice was picked, a check box toggled or a rating changed; the value is already applied. |
 
-Escape cancels an editor and emits nothing; `set_value` and the other silent
+Locking the active row or the whole grid discards its open draft or choice
+list. Locking another row leaves the editor open. When a click commits text
+and changes a second value, the grid sends both `on_change` messages in that
+order.
+
+Escape cancels an editor and emits nothing. `set_value` and the other silent
 setters never fire `on_change`.
 
 ### Ui triggers
@@ -178,8 +185,7 @@ It reacts to `Click` (select or open an editor), `DoubleClick`/`Activate`
 
 ## XML definition
 
-This widget is not created by the standard registry. Create it in Rust and
-address it by `id` from the document.
+The standard registry supports `type="property-grid"`. You can also create the widget in Rust and reference its `id`.
 
 Geometry follows the normal `<widget>` rules. Generic properties apply,
 including `read-only` (locks editors) and `name`. `font-size`/`font-family`

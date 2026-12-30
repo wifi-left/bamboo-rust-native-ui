@@ -44,3 +44,41 @@ pub(crate) fn file_uri_path(uri: &str) -> Option<std::path::PathBuf> {
     };
     Some(std::path::PathBuf::from(percent_decode(path)))
 }
+
+/// Keep distant updates separate but cap fragmentation during input bursts.
+pub(crate) fn invalidate(dirty: &mut Vec<crate::geometry::Rect>, rect: crate::geometry::Rect, size: crate::geometry::Size) {
+    use crate::geometry::{Rect, merge_damage};
+    if let Some(piece) = rect.intersect(Rect::from_size(size)) {
+        merge_damage(dirty, piece, 32);
+    }
+}
+
+/// poll(2) takes whole milliseconds. Truncating a positive remainder to 0
+/// would spin until the next timer tick.
+pub(crate) fn poll_timeout(remaining: std::time::Duration) -> i32 {
+    remaining.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+}
+
+#[test]
+fn poll_sleeps_until_the_deadline() {
+    use std::time::Duration;
+    assert_eq!(poll_timeout(Duration::ZERO), 0);
+    assert_eq!(poll_timeout(Duration::from_nanos(1)), 1);
+    assert_eq!(poll_timeout(Duration::from_micros(1500)), 2);
+    assert_eq!(poll_timeout(Duration::MAX), i32::MAX);
+}
+
+#[test]
+fn damage_is_clipped_merged_and_bounded() {
+    use crate::geometry::{Rect, Size};
+    let mut dirty = Vec::new();
+    let size = Size::new(500.0, 50.0);
+    for _ in 0..100 {
+        invalidate(&mut dirty, Rect::new(-5.0, -1.0, 9.0, 12.0), size);
+    }
+    assert_eq!(dirty, [Rect::new(0.0, 0.0, 9.0, 12.0)]);
+    for i in 1..50 {
+        invalidate(&mut dirty, Rect::from_xywh(i as f32 * 10.0, 5.0, 2.0, 2.0), size);
+    }
+    assert!(dirty.len() <= 32);
+}

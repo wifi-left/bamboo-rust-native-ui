@@ -95,6 +95,7 @@ pub(crate) fn show(
 /// Build the color window through `build` and run `run_until_closed` (the
 /// caller's nested modal message pump) until it closes. Used by the Windows
 /// same-thread modal path, where the dialog shares the owner's event loop.
+#[cfg(windows)]
 pub(crate) fn show_in_loop(
     dialog: &ColorWindow,
     owner: impl FnOnce(WindowBuilder) -> WindowBuilder,

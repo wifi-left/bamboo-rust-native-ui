@@ -626,6 +626,8 @@ fn needs_command(type_name: &str) -> bool {
             | "button"
             | "toggle"
             | "segmented"
+            | "steps"
+            | "tag-group"
             | "tabs"
             | "slider"
             | "pager"
@@ -796,4 +798,31 @@ fn an_interactive_data_widget_without_a_command_stays_atomic() {
     assert!(!ui.contains(WidgetId::new("pick")));
     assert!(!ui.contains(WidgetId::new("keep")), "atomic: nothing created");
     assert!(ui.installed_layout().is_none());
+}
+
+#[test]
+fn created_steps_tags_and_meter_apply_content_and_dispatch_commands() {
+    use bamboo_native_ui::widgets::{LevelMeter, Steps, TagGroup};
+    let mut ui = ui_with_registry();
+    let mut host = TestHost;
+    let doc = LayoutDocument::parse(include_str!("fixtures/choices.buixml")).unwrap();
+    let report = ui.apply_layout(&doc, &palette(), Size::new(320.0, 160.0), &mut host).unwrap();
+    assert_eq!(report.created, 3);
+    let step = WidgetId::new("steps");
+    let tags = WidgetId::new("tags");
+    assert_eq!(ui.with_widget::<Steps<&str>, _>(step, Steps::current), Some(Some(1)));
+    assert_eq!(ui.with_widget::<TagGroup<&str>, _>(tags, TagGroup::selected), Some(vec![0]));
+    assert_eq!(ui.with_widget::<LevelMeter, _>(WidgetId::new("level"), |meter| {
+        (meter.value_now(), meter.segment_count(), meter.peak_value())
+    }), Some((0.5, 16, Some(0.75))));
+
+    for (x, y) in [(250.0, 25.0), (150.0, 75.0), (250.0, 75.0)] {
+        let pos = Point::new(x, y);
+        ui.pointer_down(pos, &mut host);
+        ui.pointer_up(pos, &mut host);
+    }
+    // Disabled Guitar emits nothing.
+    assert_eq!(ui.drain_messages(), vec!["go", "go"]);
+    assert_eq!(ui.with_widget::<Steps<&str>, _>(step, Steps::current), Some(Some(2)));
+    assert_eq!(ui.with_widget::<TagGroup<&str>, _>(tags, TagGroup::selected), Some(vec![0, 1]));
 }

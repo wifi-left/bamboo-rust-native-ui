@@ -6,6 +6,8 @@
 
 `Table<M>` 在虚拟化主体上方绘制一个固定表头带。列由几何信息外加标题和对齐方式构成；行是单元格字符串的列表，只有与主体相交的行才被绘制、命中测试或发布到无障碍功能。排序由应用程序负责：点击表头会报告其列索引，应用程序重新排序并调用 `set_sort`，后者绘制指示标记。分隔条可调整固定列的大小，表头拖动可重排某一列，可编辑表格可就地编辑单元格。
 
+`visible_columns()` 返回水平可见列的左闭右开区间。拖动表头会同步移动单元格、排序标记、编辑草稿和选中列。在 `on_column_reorder` 中保存新顺序即可。
+
 ## 用法（Rust）
 
 ```rust
@@ -55,7 +57,7 @@ ui.edit_widget(WidgetId::new("tracks"), |table: &mut Table<Msg>| {
 
 ## 用法（XML）
 
-该控件不由标准注册表创建。请在 Rust 中创建它，并在文档中通过 `id` 引用。表格的子元素列表就是完整数据：`<column>` 元素替换列，`<row>` 元素替换行。
+标准注册表支持 `type="table"`。也可在 Rust 中创建控件，再用 `id` 引用。表格的子元素列表就是完整数据：`<column>` 元素替换列，`<row>` 元素替换行。
 
 ```xml
 <widget id="tracks" x="16" y="56" w="520" h="300"
@@ -96,10 +98,14 @@ ui.edit_widget(WidgetId::new("tracks"), |table: &mut Table<Msg>| {
 | `.columns_ref()` / `.rows_ref()` / `.row(usize)` / `.row_count()` / `.set_columns(..)` / `.set_rows(..)` | mixed | 当前数据；setter 会替换它。 |
 | `.selected_row()` / `.selected_cell()` / `.select_cell(row, column)` | cursors | 行光标、单元格光标、带限制的移动。 |
 | `.cell_text(row, column)` / `.cell_rect(row, column)` / `.column_span(usize)` / `.set_column_width(usize, f32)` | mixed | 单元格文本、裁剪后的单元格矩形、列范围；调整大小（flex 会忽略它）。 |
-| `.set_cell(row, column, text)` | `bool` | 写入一个单元格，如有需要会补齐该行。 |
+| `.set_cell(row, column, text)` | `bool` | 写入已声明列中的单元格，按需补齐短行。索引越界或值未变化时返回 `false`。 |
 | `.set_sort(Option<(usize, bool)>)` / `.sort_order()` / `.move_column(from, to)` | mixed | 绘制/清除箭头；移除并重新插入一列。 |
 | `.edit_cell(row, column)` / `.is_editing_cell()` | `bool` | 打开或查询就地编辑会话。 |
 | `.scroll_to_row`、`.ensure_row_visible`、`.scroll_offset`、`.scroll_x_offset`、`.visible_rows` | mixed | 滚动和视口。 |
+
+行或列越界时，`cell_text` 返回 `None`。已声明的列缺少单元格值时返回 `Some("")`。`cell_rect` 只返回单元格在表体内的可见部分，完全不可见时返回 `None`。
+
+列宽超出视口时可用横向滚轮滚动。编辑过程中按下表头或滚动条，会先提交草稿再处理手势。点击其他可用行时，编辑消息先于选中消息入队。
 
 行为：表头为排序箭头预留空间。调整大小仅针对固定列，并在 24 DIP 处停止；表头拖动至少移动 6 DIP 后才变为重排。就地编辑通过 Enter、F2 或双击启动（Enter/Tab 提交，Escape 取消）；带换行符的值会使用多行编辑器。按键按行/列、页和边界移动。角色为 `Grid`，带有 `ColumnHeader` 子节点和逐单元格值。
 
@@ -162,7 +168,7 @@ ui.bind(WidgetId::new("tracks"), Trigger::Click, |event, ctx| {
 
 ## XML 定义
 
-该控件不由标准注册表创建。请在 Rust 中创建它，并在文档中通过 `id` 引用。
+标准注册表支持 `type="table"`。也可在 Rust 中创建控件，再用 `id` 引用。
 
 几何布局遵循常规的 `<widget>` 规则。通用属性适用，包括 `selected`（行索引）、`read-only`（锁定单元格编辑）和 `name`。`font-size`/`font-family` 属于绘制层。表格从调色板绘制，没有 `SurfaceStyle`，因此 `radius`、`corners` 和 `background` 会被报告为 `xml.style.unsupported` 并跳过。
 

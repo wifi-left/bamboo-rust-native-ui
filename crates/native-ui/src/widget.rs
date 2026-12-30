@@ -868,6 +868,15 @@ pub trait Widget<M> {
         false
     }
 
+    /// A wheel event with both axes, in notches. Existing vertical controls
+    /// only receive nonzero vertical movement through their usual input path.
+    fn wheel_xy(&mut self, _delta_x: f32, delta_y: f32) -> Option<M> {
+        if delta_y == 0.0 {
+            return None;
+        }
+        self.input(WidgetInput::Wheel(delta_y))
+    }
+
     fn paint(&self, ctx: &mut WidgetPaint<'_>, state: &WidgetState);
 
     /// Translate input into a message. Returns `Some` when the application

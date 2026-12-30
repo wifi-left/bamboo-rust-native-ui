@@ -603,7 +603,7 @@ impl<M: 'static> Widget<M> for Accordion<M> {
     }
 
     fn focus_item(&self) -> Option<usize> {
-        (!self.sections.is_empty()).then_some(self.cursor.min(self.sections.len() - 1))
+        (!self.sections.is_empty()).then(|| self.cursor.min(self.sections.len() - 1))
     }
 }
 
@@ -1032,7 +1032,7 @@ impl<M: 'static> Widget<M> for Breadcrumb<M> {
     }
 
     fn focus_item(&self) -> Option<usize> {
-        (!self.items.is_empty()).then_some(self.cursor.min(self.items.len() - 1))
+        (!self.items.is_empty()).then(|| self.cursor.min(self.items.len() - 1))
     }
 }
 
@@ -1743,6 +1743,15 @@ mod tests {
         }
         fn push_clip(&mut self, _rect: Rect) {}
         fn pop_clip(&mut self) {}
+    }
+
+    #[test]
+    fn empty_navigation_widgets_have_no_focus_item() {
+        let accordion = Accordion::new("a", &[], |i, _| i);
+        assert_eq!(accordion.focus_item(), None);
+        let mut crumb = Breadcrumb::new("b", &["root"], |i| i);
+        crumb.set_items(Vec::new());
+        assert_eq!(crumb.focus_item(), None);
     }
 
     #[test]

@@ -353,6 +353,8 @@ pub const STANDARD_TYPES: &[&str] = &[
     "button",
     "toggle",
     "segmented",
+    "steps",
+    "tag-group",
     "tabs",
     "slider",
     "progress",
@@ -364,6 +366,7 @@ pub const STANDARD_TYPES: &[&str] = &[
     "time-picker",
     // data
     "sparkline",
+    "level-meter",
     "gauge",
     "rating-stars",
     "list-view",
@@ -433,11 +436,11 @@ fn register_standard<M: Clone + 'static>(registry: &mut WidgetRegistry<M>) {
     use crate::widgets::{
         Accordion, Avatar, Badge, Banner, BannerKind, Breadcrumb, Button, Card, Checkbox,
         ColorPicker, ColorSwatch, ComboBox, CopyableText, CoverWall, CustomWidget, Date,
-        DatePicker, Divider, EmptyState, Gauge, GroupBox, Icon, Kbd, Label, ListView, MarqueeText,
+        DatePicker, Divider, EmptyState, Gauge, GroupBox, Icon, Kbd, Label, LevelMeter, ListView, MarqueeText,
         MenuBar, MenuButton, MultiSelectList, NavRail, NumberInput, Pager, PlaybackTransport,
         PlaylistView, Popover, ProgressBar, ProgressRing, PropertyGrid, RadioButton, RadioGroup,
         RatingStars, Ribbon, RichText, Scrim, SearchBox, SectionTitle, Segmented, Slider,
-        Sparkline, SplitButton, Splitter, Spinner, StatCard, StatusBar, Table, Tabs, TextEdit,
+        Sparkline, SplitButton, Splitter, Spinner, StatCard, StatusBar, Steps, Table, Tabs, TagGroup, TextEdit,
         Time, TimePicker, Toast, Toggle, Toolbar, TooltipCard, TreeView, WaveformSeekBar,
     };
 
@@ -561,6 +564,14 @@ fn register_standard<M: Clone + 'static>(registry: &mut WidgetRegistry<M>) {
             move |_| message.clone(),
         )))
     });
+    registry.register("steps", |spec, ctx| {
+        let message = command_message(spec, ctx)?;
+        Ok(Box::new(Steps::new(spec.id.name(), &[], 0, move |_| message.clone())))
+    });
+    registry.register("tag-group", |spec, ctx| {
+        let message = command_message(spec, ctx)?;
+        Ok(Box::new(TagGroup::new(spec.id.name(), &[], move |_| message.clone())))
+    });
     registry.register("tabs", |spec, ctx| {
         let message = command_message(spec, ctx)?;
         Ok(Box::new(Tabs::new(
@@ -628,6 +639,9 @@ fn register_standard<M: Clone + 'static>(registry: &mut WidgetRegistry<M>) {
     // ── data ─────────────────────────────────────────────────────────────
     registry.register("sparkline", |spec, _ctx| {
         Ok(Box::new(Sparkline::new(spec.id.name(), &[])))
+    });
+    registry.register("level-meter", |spec, _ctx| {
+        Ok(Box::new(LevelMeter::new(spec.id.name(), 0.0)))
     });
     registry.register("gauge", |spec, _ctx| {
         Ok(Box::new(Gauge::new(spec.id.name(), 0.0)))

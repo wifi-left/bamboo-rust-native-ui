@@ -15,6 +15,8 @@ the second child of the third child of the first root. A path stays valid
 across a rebuild while the node exists; selection, activation, toggling,
 renaming and drag moves all report paths.
 
+Expanding or collapsing a branch updates its visible descendants. Collapsing an ancestor of the current selection moves the cursor to that ancestor and cancels a hidden rename.
+
 ## Usage (Rust)
 
 ```rust
@@ -59,8 +61,7 @@ applied when `on_rename` runs, so callbacks only persist.
 
 ## Usage (XML)
 
-This widget is not created by the standard registry. Create it in Rust and
-address it by `id` from the document. Nested `<node>` elements replace the
+The standard registry supports `type="tree-view"`. You can also create the widget in Rust and reference its `id`. Nested `<node>` elements replace the
 hierarchy:
 
 ```xml
@@ -194,8 +195,7 @@ input rather than to the drag triggers, and `RightClick` has no built-in effect.
 
 ## XML definition
 
-This widget is not created by the standard registry. Create it in Rust and
-address it by `id` from the document.
+The standard registry supports `type="tree-view"`. You can also create the widget in Rust and reference its `id`.
 
 Geometry follows the normal `<widget>` rules. Generic properties apply,
 including `selected` (visible-row index) and `read-only` (locks renaming).

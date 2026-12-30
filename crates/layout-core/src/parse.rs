@@ -8,6 +8,8 @@
 //! which is what makes a hot reload atomic: a file that does not parse is
 //! never half-applied.
 
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
@@ -38,6 +40,7 @@ impl LayoutDocument {
 
 struct Parser<'a> {
     source: &'a str,
+    position: crate::xml_position::Position,
     diagnostics: Diagnostics,
     constants: LayoutConstants,
     variants: Vec<LayoutVariant>,
@@ -59,6 +62,7 @@ impl<'a> Parser<'a> {
     fn new(source: &'a str) -> Self {
         Self {
             source,
+            position: Default::default(),
             diagnostics: Diagnostics::new(MAX_DIAGNOSTICS),
             constants: LayoutConstants::default(),
             variants: Vec::new(),
@@ -96,7 +100,7 @@ impl<'a> Parser<'a> {
             let event = match reader.read_event() {
                 Ok(event) => event,
                 Err(error) => {
-                    let (line, column) = position(source, reader.error_position() as usize);
+                    let (line, column) = self.position.at(source, reader.error_position() as usize);
                     self.diagnostics.error(
                         "xml.syntax",
                         line,
@@ -114,7 +118,7 @@ impl<'a> Parser<'a> {
                 Event::Text(_) => {
                     // `trim_text(true)` drops whitespace-only nodes, so any
                     // remaining text is real content — which the schema forbids.
-                    let (line, column) = position(source, before);
+                    let (line, column) = self.position.at(source, before);
                     self.diagnostics.error(
                         "xml.structure",
                         line,
@@ -184,7 +188,7 @@ impl<'a> Parser<'a> {
     }
 
     fn structural(&mut self, source: &str, offset: usize, message: &str) {
-        let (line, column) = position(source, offset);
+        let (line, column) = self.position.at(source, offset);
         self.diagnostics
             .error("xml.structure", line, column, String::new(), message);
     }
@@ -200,7 +204,7 @@ impl<'a> Parser<'a> {
         before: usize,
         after: usize,
     ) {
-        let (line, column) = element_position(source, before, after);
+        let (line, column) = self.position.tag(source, before, after);
         let attrs = match read_attrs(start) {
             Ok(attrs) => attrs,
             Err(message) => {
@@ -1448,75 +1452,62 @@ impl<'a> Parser<'a> {
         // Created widgets are content-scoped: the document's widget set must
         // not depend on the active breakpoint, so every variant declares the
         // same typed ids with the same type, command and scroll parent (§17).
-        let mut created: Vec<(
-            WidgetId,
-            String,
-            Option<u32>,
-            Option<WidgetId>,
-            usize,
-            usize,
-            String,
-            String,
-        )> = Vec::new();
-        for index in 0..self.variants.len() {
-            let variant_id = self.variants[index].id.clone();
-            for entry in &self.variants[index].entries {
-                let Some(type_name) = entry.type_name.as_ref() else {
+        // Keep document order for diagnostics and borrow the original
+        // entries. The map avoids scanning all earlier declarations per id.
+        let mut created = Vec::new();
+        let mut first = HashMap::new();
+        for variant in &self.variants {
+            for entry in &variant.entries {
+                if entry.type_name.is_none() {
                     continue;
-                };
-                match created.iter_mut().find(|(id, ..)| *id == entry.id) {
-                    Some((_, existing_type, existing_command, existing_parent, ..)) => {
-                        if *existing_type != *type_name
-                            || *existing_command != entry.command
-                            || *existing_parent != entry.parent
-                        {
-                            let (line, column, path) =
-                                (entry.line, entry.column, entry.path.clone());
-                            self.diagnostics.error(
-                                "xml.type.conflict",
-                                line,
-                                column,
-                                path,
-                                "variants disagree on this widget's type, command or parent",
-                            );
-                        }
+                }
+                let previous = match first.entry(entry.id) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(entry);
+                        created.push((entry, &variant.id));
+                        continue;
                     }
-                    None => created.push((
-                        entry.id,
-                        type_name.clone(),
-                        entry.command,
-                        entry.parent,
+                    Entry::Occupied(slot) => *slot.get(),
+                };
+                if previous.type_name != entry.type_name
+                    || previous.command != entry.command
+                    || previous.parent != entry.parent
+                {
+                    self.diagnostics.error(
+                        "xml.type.conflict",
                         entry.line,
                         entry.column,
                         entry.path.clone(),
-                        variant_id.clone(),
-                    )),
+                        "variants disagree on this widget's type, command or parent",
+                    );
                 }
             }
         }
 
-        for index in 0..self.variants.len() {
-            let variant_id = self.variants[index].id.clone();
-            for (id, type_name, command, parent, line, column, path, first_variant) in &created {
-                match self.variants[index]
-                    .entries
-                    .iter()
-                    .find(|entry| entry.id == *id)
-                {
+        for variant in &self.variants {
+            let variant_id = &variant.id;
+            let mut entries = HashMap::with_capacity(variant.entries.len());
+            // Reverse insertion preserves the first declaration on duplicates.
+            for entry in variant.entries.iter().rev() {
+                entries.insert(entry.id.name(), entry);
+            }
+            for &(original, first_variant) in &created {
+                let id = original.id;
+                match entries.get(id.name()) {
                     None => self.diagnostics.error(
                         "xml.type.conflict",
-                        *line,
-                        *column,
-                        path.clone(),
+                        original.line,
+                        original.column,
+                        original.path.clone(),
                         format!(
                             "`{}` is created by variant `{first_variant}`; every variant must declare it",
                             id.name()
                         ),
                     ),
                     Some(entry)
-                        if entry.type_name() != Some(type_name.as_str())
-                            || entry.command() != *command
-                            || entry.parent() != *parent =>
+                        if entry.type_name != original.type_name
+                            || entry.command != original.command
+                            || entry.parent != original.parent =>
                     {
                         self.diagnostics.error(
                             "xml.type.conflict",
@@ -1532,45 +1523,37 @@ impl<'a> Parser<'a> {
                     Some(_) => {}
                 }
             }
-            let entries: Vec<WidgetId> = self.variants[index]
-                .entries
-                .iter()
-                .map(|entry| entry.id)
-                .collect();
-            for (position, id) in entries.iter().enumerate() {
-                if entries[..position].contains(id) {
+            let mut ids = HashSet::with_capacity(variant.entries.len());
+            for entry in &variant.entries {
+                let id = entry.id.name();
+                if !ids.insert(id) {
                     self.diagnostics.error(
                         "xml.duplicate-widget-id",
-                        self.variants[index].entries[position].line,
-                        self.variants[index].entries[position].column,
-                        format!("layout/{variant_id}/{}", id.name()),
-                        format!("widget `{}` is declared twice in this variant", id.name()),
+                        entry.line,
+                        entry.column,
+                        format!("layout/{variant_id}/{id}"),
+                        format!("widget `{id}` is declared twice in this variant"),
                     );
                 }
             }
-            let scrolls: Vec<WidgetId> = self.variants[index]
-                .scrolls
-                .iter()
-                .map(|entry| entry.id)
-                .collect();
-            for (position, id) in scrolls.iter().enumerate() {
-                if scrolls[..position].contains(id) {
+            ids.clear();
+            for scroll in &variant.scrolls {
+                let id = scroll.id.name();
+                if !ids.insert(id) {
                     self.diagnostics.error(
                         "xml.duplicate-widget-id",
-                        self.variants[index].scrolls[position].line,
-                        self.variants[index].scrolls[position].column,
-                        format!("layout/{variant_id}/{}", id.name()),
-                        format!("scroll panel `{}` is declared twice in this variant", id.name()),
+                        scroll.line,
+                        scroll.column,
+                        format!("layout/{variant_id}/{id}"),
+                        format!("scroll panel `{id}` is declared twice in this variant"),
                     );
                 }
             }
             // A `<rust>` binding must name one widget of this variant exactly
             // once, and a widget has either a static child list or a binding.
-            for (position, binding) in self.variants[index].rust_bindings.iter().enumerate() {
-                if self.variants[index].rust_bindings[..position]
-                    .iter()
-                    .any(|existing| existing.target == binding.target)
-                {
+            ids.clear();
+            for binding in &variant.rust_bindings {
+                if !ids.insert(binding.target.as_str()) {
                     self.diagnostics.error(
                         "xml.rust.duplicate",
                         binding.line,
@@ -1579,11 +1562,7 @@ impl<'a> Parser<'a> {
                         format!("<rust> targets `{}` twice in this variant", binding.target),
                     );
                 }
-                match self.variants[index]
-                    .entries
-                    .iter()
-                    .find(|entry| entry.id.name() == binding.target)
-                {
+                match entries.get(binding.target.as_str()) {
                     None => self.diagnostics.error(
                         "xml.rust.target",
                         binding.line,
@@ -1611,100 +1590,65 @@ impl<'a> Parser<'a> {
 
         // Content is written once per generation, independent of the active
         // breakpoint, so every variant that declares it must agree.
-        let mut seen: Vec<(
-            WidgetId,
-            Vec<ContentAttr>,
-            Vec<(&'static str, String)>,
-            usize,
-            usize,
-            String,
-        )> = Vec::new();
-        for index in 0..self.variants.len() {
-            let variant_id = self.variants[index].id.clone();
-            for position in 0..self.variants[index].entries.len() {
-                let entry = &self.variants[index].entries[position];
-                let rust_content: Vec<(&'static str, String)> = entry
-                    .rust_attrs
-                    .iter()
-                    .filter(|(name, _)| crate::model::is_content_attr_name(name))
-                    .cloned()
-                    .collect();
-                if entry.content.is_empty() && rust_content.is_empty() {
+        fn rust_content(entry: &LayoutEntry) -> impl Iterator<Item = &(&'static str, String)> {
+            entry.rust_attrs.iter().filter(|(name, _)| crate::model::is_content_attr_name(name))
+        }
+        let mut seen = HashMap::new();
+        for variant in &self.variants {
+            for entry in &variant.entries {
+                if entry.content.is_empty() && rust_content(entry).next().is_none() {
                     continue;
                 }
-                match seen.iter_mut().find(|(id, ..)| *id == entry.id) {
-                    Some((_, existing, existing_rust, ..)) => {
-                        if !same_content(existing, &entry.content)
-                            || *existing_rust != rust_content
-                        {
-                            let line = entry.line;
-                            let column = entry.column;
-                            let path = entry.path.clone();
-                            self.diagnostics.error(
-                                "xml.content.conflict",
-                                line,
-                                column,
-                                path,
-                                "variants disagree on this widget's content initial value",
-                            );
-                        }
+                let previous = match seen.entry(entry.id) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(entry);
+                        continue;
                     }
-                    None => seen.push((
-                        entry.id,
-                        entry.content.clone(),
-                        rust_content,
+                    Entry::Occupied(slot) => *slot.get(),
+                };
+                if !same_content(&previous.content, &entry.content)
+                    || !rust_content(previous).eq(rust_content(entry))
+                {
+                    self.diagnostics.error(
+                        "xml.content.conflict",
                         entry.line,
                         entry.column,
-                        format!("layout/{variant_id}/{}", entry.id.name()),
-                    )),
+                        entry.path.clone(),
+                        "variants disagree on this widget's content initial value",
+                    );
                 }
             }
         }
 
-        // Local skin data is content-scoped too (§6.2 rule 5): written once per
-        // generation, independent of the active breakpoint. A `<rust>` binding
-        // is the child-list half of that data, so it participates here: a widget
-        // has one child list across every variant.
-        let mut skin_seen: Vec<(
-            WidgetId,
-            Vec<(String, String)>,
-            Vec<SkinElement>,
-            Option<String>,
-        )> = Vec::new();
-        for index in 0..self.variants.len() {
-            for position in 0..self.variants[index].entries.len() {
-                let entry = &self.variants[index].entries[position];
-                let binding = self.variants[index]
-                    .rust_bindings
-                    .iter()
-                    .find(|binding| binding.target == entry.id.name())
-                    .map(|binding| binding.code.clone());
+        // Local skin data and child-list bindings must also agree across variants.
+        let mut skin_seen = HashMap::new();
+        for variant in &self.variants {
+            let bindings: HashMap<_, _> = variant.rust_bindings.iter().rev()
+                .map(|binding| (binding.target.as_str(), binding.code.as_str()))
+                .collect();
+            for entry in &variant.entries {
+                let binding = bindings.get(entry.id.name()).copied();
                 if !entry.has_skin() && binding.is_none() {
                     continue;
                 }
-                match skin_seen.iter().find(|(id, ..)| *id == entry.id) {
-                    Some((_, attrs, children, code)) => {
-                        if *attrs != entry.skin_attrs
-                            || !same_skin_children(children, &entry.skin_children)
-                            || *code != binding
-                        {
-                            let (line, column, path) =
-                                (entry.line, entry.column, entry.path.clone());
-                            self.diagnostics.error(
-                                "xml.skin.conflict",
-                                line,
-                                column,
-                                path,
-                                "variants disagree on this widget's local skin data",
-                            );
-                        }
+                let (previous, code) = match skin_seen.entry(entry.id) {
+                    Entry::Vacant(slot) => {
+                        slot.insert((entry, binding));
+                        continue;
                     }
-                    None => skin_seen.push((
-                        entry.id,
-                        entry.skin_attrs.clone(),
-                        entry.skin_children.clone(),
-                        binding,
-                    )),
+                    Entry::Occupied(slot) => *slot.get(),
+                };
+                if previous.skin_attrs != entry.skin_attrs
+                    || !same_skin_children(&previous.skin_children, &entry.skin_children)
+                    || code != binding
+                {
+                    self.diagnostics.error(
+                        "xml.skin.conflict",
+                        entry.line,
+                        entry.column,
+                        entry.path.clone(),
+                        "variants disagree on this widget's local skin data",
+                    );
                 }
             }
         }
@@ -1747,35 +1691,6 @@ fn read_attrs(start: &BytesStart<'_>) -> Result<Vec<(String, String)>, String> {
         attrs.push((key, value));
     }
     Ok(attrs)
-}
-
-/// 1-based line/column of a byte offset.
-fn position(source: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(source.len());
-    let mut line = 1;
-    let mut column = 1;
-    for (index, ch) in source.char_indices() {
-        if index >= offset {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            column = 1;
-        } else {
-            column += 1;
-        }
-    }
-    (line, column)
-}
-
-/// The position of the element tag inside the span between two reader
-/// positions (the leading whitespace/text belongs to the previous event).
-fn element_position(source: &str, before: usize, after: usize) -> (usize, usize) {
-    let end = after.min(source.len());
-    let start = before.min(end);
-    let span = &source[start..end];
-    let offset = span.find('<').map(|index| start + index).unwrap_or(start);
-    position(source, offset)
 }
 
 fn valid_name(name: &str) -> bool {

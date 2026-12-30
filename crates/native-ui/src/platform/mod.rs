@@ -7,11 +7,20 @@
 //! selected here; `lib.rs` re-exports `WindowBuilder`, `WindowHandle` and
 //! [`RunResult`].
 
+#[cfg(any(windows, test))]
+mod edit_clip;
+
 #[cfg(windows)]
 mod windows;
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 mod wayland;
+
+// X11 is also the no-default-features fallback. Cargo cannot condition a
+// dependency on the absence of a feature, so the Wayland build sees x11rb
+// in the Linux manifest even though it never opens an X11 connection.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+use x11rb as _;
 
 #[cfg(all(target_os = "linux", not(feature = "wayland")))]
 mod linux;

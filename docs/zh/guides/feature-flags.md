@@ -3,7 +3,7 @@
 > 选择框架链接什么：Windows 后端、运行时 XML
 > 读取器、编译布局模式，或调试 API。
 
-## 五个特性
+## 可用特性
 
 所有特性都在 `crates/native-ui/Cargo.toml` 中声明。`gdi` 是唯一的
 默认特性。
@@ -16,7 +16,7 @@
 | `layout-compiled` | 否 | 对生成 Rust 的运行时支持：`layout_xml::compiled::CompiledLayout`、`Ui::apply_compiled`。无 XML 解析器。 | 无 |
 | `debug-form` | 否 | `Ui::debug_snapshot`、`DebugSnapshot`、`PaintStats` 和诊断环形缓冲区。 | 无直接依赖；**隐含 `layout-xml`** |
 | `custom-backend` | 否 | `CustomBackend`、`SurfaceInfo`、`FrameInfo` 与 `WindowBuilder::custom_backend`，用于应用侧 GPU/Vulkan 呈现器。 | `raw-window-handle` 0.6（可选） |
-| `wayland` | 否 | 用 Wayland 宿主替换 Linux/X11 宿主（`xdg-shell`、`xdg_popup`、`wl_data_device`、text input、分数缩放）。仅 Linux。 | `wayland-client`、`wayland-protocols`（Linux 目标） |
+| `wayland` | 否 | 用 Wayland 宿主替换 Linux/X11 宿主（`xdg-shell`、`xdg_popup`、`wl_data_device`、text input、分数缩放）。仅 Linux。 | `wayland-client`、`wayland-protocols`、`wayland-cursor`、`xkbcommon`（Linux 目标） |
 
 `gdi` 在 Linux 上不生效：crate 会编译 `platform/linux`（X11 宿主、软件画板、
 cosmic-text 与 freedesktop 通知），并引入 `x11rb`、`cosmic-text`、`libc`、

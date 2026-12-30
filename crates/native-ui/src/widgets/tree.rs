@@ -650,7 +650,7 @@ impl<M> TreeView<M> {
             return false;
         }
         let label = item.label.clone();
-        let Some(position) = self.rows.iter().position(|row| row.path == path) else {
+        let Some(position) = self.row_for_path(path) else {
             return false;
         };
         self.selected = position;
@@ -765,9 +765,8 @@ impl<M> TreeView<M> {
             }
         };
         self.close_rename();
-        self.drag = None;
         self.rebuild_rows();
-        if let Some(position) = self.rows.iter().position(|row| row.path == new_path) {
+        if let Some(position) = self.row_for_path(&new_path) {
             self.selected = position;
             self.ensure_selected_visible();
         }
@@ -937,7 +936,6 @@ impl<M> TreeView<M> {
         }
         self.roots = items;
         self.close_rename();
-        self.drag = None;
         self.rebuild_rows();
         true
     }
@@ -952,14 +950,52 @@ impl<M> TreeView<M> {
             return false;
         }
         item.expanded = expanded;
-        self.rebuild_rows();
+        let Some(index) = self.row_for_path(path) else {
+            // An ancestor is collapsed. Its next expansion reads the model.
+            return true;
+        };
+        self.rows[index].expanded = expanded;
+        let first = index + 1;
+        if expanded {
+            let mut children = Vec::new();
+            let mut prefix = path.to_vec();
+            let item = self.item(path).unwrap();
+            Self::collect(&item.children, &mut prefix, path.len(), &mut children);
+            if self.selected >= first {
+                self.selected += children.len();
+            }
+            self.rows.splice(first..first, children);
+        } else {
+            let count = self.rows[first..]
+                .partition_point(|row| row.path.starts_with(path));
+            if self.rename.as_ref().is_some_and(|draft| {
+                draft.path.len() > path.len() && draft.path.starts_with(path)
+            }) {
+                self.close_rename();
+            }
+            self.rows.drain(first..first + count);
+            if self.selected >= first {
+                self.selected = self.selected.saturating_sub(count).max(index);
+            }
+        }
+        self.reset_row_gesture();
+        self.clamp_scroll();
+        self.ensure_selected_visible();
         true
+    }
+
+    /// Preorder puts a prefix before its descendants and sibling indices
+    /// in ascending order, even when intermediate branches are collapsed.
+    fn row_for_path(&self, path: &[usize]) -> Option<usize> {
+        self.rows
+            .binary_search_by(|row| row.path.as_slice().cmp(path))
+            .ok()
     }
 
     /// Move the cursor to a node path. Returns whether the cursor moved; an
     /// unknown or collapsed path is ignored.
     pub fn set_selection_path(&mut self, path: &[usize]) -> bool {
-        let Some(position) = self.rows.iter().position(|row| row.path == path) else {
+        let Some(position) = self.row_for_path(path) else {
             return false;
         };
         if self.selected == position {
@@ -1027,10 +1063,22 @@ impl<M> TreeView<M> {
         }
     }
 
+    /// A press, drag or drop offer refers to the old visible row indices.
+    fn reset_row_gesture(&mut self) {
+        self.hover_row = None;
+        self.press_row = None;
+        self.press_pos = None;
+        self.press_chevron = false;
+        self.drag = None;
+        self.drag_offer = None;
+        self.drag_denied = false;
+    }
+
     /// Rebuild the visible-row cache and keep the cursor on the same node.
     /// A node that disappeared (its parent collapsed) moves the cursor to the
     /// nearest surviving ancestor.
     fn rebuild_rows(&mut self) {
+        self.reset_row_gesture();
         let selected_path = self.rows.get(self.selected).map(|row| row.path.clone());
         self.rows.clear();
         let mut prefix = Vec::new();
@@ -1038,8 +1086,7 @@ impl<M> TreeView<M> {
         let restored = selected_path.and_then(|path| {
             // The node itself first, then its closest visible ancestor.
             for length in (0..=path.len()).rev() {
-                if let Some(position) = self.rows.iter().position(|row| row.path == path[..length])
-                {
+                if let Some(position) = self.row_for_path(&path[..length]) {
                     return Some(position);
                 }
             }
@@ -1213,16 +1260,11 @@ impl<M> TreeView<M> {
 
     fn toggle_index(&mut self, index: usize, expanded: bool) -> Option<M> {
         let row = self.rows.get(index)?;
-        if !row.expandable {
+        if row.disabled || !row.expandable {
             return None;
         }
         let path = row.path.clone();
-        let before = row.expanded;
-        let item = self.item_mut(&path)?;
-        item.expanded = expanded;
-        self.rebuild_rows();
-        if before == expanded {
-            // Idempotent (Right on an expanded node): no message.
+        if !self.set_expanded(&path, expanded) {
             return None;
         }
         self.on_toggle
@@ -1233,38 +1275,6 @@ impl<M> TreeView<M> {
     fn toggle(&mut self, index: usize) -> Option<M> {
         let expanded = !self.rows.get(index)?.expanded;
         self.toggle_index(index, expanded)
-    }
-
-    /// Move the cursor by `delta` visible rows, skipping disabled nodes.
-    fn move_cursor(&mut self, delta: i32) {
-        if self.rows.is_empty() {
-            return;
-        }
-        let mut index = self.selected as i32;
-        let limit = self.rows.len() as i32;
-        loop {
-            index += delta.signum();
-            if index < 0 || index >= limit {
-                return;
-            }
-            if !self.rows[index as usize].disabled {
-                self.selected = index as usize;
-                self.ensure_selected_visible();
-                return;
-            }
-        }
-    }
-
-    fn cursor_to_edge(&mut self, last: bool) {
-        let range: Vec<usize> = if last {
-            (0..self.rows.len()).rev().collect()
-        } else {
-            (0..self.rows.len()).collect()
-        };
-        if let Some(index) = range.into_iter().find(|index| !self.rows[*index].disabled) {
-            self.selected = index;
-            self.ensure_selected_visible();
-        }
     }
 
     /// Paint the open rename: the embedded painted field is re-anchored over
@@ -1563,8 +1573,7 @@ impl<M: 'static> Widget<M> for TreeView<M> {
     }
 
     fn a11y_select_child(&mut self, index: usize) -> Option<M> {
-        self.select(index);
-        None
+        self.select(index)
     }
 
     /// A UIA expand/collapse request carries the published row index; a leaf
@@ -1605,7 +1614,7 @@ impl<M: 'static> Widget<M> for TreeView<M> {
     }
 
     fn focus_item(&self) -> Option<usize> {
-        (!self.rows.is_empty()).then_some(self.selected.min(self.rows.len() - 1))
+        (!self.rows.is_empty()).then(|| self.selected.min(self.rows.len() - 1))
     }
 
     fn paint(&self, ctx: &mut WidgetPaint<'_>, state: &WidgetState) {
@@ -2026,14 +2035,20 @@ impl<M: 'static> Widget<M> for TreeView<M> {
                     self.field.get_mut().key(key);
                     return None;
                 }
-                let page = self.page_rows();
+                if let Some(index) = super::navigation_row(
+                    key.code,
+                    self.selected,
+                    self.rows.len(),
+                    self.page_rows(),
+                    |i| !self.rows[i].disabled,
+                ) {
+                    if index == self.selected {
+                        self.ensure_selected_visible();
+                        return None;
+                    }
+                    return self.select(index);
+                }
                 match key.code {
-                    KeyCode::Up => self.move_cursor(-1),
-                    KeyCode::Down => self.move_cursor(1),
-                    KeyCode::PageUp => self.move_cursor(-(page as i32)),
-                    KeyCode::PageDown => self.move_cursor(page as i32),
-                    KeyCode::Home => self.cursor_to_edge(false),
-                    KeyCode::End => self.cursor_to_edge(true),
                     KeyCode::Right => {
                         let row = self.rows.get(self.selected)?;
                         let (expandable, expanded, depth) =
@@ -2041,28 +2056,25 @@ impl<M: 'static> Widget<M> for TreeView<M> {
                         if expandable && !expanded {
                             return self.toggle_index(self.selected, true);
                         }
-                        if expanded
-                            && self
-                                .rows
-                                .get(self.selected + 1)
-                                .is_some_and(|next| next.depth > depth)
-                        {
-                            self.selected += 1;
-                            self.ensure_selected_visible();
+                        if expanded && !row.disabled {
+                            let child = (self.selected + 1..self.rows.len())
+                                .take_while(|&i| self.rows[i].depth > depth)
+                                .find(|&i| {
+                                    self.rows[i].depth == depth + 1 && !self.rows[i].disabled
+                                })?;
+                            return self.select(child);
                         }
                     }
                     KeyCode::Left => {
                         let row = self.rows.get(self.selected)?;
-                        if row.expandable && row.expanded {
+                        if row.expandable && row.expanded && !row.disabled {
                             return self.toggle_index(self.selected, false);
                         }
-                        let parent = self.rows[..self.selected]
-                            .iter()
-                            .rposition(|candidate| candidate.depth < row.depth);
-                        if let Some(index) = parent {
-                            self.selected = index;
-                            self.ensure_selected_visible();
-                        }
+                        let parent = (1..=row.depth)
+                            .rev()
+                            .filter_map(|depth| self.row_for_path(&row.path[..depth]))
+                            .find(|&i| !self.rows[i].disabled)?;
+                        return self.select(parent);
                     }
                     KeyCode::Enter => return self.activate(),
                     KeyCode::Space => return self.toggle(self.selected),
@@ -2146,6 +2158,98 @@ mod tests {
         view.set_rect(Rect::from_xywh(0.0, 0.0, 300.0, 140.0));
         view.set_items(sample());
         view
+    }
+
+    #[test]
+    fn replacing_items_between_press_and_drag_discards_the_old_row() {
+        let mut tree = view();
+        let point = tree.row_rect(3).center();
+        tree.input(WidgetInput::PressAt(point));
+        tree.set_items(vec![TreeItem::new("replacement")]);
+        tree.input(WidgetInput::DragTo(tree.row_rect(0).center()));
+        assert!(tree.drag.is_none());
+        assert_eq!(
+            tree.input(WidgetInput::ReleaseAt(tree.row_rect(0).center())),
+            None
+        );
+    }
+
+    #[test]
+    fn page_keys_move_by_a_viewport_and_report_the_final_path_once() {
+        let mut tree = view();
+        tree.set_items((0..13).map(|i| TreeItem::new(i.to_string())).collect());
+        assert_eq!(tree.page_rows(), 5);
+        assert_eq!(tree.input(key(KeyCode::PageDown)), Some(vec![5]));
+        assert_eq!(tree.selected_row(), 5);
+        assert!(tree.scroll_offset() > 0.0);
+        assert_eq!(tree.input(key(KeyCode::PageDown)), Some(vec![10]));
+        assert_eq!(tree.input(key(KeyCode::PageDown)), Some(vec![12]));
+        assert_eq!(tree.input(key(KeyCode::PageDown)), None);
+        assert_eq!(tree.input(key(KeyCode::PageUp)), Some(vec![7]));
+        assert_eq!(tree.input(key(KeyCode::Home)), Some(vec![0]));
+        assert_eq!(tree.input(key(KeyCode::Up)), None);
+    }
+
+    #[test]
+    fn accessible_selection_returns_the_same_path_as_a_click() {
+        let mut tree = view();
+        assert_eq!(tree.a11y_select_child(2), Some(vec![0, 0, 0]));
+        assert_eq!(tree.a11y_select_child(5), None);
+        assert_eq!(tree.selected_row(), 2);
+    }
+
+    #[test]
+    fn disabled_branches_cannot_be_toggled_or_entered_by_navigation() {
+        let mut tree = view();
+        tree.set_items(vec![
+            TreeItem::new("root")
+                .expanded(true)
+                .child(
+                    TreeItem::new("disabled")
+                        .disabled(true)
+                        .child(TreeItem::new("hidden")),
+                )
+                .child(TreeItem::new("enabled")),
+        ]);
+        assert_eq!(tree.a11y_expand(Some(1), true), None);
+        let point = tree.chevron_rect(tree.row_rect(1), &tree.rows[1]).center();
+        tree.input(WidgetInput::PressAt(point));
+        assert_eq!(tree.input(WidgetInput::ReleaseAt(point)), None);
+        assert!(!tree.is_expanded(&[0, 0]));
+        assert_eq!(tree.input(key(KeyCode::Right)), Some(vec![0, 1]));
+        assert_eq!(tree.input(key(KeyCode::Left)), Some(vec![0]));
+    }
+
+    #[test]
+    fn clearing_a_tree_leaves_no_focus_item() {
+        let mut tree = view();
+        tree.set_items(Vec::new());
+        assert_eq!(tree.focus_item(), None);
+        assert_eq!(tree.selected_path(), None);
+    }
+
+    #[test]
+    fn branch_updates_preserve_other_paths_and_match_a_full_flatten() {
+        let mut tree = view().renameable(true);
+        assert!(tree.set_selection_path(&[1]));
+        let sibling = tree.rows.last().unwrap().path.as_ptr();
+        for (path, expanded) in [
+            (&[0][..], false),
+            (&[0, 0], false),
+            (&[0], true),
+            (&[0, 0], true),
+        ] {
+            assert!(tree.set_expanded(path, expanded));
+            let mut expected = Vec::new();
+            TreeView::<()>::collect(tree.items_ref(), &mut Vec::new(), 0, &mut expected);
+            assert_eq!(tree.rows, expected);
+            assert_eq!(tree.selected_path(), Some(vec![1]));
+            assert_eq!(tree.rows.last().unwrap().path.as_ptr(), sibling);
+        }
+        assert!(tree.begin_rename(&[0, 0, 1]));
+        assert!(tree.set_expanded(&[0, 0], false));
+        assert_eq!(tree.selected_path(), Some(vec![0, 0]));
+        assert!(!tree.is_renaming());
     }
 
     #[test]

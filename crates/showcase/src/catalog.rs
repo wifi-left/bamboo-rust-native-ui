@@ -599,6 +599,14 @@ fn page_gallery(w: f32) -> Flow {
     f.demo("gallery_gauge", 96.0, 96.0);
     f.demo("gallery_stars", 160.0, 28.0);
     f.section(
+        "步骤与筛选 Steps · TagGroup · LevelMeter",
+        "点击步骤或用左右键切换。音轨标签可多选，右侧分段仪表显示已选比例，竖线标记参考峰值。",
+    );
+    f.demo("gallery_steps", 380.0, 56.0);
+    f.end_row();
+    f.demo("gallery_tags", 330.0, 32.0);
+    f.demo("gallery_level", 210.0, 20.0);
+    f.section(
         "反馈 Banner · Spinner · ProgressRing · TooltipCard · EmptyState",
         "Banner 带动作与关闭；Spinner 由 edit_widget(advance) 驱动；ProgressRing 显示百分比；TooltipCard 是页面内提示卡；EmptyState 是空数据占位。Toast/Snackbar 是同一个浮层控件。",
     );

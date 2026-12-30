@@ -22,6 +22,7 @@
 //! a table.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use crate::a11y::{A11yChild, A11yInfo, A11yRole, A11yScroll};
 use crate::backend::{TextAlign, TextOverflow};
@@ -159,7 +160,11 @@ impl PropertyKind {
             | PropertyKind::Step {
                 min, max, decimals, ..
             } => {
-                let value = draft.trim().parse::<f64>().ok()?.clamp(*min, *max);
+                let value = draft.trim().parse::<f64>().ok()?;
+                if !value.is_finite() {
+                    return None;
+                }
+                let value = value.clamp(*min, *max);
                 Some(if *decimals == 0 {
                     format!("{}", value.round() as i64)
                 } else {
@@ -526,6 +531,7 @@ struct Dropdown {
     entry: usize,
     options: Vec<String>,
     highlight: usize,
+    first: usize,
     hovered: Option<usize>,
     rect: Rect,
     pressed: Option<usize>,
@@ -534,6 +540,18 @@ struct Dropdown {
 impl Dropdown {
     const ITEM_HEIGHT: f32 = 24.0;
     const PADDING: f32 = 4.0;
+
+    fn visible_count(&self) -> usize {
+        let height = self.rect.height() - 2.0 * Self::PADDING;
+        ((height / Self::ITEM_HEIGHT).floor() as usize).max(1)
+    }
+
+    fn reveal_highlight(&mut self) {
+        let end = self.highlight + 1;
+        self.first = self
+            .first
+            .clamp(end.saturating_sub(self.visible_count()), self.highlight);
+    }
 
     /// Option index under `pos`, when it lies inside the list.
     fn option_at(&self, pos: Point) -> Option<usize> {
@@ -544,13 +562,14 @@ impl Dropdown {
         if y < 0.0 {
             return None;
         }
-        let index = (y / Self::ITEM_HEIGHT).floor() as usize;
-        let row_top = self.rect.top + Self::PADDING + index as f32 * Self::ITEM_HEIGHT;
-        (index < self.options.len() && pos.y < row_top + Self::ITEM_HEIGHT).then_some(index)
+        let offset = (y / Self::ITEM_HEIGHT).floor() as usize;
+        let index = self.first + offset;
+        (offset < self.visible_count() && index < self.options.len()).then_some(index)
     }
 
     fn item_rect(&self, index: usize) -> Rect {
-        let top = self.rect.top + Self::PADDING + index as f32 * Self::ITEM_HEIGHT;
+        let top =
+            self.rect.top + Self::PADDING + (index as f32 - self.first as f32) * Self::ITEM_HEIGHT;
         Rect::new(
             self.rect.left,
             top,
@@ -575,7 +594,7 @@ const ACTION_RESET_WIDTH: f32 = 64.0;
 
 fn parse_hex_color(text: &str) -> Option<crate::Color> {
     let hex = text.trim().trim_start_matches('#');
-    if hex.len() < 6 {
+    if !hex.as_bytes().get(..6)?.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -589,6 +608,8 @@ pub struct PropertyGrid<M> {
     rect: Rect,
     sections: Vec<PropertySection>,
     entries: Vec<Entry>,
+    /// First matching entry in section order, including duplicate keys.
+    key_index: HashMap<String, usize>,
     content_height: f32,
     header_height: f32,
     row_height: f32,
@@ -616,6 +637,8 @@ pub struct PropertyGrid<M> {
     on_activate: Option<Box<dyn Fn(&str, &str) -> M>>,
     on_reset: Option<Box<dyn Fn(&str) -> M>>,
     on_change: Option<Box<dyn Fn(&str, &str) -> M>>,
+    // A release may commit the old draft and change another value.
+    extra: Option<M>,
 }
 
 impl<M> PropertyGrid<M> {
@@ -625,6 +648,7 @@ impl<M> PropertyGrid<M> {
             rect: Rect::from_xywh(0.0, 0.0, 320.0, 240.0),
             sections: Vec::new(),
             entries: Vec::new(),
+            key_index: HashMap::new(),
             content_height: 0.0,
             header_height: 28.0,
             row_height: 26.0,
@@ -647,6 +671,7 @@ impl<M> PropertyGrid<M> {
             on_activate: None,
             on_reset: None,
             on_change: None,
+            extra: None,
         }
     }
 
@@ -690,6 +715,9 @@ impl<M> PropertyGrid<M> {
     /// `WidgetProps::read_only` also locks the grid at runtime.
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only_own = read_only;
+        if read_only {
+            self.close_editors();
+        }
         self
     }
 
@@ -747,7 +775,7 @@ impl<M> PropertyGrid<M> {
 
     /// Number of data rows over all sections (headers excluded).
     pub fn row_count(&self) -> usize {
-        self.sections.iter().map(PropertySection::row_count).sum()
+        self.entries.len() - self.sections.len()
     }
 
     /// Scroll offset in DIPs.
@@ -757,10 +785,7 @@ impl<M> PropertyGrid<M> {
 
     /// The first row with `key`, in section order.
     pub fn row_by_key(&self, key: &str) -> Option<&PropertyRow> {
-        self.sections
-            .iter()
-            .flat_map(|section| section.rows.iter())
-            .find(|row| row.key == key)
+        self.entry_row(self.entries.get(self.entry_for_key(key)?)?)
     }
 
     pub fn value(&self, key: &str) -> Option<&str> {
@@ -820,18 +845,7 @@ impl<M> PropertyGrid<M> {
 
     /// Replace the key of the first row with `key`; returns whether it changed.
     pub fn set_key(&mut self, key: &str, new_key: impl Into<String>) -> bool {
-        let position = self
-            .sections
-            .iter()
-            .enumerate()
-            .find_map(|(section, group)| {
-                group
-                    .rows
-                    .iter()
-                    .position(|row| row.key == key)
-                    .map(|row| (section, row))
-            });
-        let Some((section, row)) = position else {
+        let Some((section, row)) = self.path_of_key(key) else {
             return false;
         };
         let changed = self.sections[section].rows[row].set_key(new_key);
@@ -852,11 +866,11 @@ impl<M> PropertyGrid<M> {
     }
 
     /// Lock or unlock one row (section/row indices).
-    pub fn set_row_read_only(&mut self, section: usize, row: usize, read_only: bool) -> bool {
+    pub fn set_row_read_only(&mut self, section: usize, index: usize, read_only: bool) -> bool {
         let Some(row) = self
             .sections
             .get_mut(section)
-            .and_then(|section| section.rows.get_mut(row))
+            .and_then(|section| section.rows.get_mut(index))
         else {
             return false;
         };
@@ -864,6 +878,11 @@ impl<M> PropertyGrid<M> {
             return false;
         }
         row.read_only = read_only;
+        if read_only
+            && self.editor_entry().and_then(|i| self.entry_path(i)) == Some((section, index))
+        {
+            self.close_editors();
+        }
         true
     }
 
@@ -953,8 +972,6 @@ impl<M> PropertyGrid<M> {
             return false;
         }
         let previous = self.selected_key().map(str::to_string);
-        self.close_draft();
-        self.dropdown = None;
         self.sections = sections;
         self.rebuild_keeping(previous);
         true
@@ -970,8 +987,6 @@ impl<M> PropertyGrid<M> {
             return false;
         }
         let previous = self.selected_key().map(str::to_string);
-        self.close_draft();
-        self.dropdown = None;
         self.sections[index].rows = rows;
         self.rebuild_keeping(previous);
         true
@@ -1016,8 +1031,8 @@ impl<M> PropertyGrid<M> {
     pub fn row_rect(&self, section: usize, row: usize) -> Option<Rect> {
         let index = self
             .entries
-            .iter()
-            .position(|entry| entry.section == section && entry.row == Some(row))?;
+            .binary_search_by_key(&(section, Some(row)), |entry| (entry.section, entry.row))
+            .ok()?;
         self.entry_rect(index)
     }
 
@@ -1038,16 +1053,7 @@ impl<M> PropertyGrid<M> {
     }
 
     fn path_of_key(&self, key: &str) -> Option<(usize, usize)> {
-        self.sections
-            .iter()
-            .enumerate()
-            .find_map(|(section, group)| {
-                group
-                    .rows
-                    .iter()
-                    .position(|row| row.key == key)
-                    .map(|row| (section, row))
-            })
+        self.entry_path(self.entry_for_key(key)?)
     }
 
     fn set_value_at(&mut self, section: usize, row: usize, value: impl Into<String>) -> bool {
@@ -1078,9 +1084,9 @@ impl<M> PropertyGrid<M> {
     /// *before* mutating them, because the old entry index can already point
     /// at a different row. Open editor surfaces are index-based and close.
     fn rebuild_keeping(&mut self, previous: Option<String>) {
-        self.close_draft();
-        self.dropdown = None;
+        self.close_editors();
         self.entries.clear();
+        self.key_index.clear();
         let mut top = 0.0;
         for (section_index, section) in self.sections.iter().enumerate() {
             self.entries.push(Entry {
@@ -1090,7 +1096,8 @@ impl<M> PropertyGrid<M> {
                 height: self.header_height,
             });
             top += self.header_height;
-            for row_index in 0..section.rows.len() {
+            for (row_index, row) in section.rows.iter().enumerate() {
+                self.key_index.entry(row.key.clone()).or_insert(self.entries.len());
                 self.entries.push(Entry {
                     section: section_index,
                     row: Some(row_index),
@@ -1117,19 +1124,11 @@ impl<M> PropertyGrid<M> {
     }
 
     fn entry_for_key(&self, key: &str) -> Option<usize> {
-        self.entries.iter().position(|entry| {
-            entry
-                .row
-                .is_some_and(|_| self.entry_row(entry).is_some_and(|row| row.key == key))
-        })
+        self.key_index.get(key).copied()
     }
 
     fn first_row_entry(&self) -> Option<usize> {
         self.entries.iter().position(|entry| entry.row.is_some())
-    }
-
-    fn last_row_entry(&self) -> Option<usize> {
-        self.entries.iter().rposition(|entry| entry.row.is_some())
     }
 
     fn body_rect(&self) -> Rect {
@@ -1214,9 +1213,8 @@ impl<M> PropertyGrid<M> {
             return None;
         }
         let y = pos.y - self.rect.top + self.scroll;
-        self.entries
-            .iter()
-            .position(|entry| y >= entry.top && y < entry.top + entry.height)
+        let index = self.first_entry_below(y);
+        self.entries.get(index).filter(|entry| y >= entry.top).map(|_| index)
     }
 
     fn row_entry_at(&self, pos: Point) -> Option<usize> {
@@ -1370,6 +1368,10 @@ impl<M> PropertyGrid<M> {
     /// Apply a new value to row `index` and build the `on_change` message.
     fn commit_value(&mut self, index: usize, value: impl Into<String>) -> Option<M> {
         let (section, row) = self.entry_path(index)?;
+        let target = &self.sections[section].rows[row];
+        if self.row_locked(target) || !target.kind.is_editable() {
+            return None;
+        }
         if !self.sections[section].rows[row].set_value(value) {
             return None;
         }
@@ -1441,8 +1443,11 @@ impl<M> PropertyGrid<M> {
             return false;
         };
         let field = self.value_area(row_rect);
-        let count = options.len() as f32;
-        let height = count * Dropdown::ITEM_HEIGHT + Dropdown::PADDING * 2.0;
+        let padding = Dropdown::PADDING * 2.0;
+        let capacity = ((self.rect.height() - padding) / Dropdown::ITEM_HEIGHT)
+            .floor()
+            .max(1.0);
+        let height = (options.len() as f32).min(capacity) * Dropdown::ITEM_HEIGHT + padding;
         let width = field.width().max(140.0).min(self.rect.width());
         let left = field.left.min(self.rect.right - width).max(self.rect.left);
         let below = field.bottom + 2.0;
@@ -1462,14 +1467,17 @@ impl<M> PropertyGrid<M> {
             .choice_value(&value)
             .unwrap_or(0)
             .min(options.len() - 1);
-        self.dropdown = Some(Dropdown {
+        let mut dropdown = Dropdown {
             entry: index,
             options,
             highlight,
+            first: 0,
             hovered: None,
             rect,
             pressed: None,
-        });
+        };
+        dropdown.reveal_highlight();
+        self.dropdown = Some(dropdown);
         true
     }
 
@@ -1478,8 +1486,16 @@ impl<M> PropertyGrid<M> {
         self.begin_draft_at(index, None)
     }
 
-    /// Close an open session without applying it (a lock or a rebuild).
-    fn close_draft(&mut self) {
+    fn editor_entry(&self) -> Option<usize> {
+        self.draft
+            .as_ref()
+            .map(|draft| draft.entry)
+            .or_else(|| self.dropdown.as_ref().map(|list| list.entry))
+    }
+
+    /// Discard both kinds of transient input when their row becomes invalid.
+    fn close_editors(&mut self) {
+        self.dropdown = None;
         if self.draft.take().is_some() {
             self.field.get_mut().finish(false);
         }
@@ -1582,27 +1598,6 @@ impl<M> PropertyGrid<M> {
         self.field.get_mut().key(key);
     }
 
-    /// Move the cursor to the next/previous row entry, skipping headers.
-    fn step_cursor(&mut self, delta: i32) -> bool {
-        let Some(current) = self.selected else {
-            return self.first_row_entry().is_some_and(|index| {
-                self.selected = Some(index);
-                self.ensure_selected_visible();
-                true
-            });
-        };
-        let mut index = current as isize + delta as isize;
-        while index >= 0 && (index as usize) < self.entries.len() {
-            if self.entries[index as usize].row.is_some() {
-                self.selected = Some(index as usize);
-                self.ensure_selected_visible();
-                return true;
-            }
-            index += delta as isize;
-        }
-        false
-    }
-
     fn page_rows(&self) -> usize {
         ((self.body_rect().height() / self.row_height).floor() as usize).max(1)
     }
@@ -1623,22 +1618,16 @@ impl<M> PropertyGrid<M> {
         self.clamp_scroll();
     }
 
-    /// Entry indices to publish/paint: every entry intersecting the viewport
-    /// plus the first look-ahead entry after it.
-    fn visible_entries(&self) -> Vec<usize> {
-        let max_top = self.scroll + self.body_rect().height();
-        let mut indices = Vec::new();
-        for (index, entry) in self.entries.iter().enumerate() {
-            let bottom = entry.top + entry.height;
-            if bottom <= self.scroll {
-                continue;
-            }
-            indices.push(index);
-            if entry.top >= max_top {
-                break;
-            }
-        }
-        indices
+    fn first_entry_below(&self, y: f32) -> usize {
+        self.entries.partition_point(|entry| entry.top + entry.height <= y)
+    }
+
+    /// Entries intersecting the viewport plus one look-ahead entry for a11y.
+    fn visible_entries(&self) -> std::ops::Range<usize> {
+        let start = self.first_entry_below(self.scroll);
+        let bottom = self.scroll + self.body_rect().height();
+        let end = self.entries.partition_point(|entry| entry.top < bottom);
+        start..(end.max(start) + 1).min(self.entries.len())
     }
 
     /// Activate the cursor row (Enter/Space in adjust mode, a11y Invoke).
@@ -1842,7 +1831,7 @@ impl<M> PropertyGrid<M> {
                 }
             }
             WidgetInput::ReleaseAt(pos) => {
-                let Some(pressed) = dropdown.pressed else {
+                let Some(pressed) = dropdown.pressed.take() else {
                     self.dropdown = Some(dropdown);
                     return None;
                 };
@@ -1858,12 +1847,35 @@ impl<M> PropertyGrid<M> {
                 let entry = dropdown.entry;
                 self.commit_value(entry, value)
             }
+            WidgetInput::Wheel(delta) => {
+                let max = dropdown
+                    .options
+                    .len()
+                    .saturating_sub(dropdown.visible_count());
+                if delta > 0.0 {
+                    dropdown.first = dropdown.first.saturating_sub(1);
+                } else if delta < 0.0 {
+                    dropdown.first = (dropdown.first + 1).min(max);
+                }
+                dropdown.hovered = None;
+                dropdown.pressed = None;
+                self.dropdown = Some(dropdown);
+                None
+            }
             WidgetInput::Key(key) => {
                 let count = dropdown.options.len();
                 match key.code {
                     KeyCode::Up => dropdown.highlight = dropdown.highlight.saturating_sub(1),
                     KeyCode::Down => {
                         dropdown.highlight = (dropdown.highlight + 1).min(count.saturating_sub(1));
+                    }
+                    KeyCode::PageUp => {
+                        dropdown.highlight =
+                            dropdown.highlight.saturating_sub(dropdown.visible_count());
+                    }
+                    KeyCode::PageDown => {
+                        dropdown.highlight =
+                            (dropdown.highlight + dropdown.visible_count()).min(count - 1);
                     }
                     KeyCode::Home => dropdown.highlight = 0,
                     KeyCode::End => dropdown.highlight = count.saturating_sub(1),
@@ -1878,6 +1890,9 @@ impl<M> PropertyGrid<M> {
                     KeyCode::Escape => return None,
                     _ => {}
                 }
+                dropdown.reveal_highlight();
+                dropdown.hovered = None;
+                dropdown.pressed = None;
                 self.dropdown = Some(dropdown);
                 None
             }
@@ -1963,6 +1978,10 @@ impl<M: 'static> Widget<M> for PropertyGrid<M> {
     }
 
     fn set_rect(&mut self, rect: Rect) {
+        if self.rect != rect {
+            // The overlay stores its hit bounds in client coordinates.
+            self.dropdown = None;
+        }
         self.rect = rect;
         self.clamp_scroll();
         self.ensure_selected_visible();
@@ -1979,7 +1998,7 @@ impl<M: 'static> Widget<M> for PropertyGrid<M> {
     fn set_read_only(&mut self, read_only: bool) {
         self.read_only_props = read_only;
         if read_only {
-            self.close_draft();
+            self.close_editors();
         }
     }
 
@@ -2000,6 +2019,10 @@ impl<M: 'static> Widget<M> for PropertyGrid<M> {
             return !self.bar.hovered;
         }
         self.bar.hovered || self.row_entry_at(pos) != self.hover
+    }
+
+    fn take_extra_message(&mut self) -> Option<M> {
+        self.extra.take()
     }
 
     fn take_repaint_hint(&mut self) -> Option<Rect> {
@@ -2179,15 +2202,27 @@ impl<M: 'static> Widget<M> for PropertyGrid<M> {
                 } else {
                     None
                 };
+                // Revealing a partially visible row changes its field position.
+                // Hit-test before scrolling, then translate the original point.
+                let activate = self.editable_value_at(pos) == Some(hit);
+                let scroll = self.scroll;
                 let selection = self.select(hit);
-                let activated = self.editable_value_at(pos).map(|index| {
-                    let (message, opened) = self.activate_at(index, pos);
-                    (message, opened)
-                });
-                match activated {
-                    Some((message, true)) => committed.or(message),
-                    Some((message, false)) => committed.or(message).or(selection),
-                    None => committed.or(selection),
+                let next = if activate {
+                    let point = Point::new(pos.x, pos.y + scroll - self.scroll);
+                    let (message, opened) = self.activate_at(hit, point);
+                    if opened {
+                        message
+                    } else {
+                        message.or(selection)
+                    }
+                } else {
+                    selection
+                };
+                if committed.is_some() {
+                    self.extra = next;
+                    committed
+                } else {
+                    next
                 }
             }
             WidgetInput::ClickAt(pos) => {
@@ -2227,14 +2262,22 @@ impl<M: 'static> Widget<M> for PropertyGrid<M> {
                     self.key_in_draft(key);
                     return None;
                 }
-                let page = self.page_rows() as i32;
+                if let Some(current) = self.selected
+                    && let Some(index) = super::navigation_row(
+                        key.code,
+                        current,
+                        self.entries.len(),
+                        self.page_rows(),
+                        |i| self.entries[i].row.is_some(),
+                    )
+                {
+                    if index == current {
+                        self.ensure_selected_visible();
+                        return None;
+                    }
+                    return self.select(index);
+                }
                 match key.code {
-                    KeyCode::Up => {
-                        self.step_cursor(-1);
-                    }
-                    KeyCode::Down => {
-                        self.step_cursor(1);
-                    }
                     KeyCode::Left | KeyCode::Right => {
                         let delta = if key.code == KeyCode::Left { -1 } else { 1 };
                         let kind = self.selected.and_then(|index| {
@@ -2257,32 +2300,6 @@ impl<M: 'static> Widget<M> for PropertyGrid<M> {
                             }
                         }
                     }
-                    KeyCode::PageUp => {
-                        for _ in 0..page {
-                            if !self.step_cursor(-1) {
-                                break;
-                            }
-                        }
-                    }
-                    KeyCode::PageDown => {
-                        for _ in 0..page {
-                            if !self.step_cursor(1) {
-                                break;
-                            }
-                        }
-                    }
-                    KeyCode::Home => {
-                        if let Some(index) = self.first_row_entry() {
-                            self.selected = Some(index);
-                            self.ensure_selected_visible();
-                        }
-                    }
-                    KeyCode::End => {
-                        if let Some(index) = self.last_row_entry() {
-                            self.selected = Some(index);
-                            self.ensure_selected_visible();
-                        }
-                    }
                     KeyCode::Enter | KeyCode::Space => return self.activate_cursor(),
                     _ => {}
                 }
@@ -2297,7 +2314,6 @@ impl<M: 'static> Widget<M> for PropertyGrid<M> {
         let body = self.body_rect();
         let children = self
             .visible_entries()
-            .into_iter()
             .filter_map(|index| {
                 let entry = *self.entries.get(index)?;
                 let rect = self.entry_rect(index)?;
@@ -2337,7 +2353,9 @@ impl<M: 'static> Widget<M> for PropertyGrid<M> {
                         // it read-only, and `SetValue` applies through the
                         // same commit path as Enter (D103).
                         if !matches!(row.kind, PropertyKind::ReadOnly) {
-                            child = child.value(value.clone()).editable(!locked);
+                            child = child
+                                .value(value)
+                                .editable(!locked && row.kind.is_editable());
                         }
                         child
                     }
@@ -2420,6 +2438,9 @@ impl<M: 'static> Widget<M> for PropertyGrid<M> {
                 value.min(*stars).to_string()
             }
         };
+        if self.editor_entry() == Some(index) {
+            self.close_editors();
+        }
         self.commit_value(index, next)
     }
 
@@ -2518,7 +2539,7 @@ impl<M: 'static> Widget<M> for PropertyGrid<M> {
             };
             matches!(
                 self.entry_row(&self.entries[draft.entry]).map(|row| &row.kind),
-                Some(PropertyKind::Number { .. })
+                Some(PropertyKind::Number { .. } | PropertyKind::Step { .. })
             )
         };
         self.field.get_mut().insert_filtered(text, |ch| {
@@ -2871,11 +2892,14 @@ impl<M> PropertyGrid<M> {
         ctx.canvas.push_clip(dropdown.rect);
         ctx.canvas.fill_rect(dropdown.rect, pal.card);
         paint_border(ctx, dropdown.rect, pal.explicit_border);
-        for (index, option) in dropdown.options.iter().enumerate() {
+        for (index, option) in dropdown
+            .options
+            .iter()
+            .enumerate()
+            .skip(dropdown.first)
+            .take(dropdown.visible_count())
+        {
             let rect = dropdown.item_rect(index);
-            if rect.top >= dropdown.rect.bottom {
-                break;
-            }
             let highlight = dropdown.highlight == index;
             let hovered = dropdown.hovered == Some(index);
             if highlight || hovered {
@@ -3101,6 +3125,40 @@ mod tests {
     }
 
     #[test]
+    fn large_grid_hit_testing_and_lookahead_follow_scroll_boundaries() {
+        let mut grid = sample(10_000);
+        grid.set_rect(Rect::from_xywh(10.0, 20.0, 320.0, 52.0));
+        assert!(grid.scroll_to_key("键 9900"));
+        let index = grid.entry_for_key("键 9900").unwrap();
+        assert_eq!(grid.visible_entries(), index..index + 3);
+        assert_eq!(grid.entry_at(Point::new(11.0, 20.0)), Some(index));
+        assert_eq!(grid.entry_at(Point::new(11.0, 46.0)), Some(index + 1));
+        assert_eq!(grid.entry_at(Point::new(11.0, 72.0)), None);
+        assert_eq!(grid.row_rect(2, 9894).unwrap().top, 20.0);
+        assert!(grid.scroll_to_key("键 9999"));
+        assert_eq!(grid.visible_entries().end, grid.entries.len());
+    }
+
+    #[test]
+    fn duplicate_keys_keep_section_order_after_rename_and_replacement() {
+        let mut grid = PropertyGrid::<()>::new("props").header_height(0.0).sections(vec![
+            PropertySection::new("a").row(PropertyRow::new("x", "first")),
+            PropertySection::new("b").row(PropertyRow::new("x", "second")),
+        ]);
+        assert_eq!(grid.row_count(), 2);
+        assert_eq!(grid.entry_at(Point::new(1.0, 0.0)), Some(1));
+        assert_eq!(grid.entry_at(Point::new(1.0, 26.0)), Some(3));
+        assert_eq!(grid.value("x"), Some("first"));
+        assert!(grid.set_key("x", "y"));
+        assert_eq!(grid.value("x"), Some("second"));
+        assert_eq!(grid.value("y"), Some("first"));
+        assert!(grid.set_section_rows(0, vec![]));
+        assert_eq!(grid.value("y"), None);
+        assert_eq!(grid.path_of_key("x"), Some((1, 0)));
+        assert_eq!(parse_hex_color("#中文"), None);
+    }
+
+    #[test]
     fn entries_flatten_headers_and_rows_in_scroll_order() {
         let grid = sample(6);
         assert_eq!(grid.entries.len(), 2 + 2 + 4, "two headers plus six rows");
@@ -3297,6 +3355,134 @@ mod tests {
         );
         assert_eq!(grid.value("音质"), Some("标准"));
         assert!(!grid.overlay());
+    }
+
+    #[test]
+    fn revealing_a_partly_visible_check_row_keeps_the_original_hit() {
+        let mut grid = sample(6);
+        grid.set_rect(Rect::from_xywh(0.0, 0.0, 380.0, 120.0));
+        let check = grid.value_rect(1, 0).unwrap();
+        let pos = Point::new(check.center().x, grid.rect().bottom - 1.0);
+        assert!(check.contains_point(pos));
+        assert_eq!(click(&mut grid, pos), Some("change:收藏=否".into()));
+        assert!(grid.scroll_offset() > 0.0);
+    }
+
+    #[test]
+    fn locking_the_edited_row_discards_only_its_own_draft() {
+        let mut grid = sample(6);
+        assert!(grid.begin_inline_edit(None));
+        assert!(grid.insert_text("unsaved"));
+        assert!(grid.set_row_read_only(1, 0, true));
+        assert!(grid.editing());
+        assert!(grid.set_row_read_only(0, 0, true));
+        assert!(!grid.editing());
+        assert_eq!(grid.finish_edit(true), None);
+        assert_eq!(grid.value("名称"), Some("Demo.flac"));
+    }
+
+    #[test]
+    fn locking_the_grid_or_choice_row_closes_an_open_dropdown() {
+        for whole_grid in [false, true] {
+            let mut grid = sample(6);
+            grid.select_key("音质");
+            grid.input(key(KeyCode::Enter));
+            grid.input(key(KeyCode::Down));
+            assert!(grid.overlay());
+            if whole_grid {
+                grid.set_read_only(true);
+            } else {
+                grid.set_row_read_only(1, 2, true);
+            }
+            assert!(!grid.overlay());
+            assert_eq!(grid.input(key(KeyCode::Enter)), None);
+            assert_eq!(grid.value("音质"), Some("无损"));
+        }
+    }
+
+    #[test]
+    fn an_accessible_value_write_supersedes_the_matching_editor() {
+        let mut grid = sample(6);
+        assert!(grid.begin_inline_edit(None));
+        assert!(grid.insert_text("old draft"));
+        assert_eq!(
+            grid.a11y_set_value_at(grid.selected, "new"),
+            Some("change:名称=new".into())
+        );
+        assert!(!grid.editing());
+        assert_eq!(grid.finish_edit(true), None);
+        assert_eq!(grid.value("名称"), Some("new"));
+    }
+
+    #[test]
+    fn clicking_a_check_while_editing_reports_both_changes_in_order() {
+        let mut grid = sample(6);
+        assert!(grid.begin_inline_edit(None));
+        assert!(grid.insert_text("edited"));
+        let check = grid.value_rect(1, 0).unwrap().center();
+        assert_eq!(click(&mut grid, check), Some("change:名称=edited".into()));
+        assert_eq!(grid.take_extra_message(), Some("change:收藏=否".into()));
+        assert_eq!(grid.take_extra_message(), None);
+        assert_eq!(grid.checked("收藏"), Some(false));
+    }
+
+    #[test]
+    fn keyboard_navigation_reports_the_row_key_once_per_move() {
+        let mut grid = sample(6);
+        assert_eq!(grid.input(key(KeyCode::Down)), Some("select:大小".into()));
+        assert_eq!(grid.input(key(KeyCode::Down)), Some("select:收藏".into()));
+        assert_eq!(
+            grid.input(key(KeyCode::PageDown)),
+            Some("select:播放次数".into())
+        );
+        assert_eq!(grid.input(key(KeyCode::End)), None);
+    }
+
+    #[test]
+    fn step_fields_filter_numeric_text_and_reject_non_finite_values() {
+        let mut grid = PropertyGrid::<()>::new("step").sections(vec![
+            PropertySection::new("settings")
+                .row(PropertyRow::new("step", "1").step(0.0, 100.0, 1.0, 0)),
+        ]);
+        assert!(grid.begin_inline_edit(None));
+        assert!(grid.insert_text("4x2"));
+        grid.finish_edit(true);
+        assert_eq!(grid.value("step"), Some("42"));
+        for text in ["NaN", "inf", "-inf"] {
+            grid.a11y_set_value_at(grid.selected, text);
+            assert_eq!(grid.value("step"), Some("42"));
+        }
+    }
+
+    #[test]
+    fn moving_the_grid_dismisses_the_dropdown_at_its_old_coordinates() {
+        let mut grid = sample(6);
+        grid.select_key("音质");
+        grid.input(key(KeyCode::Enter));
+        let old = grid.dropdown.as_ref().unwrap().rect.center();
+        grid.set_rect(grid.rect().translate(500.0, 0.0));
+        assert!(!grid.hit_test(old));
+        assert!(!grid.overlay());
+    }
+
+    #[test]
+    fn long_choices_keep_the_keyboard_highlight_visible_and_hit_test_scrolled_items() {
+        let mut grid = PropertyGrid::new("choices")
+            .sections(vec![PropertySection::new("settings").row(
+                PropertyRow::new("count", "9").choice((0..12).map(|i| i.to_string())),
+            )])
+            .on_change(|_, value| value.to_string());
+        grid.set_rect(Rect::from_xywh(0.0, 0.0, 300.0, 80.0));
+        grid.input(key(KeyCode::Enter));
+        let list = grid.dropdown.as_ref().unwrap();
+        assert!(list.rect.contains_point(list.item_rect(9).center()));
+        grid.input(key(KeyCode::End));
+        let list = grid.dropdown.as_ref().unwrap();
+        assert!(list.rect.contains_point(list.item_rect(11).center()));
+        grid.input(WidgetInput::Wheel(1.0));
+        let list = grid.dropdown.as_ref().unwrap();
+        let first = Point::new(list.rect.left + 5.0, list.rect.top + 10.0);
+        assert_eq!(click(&mut grid, first), Some("8".into()));
     }
 
     #[test]

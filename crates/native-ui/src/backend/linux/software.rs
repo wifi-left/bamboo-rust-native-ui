@@ -100,6 +100,7 @@ pub(crate) struct SoftwareCanvas<'a> {
     dpi: f32,
     resources: &'a mut SoftwareResources,
     clip: Vec<PxRect>,
+    base_clip: PxRect,
     full: PxRect,
 }
 
@@ -126,12 +127,20 @@ impl<'a> SoftwareCanvas<'a> {
             dpi,
             resources,
             clip: Vec::new(),
+            base_clip: full,
             full,
         }
     }
 
+    /// The host owns the outer damage clip. Widgets can only pop their own
+    /// nested clips, and a plain frame needs no clip-stack allocation.
+    #[cfg(feature = "wayland")]
+    pub(crate) fn set_damage_clip(&mut self, rect: Rect) {
+        self.base_clip = self.px(rect);
+    }
+
     fn clip_now(&self) -> PxRect {
-        self.clip.last().copied().unwrap_or(self.full)
+        self.clip.last().copied().unwrap_or(self.base_clip)
     }
 
     fn px(&self, rect: Rect) -> PxRect {
@@ -143,12 +152,13 @@ impl<'a> SoftwareCanvas<'a> {
         if px.is_empty() {
             return;
         }
+        let clip = self.clip_now();
+        let Some(area) = px.intersect(clip) else { return };
         let width = px.width() as usize;
         let height = px.height() as usize;
         let coverage = self.resources.coverage(width, height, shape);
-        let clip = self.clip_now();
-        for y in 0..height {
-            for x in 0..width {
+        for y in (area.top - px.top) as usize..(area.bottom - px.top) as usize {
+            for x in (area.left - px.left) as usize..(area.right - px.left) as usize {
                 let alpha = coverage[y * width + x];
                 if alpha == 0 {
                     continue;
@@ -172,6 +182,20 @@ impl<'a> SoftwareCanvas<'a> {
         let Some(area) = px.intersect(clip) else {
             return;
         };
+        if alpha == 0 {
+            return;
+        }
+        if alpha == 255 {
+            let bgra = [color.b, color.g, color.r, 255];
+            let row_bytes = area.width() as usize * 4;
+            for y in area.top..area.bottom {
+                let start = (y as usize * self.width + area.left as usize) * 4;
+                for pixel in self.pixels[start..start + row_bytes].chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&bgra);
+                }
+            }
+            return;
+        }
         for y in area.top..area.bottom {
             for x in area.left..area.right {
                 blend(
@@ -483,6 +507,9 @@ impl Canvas for SoftwareCanvas<'_> {
             return;
         }
         let clip = self.clip_now();
+        if px.intersect(clip).is_none() {
+            return;
+        }
         let width = self.width;
         let height = self.height;
         let scale = self.scale;
@@ -638,6 +665,22 @@ fn sample(image: &CachedImage, x: f32, y: f32, width: f32, height: f32) -> [u8; 
 mod tests {
     use super::*;
     use crate::backend::TextStyle;
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn damage_clip_survives_nested_widget_clips() {
+        let mut resources = SoftwareResources::new();
+        let mut pixels = [0; 8 * 8 * 4];
+        let mut canvas = SoftwareCanvas::new(&mut pixels, 8, 8, 1.0, 96.0, &mut resources);
+        let full = Rect::new(0.0, 0.0, 8.0, 8.0);
+        canvas.set_damage_clip(Rect::new(2.0, 2.0, 4.0, 4.0));
+        canvas.push_clip(full);
+        canvas.pop_clip();
+        canvas.pop_clip();
+        canvas.fill_rect(full, Color::new(10, 20, 30));
+        canvas.fill_circle(full, Color::new(20, 30, 40));
+        assert_eq!(pixels.chunks_exact(4).filter(|p| p[3] != 0).count(), 4);
+    }
 
     #[test]
     fn fills_rounds_circles_and_text_into_bgra() {

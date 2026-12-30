@@ -66,7 +66,8 @@
 ```text
 expr   := term (('+' | '-') term)*
 term   := factor (('*' | '/') factor)*
-factor := number | number '%' | variable | '(' expr ')' | '-' factor
+factor := number | number '%' | variable | '(' expr ')' | '-' factor | call
+call   := ('min' | 'max' | 'clamp' | 'round' | 'floor' | 'ceil') '(' expr (',' expr)* ')'
 ```
 
 | 变量 | 值 |
@@ -81,6 +82,19 @@ factor := number | number '%' | variable | '(' expr ')' | '-' factor
 `y`/`h`/`bottom` 使用 `ch`）。横向属性里的 `50%` 是空间宽度的一半，
 纵向属性里则是高度的一半。`rust:` 为仅编译模式的内联 Rust 表达式
 加上前缀。
+
+#### 尺寸函数
+
+| 函数 | 用法 | 结果 |
+|---|---|---|
+| `min(a,b)` | `min(50%,320)` | 取较小值 |
+| `max(a,b)` | `max(36,10%)` | 取较大值 |
+| `clamp(lo,v,hi)` | `clamp(120,50%,320)` | 等价于 `max(lo,min(v,hi))`，上下限冲突时下限优先 |
+| `round(v)` | `round(2.5)` | 3，恰好一半时向远离零的方向取整 |
+| `floor(v)` | `floor(-1.2)` | -2 |
+| `ceil(v)` | `ceil(-1.2)` | -1 |
+
+参数可以嵌套。百分比继承所在属性的轴向。常量里可以调用函数，但不能引用空间变量或百分比。
 
 #### 常用写法
 
@@ -160,11 +174,11 @@ code="..."/>` 仅在编译模式下用一个 `Vec<SkinElement>` 替换一个控�
 |---|---|
 | `TEXT` | `TextEdit`、`SearchBox`、`CopyableText`、`MarqueeText` |
 | `LABEL` | `Label`、`Button`、`Badge`、`Divider`、`Avatar`、`Kbd`、`SectionTitle`、`GroupBox`、`StatCard`、`Banner`、`Checkbox`、`RadioButton`、`ColorSwatch`、`RichText`、`CopyableText`、`MarqueeText` |
-| `VALUE` | `Slider`、`RatingStars`、`WaveformSeekBar` |
+| `VALUE` | `Slider`、`RatingStars`、`LevelMeter`、`WaveformSeekBar` |
 | `PROGRESS` | `ProgressBar`、`StatusBar` |
 | `NUMBER` | `NumberInput` |
 | `TOGGLED` | `Toggle`、`Checkbox` |
-| `SELECTION` | `ComboBox`、`Segmented`、`Tabs`、`Pager`、`CoverWall`、`RadioGroup`、`ListView`、`MultiSelectList`、`Accordion`、`Breadcrumb`、`NavRail`、`PlaylistView`、`Table`、`TreeView` |
+| `SELECTION` | `ComboBox`、`Segmented`、`Steps`、`Tabs`、`Pager`、`CoverWall`、`RadioGroup`、`ListView`、`MultiSelectList`、`Accordion`、`Breadcrumb`、`NavRail`、`PlaylistView`、`Table`、`TreeView` |
 
 未列入某项能力的控件会报告 `xml.content.unsupported`
 （警告）并跳过该属性。`Checkbox` 同时接受 `label` 和
@@ -229,6 +243,8 @@ code="..."/>` 仅在编译模式下用一个 `Vec<SkinElement>` 替换一个控�
 | `SearchBox` | `cue` | 文本 |
 | `SearchBox` | `color` | 颜色 |
 | `SectionTitle` | `color` | 颜色 |
+| `LevelMeter` | `segments` | 整数 1 到 128 |
+| `LevelMeter` | `peak` | 数字 0 到 1 |
 | `Sparkline` | `color` | 颜色 |
 | `Sparkline` | `gap` | 数字 `>= 0` |
 | `Spinner` | `phase` | 数字 |
@@ -285,6 +301,8 @@ code="..."/>` 仅在编译模式下用一个 `Vec<SkinElement>` 替换一个控�
 | `Breadcrumb` | `<step>` | `label`（必需，非空） |
 | `NavRail` | `<step>` | `label`（必需，非空）、`icon`（单个字符） |
 | `RichText` | `<run>` | `text`（必需，非空）、`style`（`normal`/`strong`/`muted`/`link`）、`link`（`u32`，仅链接 run） |
+| `Steps` | `<option>` | 非空 `label` |
+| `TagGroup` | `<option>` | 非空 `label`，可选布尔值 `checked` 和 `disabled` |
 | `Sparkline` | `<point>` | `value`（必需，有限数字） |
 
 `<row kind="...">` 选择其编辑器及允许的参数：

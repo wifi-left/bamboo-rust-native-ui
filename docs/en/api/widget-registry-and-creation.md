@@ -51,7 +51,7 @@ impl<M> WidgetRegistry<M> {
 ```
 
 `new()` is empty: a document's `type` entries are then `xml.type.unknown`.
-`register` replaces a same-named factory. `standard()` installs all 62
+`register` replaces a same-named factory. `standard()` installs all 65
 documented widgets in `STANDARD_TYPES`; the value-reporting controls (`toggle`,
 `slider`, and any created control whose callback produces the same message)
 report their command on every change, so `standard()` requires `M: Clone`.
@@ -65,13 +65,13 @@ pub const STANDARD_TYPES: &[&str] = &[
     "checkbox", "radio-button", "radio-group", "search-box", "text-edit",
     "number-input", "combo-box", "multi-select-list",
     // controls
-    "button", "toggle", "segmented", "tabs", "slider", "progress", "pager",
-    "color-swatch",
+    "button", "toggle", "segmented", "steps", "tag-group", "tabs", "slider",
+    "progress", "pager", "color-swatch",
     // pickers
     "color-picker", "date-picker", "time-picker",
     // data
-    "sparkline", "gauge", "rating-stars", "list-view", "table", "tree-view",
-    "property-grid",
+    "sparkline", "level-meter", "gauge", "rating-stars", "list-view", "table",
+    "tree-view", "property-grid",
     // navigation
     "accordion", "breadcrumb", "nav-rail", "splitter",
     // feedback

@@ -426,6 +426,7 @@ impl ShmBuffer {
         if !present {
             return None;
         }
+        let seg = conn.generate_id().ok()?;
         let len = width as usize * height as usize * 4;
         let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, len, libc::IPC_CREAT | 0o600) };
         if shmid < 0 {
@@ -438,19 +439,16 @@ impl ShmBuffer {
             }
             return None;
         }
-        let seg = conn.generate_id().ok()?;
-        if conn.shm_attach(seg, shmid as u32, false).is_err() {
-            unsafe {
-                libc::shmdt(ptr);
-                libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
-            }
-            return None;
-        }
-        Some(Self {
+        let buffer = Self {
             seg,
             shmid,
             ptr: ptr as *mut u8,
-        })
+        };
+        // A server can advertise MIT-SHM yet reject this client's segment
+        // (e.g. a TCP connection or a different IPC namespace). Check once
+        // at allocation so a rejected attach falls back to PutImage.
+        conn.shm_attach(seg, shmid as u32, true).ok()?.check().ok()?;
+        Some(buffer)
     }
 }
 
@@ -521,6 +519,7 @@ struct WindowState {
     shm: Option<ShmBuffer>,
     software: SoftwareResources,
     buffer: Vec<u8>,
+    upload: Vec<u8>,
     pixels_w: u16,
     pixels_h: u16,
     size: Size,
@@ -619,7 +618,7 @@ impl WindowState {
     fn invalidate(&mut self, rect: Rect) {
         if let Some(rect) = rect.intersect(self.full()) {
             if !rect.is_empty() {
-                self.dirty.push(rect);
+                crate::platform::linux_common::invalidate(&mut self.dirty, rect, self.size);
                 self.invalidation_count = self.invalidation_count.saturating_add(1);
             }
         }
@@ -1871,7 +1870,7 @@ impl WindowState {
         if self.dirty.is_empty() {
             return Ok(());
         }
-        let dirty = std::mem::take(&mut self.dirty);
+        let mut dirty = std::mem::take(&mut self.dirty);
         let width = self.pixels_w as usize;
         let height = self.pixels_h as usize;
         if width == 0 || height == 0 {
@@ -1912,6 +1911,8 @@ impl WindowState {
             caret = ctx.caret;
         }
         self.present(&dirty)?;
+        dirty.clear();
+        self.dirty = dirty;
         if caret != self.caret {
             self.set_caret_rect(caret);
         }
@@ -1920,7 +1921,7 @@ impl WindowState {
 
     fn present(&mut self, dirty: &[Rect]) -> io::Result<()> {
         let scale = self.scale();
-        let rects: Vec<(i16, i16, u16, u16)> = dirty
+        let rects = dirty
             .iter()
             .filter_map(|rect| {
                 let px = rect.to_px(scale);
@@ -1930,15 +1931,11 @@ impl WindowState {
                 let bottom = px.bottom.clamp(0, self.pixels_h as i32) as i16;
                 (right > left && bottom > top)
                     .then_some((left, top, (right - left) as u16, (bottom - top) as u16))
-            })
-            .collect();
-        if rects.is_empty() {
-            return Ok(());
-        }
+            });
         let full_w = self.pixels_w;
         let full_h = self.pixels_h;
         if let Some(shm) = self.shm.as_mut() {
-            for &(x, y, w, h) in &rects {
+            for (x, y, w, h) in rects {
                 let stride = full_w as usize * 4;
                 let x0 = x as usize * 4;
                 let wb = w as usize * 4;
@@ -1953,7 +1950,7 @@ impl WindowState {
                         );
                     }
                 }
-                let _ = self.conn.shm_put_image(
+                self.conn.shm_put_image(
                     self.win,
                     self.gc,
                     full_w,
@@ -1969,34 +1966,37 @@ impl WindowState {
                     false,
                     shm.seg,
                     0,
-                );
+                ).map_err(io_other)?;
             }
         } else {
-            for &(x, y, w, h) in &rects {
-                let stride = full_w as usize * 4;
-                let mut data = vec![0u8; w as usize * h as usize * 4];
-                for row in 0..h as usize {
-                    let src = (y as usize + row) * stride + x as usize * 4;
-                    let dst = row * w as usize * 4;
-                    data[dst..dst + w as usize * 4]
-                        .copy_from_slice(&self.buffer[src..src + w as usize * 4]);
+            use x11rb::connection::RequestConnection;
+            // Leave room for the PutImage header and BIG-REQUESTS length.
+            let budget = self.conn.maximum_request_bytes().saturating_sub(28);
+            let stride = full_w as usize * 4;
+            for (x, y, w, h) in rects {
+                let row_bytes = w as usize * 4;
+                let rows = (budget / row_bytes).max(1);
+                for start in (0..h as usize).step_by(rows) {
+                    let count = rows.min(h as usize - start);
+                    let top = y as usize + start;
+                    let data = if w == full_w {
+                        &self.buffer[top * stride..(top + count) * stride]
+                    } else {
+                        self.upload.clear();
+                        for row in top..top + count {
+                            let src = row * stride + x as usize * 4;
+                            self.upload.extend_from_slice(&self.buffer[src..src + row_bytes]);
+                        }
+                        &self.upload[..]
+                    };
+                    self.conn.put_image(
+                        ImageFormat::Z_PIXMAP, self.win, self.gc, w, count as u16,
+                        x, top as i16, 0, self.depth, data,
+                    ).map_err(io_other)?;
                 }
-                let _ = self.conn.put_image(
-                    ImageFormat::Z_PIXMAP,
-                    self.win,
-                    self.gc,
-                    w,
-                    h,
-                    x,
-                    y,
-                    0,
-                    self.depth,
-                    &data,
-                );
             }
         }
-        let _ = self.conn.flush();
-        Ok(())
+        self.conn.flush().map_err(io_other)
     }
 
     fn handle(&mut self, event: Event) {
@@ -3404,6 +3404,7 @@ impl WindowBuilder {
             wm_delete,
             shm,
             software: SoftwareResources::new(),
+            upload: Vec::new(),
             buffer: vec![0u8; width as usize * height as usize * 4],
             pixels_w: width,
             pixels_h: height,
@@ -3537,7 +3538,7 @@ impl WindowBuilder {
             let timeout = state
                 .next_deadline()
                 .map(|at| at.saturating_duration_since(Instant::now()))
-                .map(|d| d.as_millis().min(i32::MAX as u128) as i32)
+                .map(crate::platform::linux_common::poll_timeout)
                 .unwrap_or(-1);
             let x11 = state.conn.stream().as_raw_fd();
             let wake = state.wake_read.as_raw_fd();
@@ -3689,6 +3690,64 @@ fn mouse_button(button: u8) -> Option<MouseButton> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an unobscured 24-bit Xvfb window (scripts/linux-smoke.sh)"]
+    fn x11_presents_full_and_partial_frames() {
+        const PATCH: Rect = Rect::from_xywh(0.0, 0.0, 8.0, 8.0);
+        struct Probe {
+            painted: bool,
+            partial: bool,
+        }
+        impl Host for Probe {
+            fn started(&mut self, window: &mut WindowHandle<'_>) {
+                window.set_animation_timer(Some(Duration::from_millis(20)));
+            }
+
+            fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
+                for rect in ctx.dirty {
+                    ctx.canvas.fill_rect(*rect, crate::color::Color::rgb([255; 3]));
+                }
+                if self.partial {
+                    ctx.canvas.fill_rect(PATCH, crate::color::Color::rgb([0; 3]));
+                }
+                self.painted = true;
+            }
+
+            fn timer(&mut self, window: &mut WindowHandle<'_>) {
+                if !std::mem::take(&mut self.painted) {
+                    return;
+                }
+                // On this connection GetImage runs after the queued uploads.
+                // Checking the CPU buffer alone would miss a rejected SHM attach.
+                let state = &window.state;
+                let image = state
+                    .conn
+                    .get_image(ImageFormat::Z_PIXMAP, state.win, 2, 2, 32, 1, u32::MAX)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                let inside = if self.partial { 0 } else { 255 };
+                assert_eq!(image.data[..3], [inside; 3]);
+                assert_eq!(image.data[31 * 4..31 * 4 + 3], [255; 3]);
+                if self.partial {
+                    window.request_close();
+                } else {
+                    self.partial = true;
+                    window.invalidate(PATCH);
+                }
+            }
+        }
+
+        WindowBuilder::new(Probe {
+            painted: false,
+            partial: false,
+        })
+        .size(160.0, 100.0)
+        .ime(false)
+        .run()
+        .unwrap();
+    }
 
     fn chord(spec: &str) -> Hotkey {
         Hotkey::parse(spec).expect("valid chord")

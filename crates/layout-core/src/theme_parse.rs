@@ -26,6 +26,7 @@ impl ThemeDocument {
 
 struct Parser<'a> {
     source: &'a str,
+    position: crate::xml_position::Position,
     diagnostics: Diagnostics,
     seen_root: bool,
     version: Option<u32>,
@@ -39,6 +40,7 @@ impl<'a> Parser<'a> {
     fn new(source: &'a str) -> Self {
         Self {
             source,
+            position: Default::default(),
             diagnostics: Diagnostics::new(MAX_DIAGNOSTICS),
             seen_root: false,
             version: None,
@@ -70,7 +72,7 @@ impl<'a> Parser<'a> {
             let event = match reader.read_event() {
                 Ok(event) => event,
                 Err(error) => {
-                    let (line, column) = position(source, reader.error_position() as usize);
+                    let (line, column) = self.position.at(source, reader.error_position() as usize);
                     self.diagnostics.error(
                         "theme.syntax",
                         line,
@@ -86,7 +88,7 @@ impl<'a> Parser<'a> {
                 Event::Eof => break,
                 Event::Decl(_) | Event::Comment(_) => {}
                 Event::Text(_) => {
-                    let (line, column) = position(source, before);
+                    let (line, column) = self.position.at(source, before);
                     self.diagnostics.error(
                         "theme.structure",
                         line,
@@ -159,7 +161,7 @@ impl<'a> Parser<'a> {
     }
 
     fn structural(&mut self, source: &str, offset: usize, message: &str) {
-        let (line, column) = position(source, offset);
+        let (line, column) = self.position.at(source, offset);
         self.diagnostics
             .error("theme.structure", line, column, "theme", message);
     }
@@ -195,7 +197,7 @@ impl<'a> Parser<'a> {
         before: usize,
         after: usize,
     ) {
-        let (line, column) = element_position(source, before, after);
+        let (line, column) = self.position.tag(source, before, after);
         let attrs = match read_attrs(start) {
             Ok(attrs) => attrs,
             Err(message) => {
@@ -388,33 +390,6 @@ fn read_attrs(start: &BytesStart<'_>) -> Result<Vec<(String, String)>, String> {
         attrs.push((key, value));
     }
     Ok(attrs)
-}
-
-/// 1-based line/column of a byte offset.
-fn position(source: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(source.len());
-    let mut line = 1;
-    let mut column = 1;
-    for (index, ch) in source.char_indices() {
-        if index >= offset {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            column = 1;
-        } else {
-            column += 1;
-        }
-    }
-    (line, column)
-}
-
-fn element_position(source: &str, before: usize, after: usize) -> (usize, usize) {
-    let end = after.min(source.len());
-    let start = before.min(end);
-    let span = &source[start..end];
-    let offset = span.find('<').map(|index| start + index).unwrap_or(start);
-    position(source, offset)
 }
 
 #[cfg(test)]

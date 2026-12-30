@@ -8,6 +8,8 @@
 
 该控件拥有自己的数据（包含 `PropertyRow` 值的 `PropertySection` 值），并在通过 `on_change(key, value)` 报告编辑之前应用它，因此应用程序只需持久化它。`on_activate(key, value)` 保留给在别处检查的只读行。网格不绘制背景。
 
+按键查找时取分区顺序中的首个匹配行。改名或替换分区后索引会更新。滚动时按行的上下边界定位可见项。
+
 ## 用法（Rust）
 
 ```rust
@@ -40,7 +42,7 @@ ui.set_rect(WidgetId::new("props"), Rect::from_xywh(16.0, 56.0, 340.0, 280.0));
 
 ## 用法（XML）
 
-该控件不由标准注册表创建。请在 Rust 中创建它，并在文档中通过 `id` 引用。`<section>` 元素会替换每个分区；它们的 `<row>` 子元素选择类型及其参数：
+标准注册表支持 `type="property-grid"`。也可在 Rust 中创建控件，再用 `id` 引用。`<section>` 元素会替换每个分区；它们的 `<row>` 子元素选择类型及其参数：
 
 ```xml
 <widget id="props" x="16" y="56" w="340" h="280"
@@ -90,7 +92,7 @@ ui.set_rect(WidgetId::new("props"), Rect::from_xywh(16.0, 56.0, 340.0, 280.0));
 | `.set_sections`、`.set_section_rows`、`.set_row_height`、`.set_header_height`、`.set_key_width`、`.set_grid_lines`、`.set_empty_text` | mixed | 运行时 setter。 |
 | `.is_read_only()` / `.scroll_offset()` | mixed | 状态。 |
 
-行为：文本或数字行在点击或按 Enter/空格时打开内联字段；Enter/Tab 提交，Escape 还原。数字草稿仅接受数字、`.` 和 `-`，提交时限制到 `min..=max`，按 `decimals` 位小数格式化，并通过 Up/Down 按 `step` 步进。选择控件会打开一个浮层列表（方向键和 Home/End 移动，Enter/空格提交，Escape 关闭）；复选框在其两个值字符串之间切换；评分会设置被点击的星或从键盘递增。`on_change` 在模型持有文本之后触发；只读类型（或锁定的行）通过 `on_activate` 进行检查。
+行为：文本或数字行在点击或按 Enter/空格时打开内联字段；Enter/Tab 提交，Escape 还原。数字草稿仅接受数字、`.` 和 `-`，提交时限制到 `min..=max`，按 `decimals` 位小数格式化，并通过 Up/Down 按 `step` 步进。选择控件会打开一个浮层列表（方向键和 Home/End 移动，PageUp/PageDown 翻页，滚轮滚动，Enter/空格提交，Escape 关闭）；复选框在其两个值字符串之间切换；评分会设置被点击的星或从键盘递增。`on_change` 在模型持有文本之后触发；只读类型（或锁定的行）通过 `on_activate` 进行检查。
 
 ## 事件
 
@@ -116,7 +118,9 @@ ui.set_rect(WidgetId::new("props"), Rect::from_xywh(16.0, 56.0, 340.0, 280.0));
 | `.on_activate(handler)` | `impl Fn(&str, &str) -> M + 'static` | 某个 `ReadOnly` 行（或锁定的行）被激活；可编辑行则改为自行编辑。 |
 | `.on_change(handler)` | `impl Fn(&str, &str) -> M + 'static` | 文本/数字字段提交、选择项被选中、复选框切换或评分变化；值已应用。 |
 
-Escape 取消编辑器且不发出任何内容；`set_value` 和其他静默 setter 从不触发 `on_change`。
+锁定正在编辑的行或整个属性表时，会丢弃未提交的草稿或关闭下拉列表。锁定其他行不影响当前编辑。如果一次点击既提交了文本又修改了另一个值，控件会依次发送两条 `on_change` 消息。
+
+按 Escape 取消编辑时不会发送消息。`set_value` 和其他静默 setter 从不触发 `on_change`。
 
 ### Ui 触发器
 
@@ -145,7 +149,7 @@ ui.bind(WidgetId::new("props"), Trigger::ValueChange, |event, ctx| {
 
 ## XML 定义
 
-该控件不由标准注册表创建。请在 Rust 中创建它，并在文档中通过 `id` 引用。
+标准注册表支持 `type="property-grid"`。也可在 Rust 中创建控件，再用 `id` 引用。
 
 几何布局遵循常规的 `<widget>` 规则。通用属性适用，包括 `read-only`（锁定编辑器）和 `name`。`font-size`/`font-family` 属于绘制层。网格从调色板绘制，没有 `SurfaceStyle`，因此 `radius`、`corners` 和 `background` 会报告 `xml.style.unsupported`。
 

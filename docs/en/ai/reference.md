@@ -335,7 +335,7 @@ The showcase (`crates/showcase/src/main.rs`) exercises all of them.
 ## `.buixml` layout documents
 
 A skin addresses widgets the Rust side created: it moves, styles and seeds
-their ids. It can also **create** any of the 62 built-in widgets: a
+their ids. It can also **create** any of the 65 built-in widgets: a
 `type="..."` entry with a `WidgetRegistry` installed
 (`Ui::with_standard_registry()` installs the full standard set; third-party
 types register from Rust). Created widgets are document-owned — a reload removes
@@ -460,7 +460,7 @@ play-hover`.
 
 ## Registry and standard `type=` names
 
-`WidgetRegistry::standard()` creates all 62 documented types (see
+`WidgetRegistry::standard()` creates all 65 documented types (see
 `creation::STANDARD_TYPES`). `Ui::with_standard_registry()` is the one-call
 opt-in.
 

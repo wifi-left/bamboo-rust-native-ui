@@ -818,7 +818,7 @@ impl<M: 'static> Widget<M> for Segmented<M> {
     }
 
     fn focus_item(&self) -> Option<usize> {
-        (!self.options.is_empty()).then_some(self.selected.min(self.options.len() - 1))
+        (!self.options.is_empty()).then(|| self.selected.min(self.options.len() - 1))
     }
 
     fn a11y(&self) -> Option<A11yInfo> {
@@ -1377,7 +1377,7 @@ impl<M: 'static> Widget<M> for Tabs<M> {
     }
 
     fn focus_item(&self) -> Option<usize> {
-        (!self.labels.is_empty()).then_some(self.selected.min(self.labels.len() - 1))
+        (!self.labels.is_empty()).then(|| self.selected.min(self.labels.len() - 1))
     }
 
     fn a11y(&self) -> Option<A11yInfo> {

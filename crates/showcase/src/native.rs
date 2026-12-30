@@ -36,14 +36,14 @@ use bamboo_native_ui::widgets::{
     Accordion, Avatar, Badge, BadgeTone, Banner, BannerKind, Breadcrumb, Button, Card, Checkbox,
     ColorPicker, ColorSwatch, ComboBox, CopyableText, Cover, CoverWall, Date, DatePicker, Divider,
     EditColors, EmptyState, Gauge,
-    GroupBox, Icon, Kbd, Label, LabelStyle, ListView, MarqueeText, MenuBar, MenuButton,
+    GroupBox, Icon, Kbd, Label, LabelStyle, LevelMeter, ListView, MarqueeText, MenuBar, MenuButton,
     MultiSelectList,
     NavRail, NumberInput, Pager, PasswordBox, PlaybackTransport, PlaylistView, Popover,
     PopoverPlacement, ProgressBar, ProgressRing, PropertyGrid, PropertyRow, PropertySection,
     RadioButton, RadioGroup, RatingStars, RepeatMode,
     Ribbon, RibbonGroup, RibbonItem, RibbonTab, RichText, Scrim, SearchBox, SectionTitle,
     Segmented, Slider, Sparkline, Spinner, SplitButton, Splitter, StatCard, StatusBar,
-    StatusSegment, Table, TableColumn, TableRow, Tabs, TextArea, TextEdit, Time, TimePicker, Toast,
+    StatusSegment, Steps, Table, TableColumn, TableRow, Tabs, TagGroup, TextArea, TextEdit, Time, TimePicker, Toast,
     Toggle, Toolbar, ToolbarItem, TooltipCard, TransportAction, TreeItem, TreeView, WaveformSeekBar,
     place_popover,
 };
@@ -244,6 +244,9 @@ pub(crate) enum Msg {
     GalleryNavRail(usize),
     GallerySplit(f32),
     GalleryRating(u8),
+    GalleryStep(usize),
+    GalleryTags(Vec<usize>),
+    GalleryTableReordered,
     GalleryTableSelect(usize),
     GalleryTableOpen(usize),
     GalleryTableSort(usize),
@@ -935,7 +938,7 @@ struct Showcase {
     dyn_menu: Menu,
     /// How many runtime-added items the dynamic menu currently carries.
     dyn_extra: usize,
-    /// The table demo's data (sorted copies are pushed into the widget).
+    /// Mirrors the displayed row and column order for edits and sorting.
     table_rows: Vec<TableRow>,
     table_sort: Option<(usize, bool)>,
     /// The playlist demo's tracks; the app applies reorder drops here.
@@ -1788,6 +1791,7 @@ impl Showcase {
                 .on_select(Msg::GalleryTableSelect)
                 .on_activate(Msg::GalleryTableOpen)
                 .on_header_click(Msg::GalleryTableSort)
+                .on_column_reorder(|_, _| Msg::GalleryTableReordered)
                 .editable(true)
                 .on_cell_edit(Msg::GalleryTableCell),
             WidgetProps::new()
@@ -2009,6 +2013,19 @@ impl Showcase {
                 .visible(false)
                 .automation_id("gallery-stars")
                 .narrate(Narration::new().name("评分")),
+        );
+        ui.add_with(
+            Steps::new("gallery_steps", &["选择曲目", "调整参数", "导出"], 1, Msg::GalleryStep),
+            WidgetProps::new().visible(false).narrate(Narration::new().name("导出步骤")),
+        );
+        ui.add_with(
+            TagGroup::new("gallery_tags", &["人声", "钢琴", "吉他", "鼓"], Msg::GalleryTags)
+                .checked(&[0, 2]),
+            WidgetProps::new().visible(false).narrate(Narration::new().name("音轨")),
+        );
+        ui.add_with(
+            LevelMeter::new("gallery_level", 0.5).peak(0.85),
+            WidgetProps::new().visible(false).expose(true).narrate(Narration::new().name("已选音轨比例")),
         );
         // The group frame is added before the accordion so it paints behind it.
         ui.add_with(
@@ -2708,6 +2725,12 @@ impl Showcase {
             .command(706)
             .map(|item| item.is_checked())
             .unwrap_or(true)
+    }
+
+    fn table_column_title(&self, column: usize) -> String {
+        self.ui.with_widget::<Table<Msg>, _>(WidgetId::new("gallery_table"), |table| {
+            table.columns_ref().get(column).map(|col| col.title().to_string())
+        }).flatten().unwrap_or_default()
     }
 
     /// Label of a tree node path (the message only carries the path).
@@ -3721,6 +3744,13 @@ impl Showcase {
                     window,
                 );
             }
+            Msg::GalleryStep(index) => {
+                self.show_toast(format!("导出步骤 {}/3", index + 1), window);
+            }
+            Msg::GalleryTags(indices) => {
+                self.ui.set_value(WidgetId::new("gallery_level"), indices.len() as f32 / 4.0);
+                window.a11y_refresh();
+            }
             Msg::GalleryRating(value) => {
                 self.show_toast(
                     if value == 0 {
@@ -3871,14 +3901,27 @@ impl Showcase {
                     .set_visible(WidgetId::new("gallery_banner"), false, window);
                 self.show_toast("已关闭通知".to_string(), window);
             }
+            Msg::GalleryTableReordered => {
+                if let Some((rows, sort)) = self.ui.with_widget::<Table<Msg>, _>(
+                    WidgetId::new("gallery_table"),
+                    |table| (table.rows_ref().to_vec(), table.sort_order()),
+                ) {
+                    self.table_rows = rows;
+                    self.table_sort = sort;
+                }
+                window.a11y_refresh();
+            }
             Msg::GalleryTableSelect(index) => {
                 self.show_toast(format!("选中第 {} 行", index + 1), window);
             }
             Msg::GalleryTableOpen(index) => {
-                let name = self
-                    .table_rows
-                    .get(index)
-                    .map(|row| row.cell(1).to_string())
+                let name = self.ui.with_widget::<Table<Msg>, _>(
+                    WidgetId::new("gallery_table"),
+                    |table| {
+                        let title = table.columns_ref().iter().position(|col| col.title() == "曲名")?;
+                        table.cell_text(index, title).map(str::to_string)
+                    },
+                ).flatten()
                     .unwrap_or_default();
                 self.show_toast(format!("播放「{name}」"), window);
             }
@@ -3892,10 +3935,7 @@ impl Showcase {
                     }
                     row.cells[column] = text.clone();
                 }
-                let title = gallery_table_columns()
-                    .get(column)
-                    .map(|column| column.title().to_string())
-                    .unwrap_or_default();
+                let title = self.table_column_title(column);
                 self.show_toast(
                     format!("第 {} 行「{title}」改为「{text}」", row + 1),
                     window,
@@ -3907,8 +3947,7 @@ impl Showcase {
                     _ => true,
                 };
                 self.table_sort = Some((column, ascending));
-                let mut rows = self.table_rows.clone();
-                rows.sort_by(|left, right| {
+                self.table_rows.sort_by(|left, right| {
                     let order = left.cell(column).cmp(right.cell(column));
                     if ascending {
                         order
@@ -3919,16 +3958,13 @@ impl Showcase {
                 self.ui.edit_widget::<Table<Msg>>(
                     WidgetId::new("gallery_table"),
                     |table| {
-                        let rows_changed = table.set_rows(rows);
+                        let rows_changed = table.set_rows(self.table_rows.clone());
                         let sort_changed = table.set_sort(Some((column, ascending)));
                         rows_changed || sort_changed
                     },
                 );
                 window.a11y_refresh();
-                let title = gallery_table_columns()
-                    .get(column)
-                    .map(|column| column.title().to_string())
-                    .unwrap_or_default();
+                let title = self.table_column_title(column);
                 self.show_toast(
                     format!(
                         "按「{title}」{}排序",

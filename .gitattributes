@@ -1,0 +1,3 @@
+# Codegen emits LF. Keep byte-for-byte fixture checks portable across Git settings.
+crates/native-ui/tests/fixtures/*_generated.rs text eol=lf
+*.sh text eol=lf

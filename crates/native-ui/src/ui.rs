@@ -215,7 +215,8 @@ pub struct TriggerEvent {
     pub trigger: Trigger,
     /// Pointer position in client DIPs when the trigger came from the mouse.
     pub pos: Option<Point>,
-    /// Wheel delta; zero for the other triggers.
+    /// Vertical wheel delta, or horizontal delta for a horizontal-only
+    /// gesture. Zero for other triggers.
     pub wheel_delta: f32,
 }
 
@@ -285,7 +286,7 @@ struct ValueFingerprint {
     value: Option<String>,
     selected: Option<bool>,
     range: Option<(f64, f64, f64)>,
-    child: Option<usize>,
+    child: Option<(usize, Option<String>)>,
 }
 
 /// Why focus moved; passed to the focus lifecycle hooks.
@@ -4761,18 +4762,22 @@ impl<M> Ui<M> {
         delta_y: f32,
         sink: &mut impl UiHost,
     ) -> bool {
-        // A visible backdrop (the in-window modal shell) swallows the wheel:
-        // the page under the scrim must never scroll, or the cached page and
-        // the overlay would disagree and leave ghost pixels.
-        if let Some(split) = self.overlay_split() {
-            if let Some(index) = self.hit_index(pos).filter(|index| *index >= split) {
-                self.dispatch(index, WidgetInput::Wheel(delta_y), sink);
-            }
-            return true;
-        }
-        let hit = self.hit_index(pos);
+        // A modal backdrop swallows wheel events aimed at the page behind it.
+        let split = self.overlay_split();
+        let hit = self
+            .hit_index(pos)
+            .filter(|&index| split.is_none_or(|start| index >= start));
         if let Some(index) = hit {
-            self.dispatch(index, WidgetInput::Wheel(delta_y), sink);
+            // Bindings can suppress or run both axes as one default action.
+            let delta = if delta_y == 0.0 { delta_x } else { delta_y };
+            let outcome =
+                self.interact_with(index, WidgetInput::Wheel(delta), sink, true, |widget| {
+                    widget.wheel_xy(delta_x, delta_y)
+                });
+            self.emit(outcome);
+        }
+        if split.is_some() {
+            return true;
         }
         let inner_scrolls = hit
             .map(|index| self.widgets[index].scrolls_with_wheel())
@@ -5346,6 +5351,17 @@ impl<M> Ui<M> {
         sink: &mut impl UiHost,
         repaint: bool,
     ) -> Outcome<M> {
+        self.interact_with(index, input, sink, repaint, |widget| widget.input(input))
+    }
+
+    fn interact_with(
+        &mut self,
+        index: usize,
+        input: WidgetInput,
+        sink: &mut impl UiHost,
+        repaint: bool,
+        default: impl Fn(&mut dyn Widget<M>) -> Option<M>,
+    ) -> Outcome<M> {
         let id = self.widgets[index].id();
         let mut custom = None;
         let mut pos = Self::input_pos(input);
@@ -5407,7 +5423,7 @@ impl<M> Ui<M> {
         if let Some((trigger, trigger_pos, wheel_delta)) = Self::trigger_of(input) {
             pos = trigger_pos;
             if let Some((message, keep_after, ran)) =
-                self.call_binding_input(index, trigger, trigger_pos, wheel_delta, input)
+                self.call_binding_input(index, trigger, trigger_pos, wheel_delta, &default)
             {
                 custom = message;
                 // The handler may have run the default itself (nothing left to
@@ -5430,7 +5446,7 @@ impl<M> Ui<M> {
             // resulting message; it already decided what to return.
             None
         } else {
-            self.widgets[index].input(input)
+            default(&mut *self.widgets[index])
         };
         // An additive notification the widget reported next to its own message
         // (a drag-end callback beside a change report). Drained on every input
@@ -5507,7 +5523,7 @@ impl<M> Ui<M> {
         trigger: Trigger,
         pos: Option<Point>,
         wheel_delta: f32,
-        input: WidgetInput,
+        default: impl Fn(&mut dyn Widget<M>) -> Option<M>,
     ) -> Option<(Option<M>, bool, bool)> {
         let id = self.widgets[index].id();
         let position = self
@@ -5523,7 +5539,7 @@ impl<M> Ui<M> {
             // the binding was taken out of the vector first, so no other field
             // of `self` is borrowed here.
             let widget = &mut *self.widgets[index];
-            let mut run = move || widget.input(input);
+            let mut run = move || default(widget);
             let mut context = TriggerContext {
                 requested: false,
                 ran: false,
@@ -5554,7 +5570,13 @@ impl<M> Ui<M> {
             value: info.value,
             selected: info.selected,
             range: info.range,
-            child: info.children.iter().position(|child| child.selected),
+            // The selected row can stay in the same viewport slot while
+            // the virtualized data scrolls beneath it.
+            child: info
+                .children
+                .into_iter()
+                .find(|child| child.selected)
+                .map(|child| (child.index, child.value)),
         })
     }
 
@@ -6830,7 +6852,6 @@ mod tests {
         assert_eq!(sink.rects, vec![moved]);
     }
 
-    #[cfg(windows)]
     #[test]
     fn scrolling_moves_and_clips_an_open_native_editor() {
         let mut ui: Ui<String> = Ui::new();
@@ -6852,11 +6873,19 @@ mod tests {
             ]),
             &mut sink,
         );
-        // Click the fully visible field: the native editor opens there; the
-        // viewport contains it, so no clip is needed.
-        ui.pointer_down(Point::new(20.0, 50.0), &mut sink);
-        assert_eq!(sink.began.len(), 1);
-        assert_eq!(sink.began[0].1, Rect::from_xywh(0.0, 40.0, 200.0, 34.0));
+        // Linux uses painted fields. Simulate an open host session there
+        // so both platforms exercise the same scroll and layout code.
+        #[cfg(not(windows))]
+        {
+            sink.editing = Some(WidgetId::new("name"));
+            ui.sync_edit(&mut sink);
+        }
+        #[cfg(windows)]
+        {
+            ui.pointer_down(Point::new(20.0, 50.0), &mut sink);
+            assert_eq!(sink.began.len(), 1);
+            assert_eq!(sink.began[0].1, Rect::from_xywh(0.0, 40.0, 200.0, 34.0));
+        }
         assert_eq!(sink.clips.last(), Some(&None));
         sink.moves.clear();
         sink.clips.clear();
@@ -6886,6 +6915,11 @@ mod tests {
         // makes it paint nothing until it scrolls back into view.
         assert!(ui.scroll_by(panel, 0.0, 80.0, &mut sink));
         assert!(sink.clips.last().unwrap().unwrap().is_empty());
+
+        assert!(ui.scroll_by(panel, 0.0, -80.0, &mut sink));
+        assert_eq!(sink.clips.last(), Some(&Some(Rect::from_xywh(0.0, 0.0, 200.0, 14.0))));
+        assert_eq!(sink.editing, Some(WidgetId::new("name")));
+        assert_eq!(sink.ended, 0);
 
         // Returning to the top restores the original rectangle and clears the
         // window region.
@@ -7650,6 +7684,115 @@ mod tests {
         ui.pointer_down(Point::new(20.0, 10.0), &mut sink);
         ui.pointer_up(Point::new(20.0, 10.0), &mut sink);
         assert!(ui.drain_messages().is_empty());
+    }
+
+    #[test]
+    fn changing_table_column_is_a_single_value_change_on_release() {
+        use crate::widgets::{Table, TableColumn, TableRow};
+        let mut ui = Ui::new();
+        let mut sink = Sink::default();
+        let id = WidgetId::new("table");
+        let table = Table::new("table")
+            .columns(vec![TableColumn::flex("left"), TableColumn::flex("right")])
+            .rows(vec![TableRow::new(["a", "b"])]);
+        let right = table.cell_rect(0, 1).unwrap().center();
+        ui.add(table);
+        ui.bind(id, Trigger::ValueChange, |_, _| Some("changed"));
+        ui.pointer_down(right, &mut sink);
+        ui.pointer_up(Point::new(-1.0, -1.0), &mut sink);
+        assert!(ui.drain_messages().is_empty());
+        assert_eq!(
+            ui.with_widget::<Table<&str>, _>(id, Table::selected_cell),
+            Some((0, 0))
+        );
+        ui.pointer_down(right, &mut sink);
+        ui.pointer_up(right, &mut sink);
+        assert_eq!(ui.drain_messages(), vec!["changed"]);
+    }
+
+    #[test]
+    fn table_wheel_routes_both_axes_and_respects_the_wheel_binding() {
+        use crate::widgets::{Table, TableColumn, TableRow};
+        let mut ui = Ui::<()>::new();
+        let mut sink = Sink::default();
+        let id = WidgetId::new("table");
+        ui.add(
+            Table::new("table")
+                .columns(vec![
+                    TableColumn::new("one", 200.0),
+                    TableColumn::new("two", 200.0),
+                ])
+                .rows(vec![TableRow::new(["a", "b"]); 20]),
+        );
+        ui.set_rect(id, Rect::from_xywh(0.0, 0.0, 180.0, 150.0));
+        let pos = Point::new(30.0, 65.0);
+        let offsets = |ui: &Ui<()>| {
+            ui.with_widget::<Table<()>, _>(id, |table| {
+                (table.scroll_x_offset(), table.scroll_offset())
+            })
+            .unwrap()
+        };
+        ui.wheel_xy(pos, -1.0, 0.0, &mut sink);
+        let (x, y) = offsets(&ui);
+        assert!(x > 0.0);
+        assert_eq!(y, 0.0);
+        ui.bind(id, Trigger::Wheel, |_, _| None);
+        ui.wheel_xy(pos, 1.0, -1.0, &mut sink);
+        assert_eq!(offsets(&ui), (x, y));
+        ui.bind(id, Trigger::Wheel, |_, ctx| ctx.run_default());
+        ui.wheel_xy(pos, 1.0, -1.0, &mut sink);
+        let (x, y) = offsets(&ui);
+        assert_eq!(x, 0.0);
+        assert!(y > 0.0);
+    }
+
+    #[test]
+    fn scrolling_tree_selection_uses_the_absolute_child_index_for_value_change() {
+        use crate::widgets::{TreeItem, TreeView};
+        let mut ui = Ui::new();
+        let mut sink = Sink::default();
+        let id = WidgetId::new("tree");
+        ui.add(
+            TreeView::new("tree")
+                .items((0..10).map(|i| TreeItem::new(i.to_string())).collect())
+                .on_select(|_| "select"),
+        );
+        ui.set_rect(id, Rect::from_xywh(0.0, 0.0, 180.0, 28.0));
+        ui.bind(id, Trigger::ValueChange, |_, _| Some("changed"));
+        ui.set_focus(id, &mut sink);
+        ui.key(key_event(KeyCode::Enter), &mut sink);
+        ui.key(key_event(KeyCode::Down), &mut sink);
+        assert_eq!(ui.drain_messages(), vec!["select", "changed"]);
+    }
+
+    #[test]
+    fn property_grid_queues_an_edit_then_a_toggle_from_one_click() {
+        use crate::widgets::{PropertyGrid, PropertyRow, PropertySection};
+        let mut ui = Ui::new();
+        let mut sink = Sink::default();
+        let grid = PropertyGrid::new("grid")
+            .sections(vec![
+                PropertySection::new("settings")
+                    .row(PropertyRow::new("text", "").text())
+                    .row(PropertyRow::new("flag", "off").check("on", "off")),
+            ])
+            .on_change(|key, value| format!("{key}={value}"));
+        let text = grid.value_rect(0, 0).unwrap().center();
+        let check = grid.value_rect(0, 1).unwrap().center();
+        ui.add(grid);
+        ui.pointer_down(text, &mut sink);
+        ui.pointer_up(text, &mut sink);
+        assert!(ui.char('x', &mut sink));
+        ui.pointer_down(check, &mut sink);
+        ui.pointer_up(check, &mut sink);
+        assert_eq!(ui.drain_messages(), vec!["text=x", "flag=on"]);
+        // The cursor stays on the same row, but its value has changed.
+        ui.bind(WidgetId::new("grid"), Trigger::ValueChange, |_, _| {
+            Some("changed".to_string())
+        });
+        ui.pointer_down(check, &mut sink);
+        ui.pointer_up(check, &mut sink);
+        assert_eq!(ui.drain_messages(), vec!["flag=off", "changed"]);
     }
 
     #[test]

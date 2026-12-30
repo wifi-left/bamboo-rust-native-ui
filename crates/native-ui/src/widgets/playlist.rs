@@ -105,7 +105,7 @@ impl<M> PlaylistView<M> {
 
     pub fn set_rows(&mut self, rows: Vec<Row>) {
         self.rows = rows;
-        self.selected = self.selectable_from(self.selected, true).unwrap_or(0);
+        self.selected = super::list::model_row(&self.rows, self.selected).unwrap_or(0);
         self.hover = None;
         self.press = None;
         self.drag = None;
@@ -450,59 +450,14 @@ impl<M> PlaylistView<M> {
         }
     }
 
-    fn selectable_from(&self, from: usize, forward: bool) -> Option<usize> {
-        if self.rows.is_empty() {
-            return None;
-        }
-        let len = self.rows.len();
-        let from = from.min(len - 1);
-        if !self.rows[from].header {
-            return Some(from);
-        }
-        if forward {
-            (from..len)
-                .find(|index| !self.rows[*index].header)
-                .or_else(|| (0..from).rev().find(|index| !self.rows[*index].header))
-        } else {
-            (0..=from)
-                .rev()
-                .find(|index| !self.rows[*index].header)
-                .or_else(|| (from + 1..len).find(|index| !self.rows[*index].header))
-        }
-    }
-
-    fn move_cursor(&mut self, delta: isize) {
-        let Some(mut index) = self.selectable_from(self.selected, delta >= 0) else {
-            return;
-        };
-        let len = self.rows.len() as isize;
-        let mut remaining = delta.abs();
-        while remaining > 0 {
-            let next = index as isize + delta.signum();
-            if next < 0 || next >= len {
-                break;
-            }
-            index = next as usize;
-            if !self.rows[index].header {
-                remaining -= 1;
-            }
-        }
-        self.select(index, true);
-    }
-
     fn select(&mut self, index: usize, reveal: bool) -> Option<M> {
-        if self.rows.is_empty() {
+        let row = self.rows.get(index)?;
+        if row.header || row.disabled {
             return None;
         }
-        let Some(index) = self.selectable_from(index, true) else {
-            return None;
-        };
         self.selected = index;
         if reveal {
             self.ensure_row_visible(self.selected);
-        }
-        if self.rows[self.selected].disabled {
-            return None;
         }
         self.on_select.as_ref().map(|handler| handler(self.selected))
     }
@@ -524,7 +479,7 @@ impl<M> PlaylistView<M> {
             return None;
         }
         let from = self.selected_index();
-        if self.rows[from].disabled {
+        if self.rows[from].disabled || self.rows[from].header {
             return None;
         }
         let to = from as isize + delta;
@@ -656,17 +611,11 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
     }
 
     fn set_rows(&mut self, rows: Vec<Row>) {
-        self.rows = rows;
-        self.selected = self.selectable_from(self.selected, true).unwrap_or(0);
-        self.hover = None;
-        self.press = None;
-        self.drag = None;
-        self.clamp_scroll();
-        self.scroll_to_selected();
+        PlaylistView::set_rows(self, rows);
     }
 
     fn set_selected(&mut self, index: usize) {
-        self.selected = self.selectable_from(index, true).unwrap_or(0);
+        self.selected = super::list::model_row(&self.rows, index).unwrap_or(0);
         self.scroll_to_selected();
     }
 
@@ -743,6 +692,7 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                 let rect = rect.intersect(list).unwrap_or(rect);
                 A11yChild::new(index, name, rect)
                     .selected(index == self.selected_index())
+                    .enabled(!row.disabled && !row.header)
                     .offscreen(offscreen)
             })
             .collect();
@@ -1086,26 +1036,18 @@ impl<M: 'static> Widget<M> for PlaylistView<M> {
                         _ => None,
                     };
                 }
-                let page = self.page_rows();
-                match key.code {
-                    KeyCode::Up => self.move_cursor(-1),
-                    KeyCode::Down => self.move_cursor(1),
-                    KeyCode::PageUp => self.move_cursor(-(page as isize)),
-                    KeyCode::PageDown => self.move_cursor(page as isize),
-                    KeyCode::Home => {
-                        if let Some(index) = self.selectable_from(0, true) {
-                            self.select(index, true);
-                        }
-                    }
-                    KeyCode::End => {
-                        if let Some(index) =
-                            self.selectable_from(self.rows.len().saturating_sub(1), false)
-                        {
-                            self.select(index, true);
-                        }
-                    }
-                    KeyCode::Enter => return self.activate(),
-                    _ => {}
+                if let Some(index) = super::navigation_row(
+                    key.code,
+                    self.selected,
+                    self.rows.len(),
+                    self.page_rows(),
+                    |i| !self.rows[i].header && !self.rows[i].disabled,
+                ) {
+                    self.selected = index;
+                    self.scroll_to_selected();
+                }
+                if key.code == KeyCode::Enter {
+                    return self.activate();
                 }
                 None
             }
@@ -1336,6 +1278,14 @@ mod tests {
     }
 
     #[test]
+    fn replacing_rows_through_widget_clamps_the_external_drop_marker() {
+        let mut list = view(8);
+        list.set_drop_marker(Some(7));
+        Widget::set_rows(&mut list, vec![Row::new("only")]);
+        assert_eq!(list.drop_marker, Some(1));
+    }
+
+    #[test]
     fn disabled_tracks_cannot_be_selected_played_or_dragged() {
         let mut view = view(3);
         view.set_rows(vec![
@@ -1351,6 +1301,11 @@ mod tests {
         view.input(WidgetInput::PressAt(pos));
         view.input(WidgetInput::DragStart(pos));
         assert_eq!(view.drag_state(), None);
+        view.input(WidgetInput::ReleaseAt(pos));
+        view.input(key(KeyCode::Down, false));
+        assert_eq!(view.selected_index(), 2);
+        assert_eq!(view.a11y_select_child(1), None);
+        assert_eq!(view.selected_index(), 2);
     }
 
     #[test]

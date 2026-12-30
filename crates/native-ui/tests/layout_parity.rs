@@ -257,3 +257,22 @@ fn a_missing_target_rejects_atomically_in_both_modes() {
     assert_eq!(compiled_codes, dynamic_codes);
     assert!(!dynamic_codes.is_empty());
 }
+
+#[test]
+fn responsive_example_matches_the_documented_widths_and_round_trips() {
+    let document = LayoutDocument::parse(include_str!("../examples/responsive.buixml")).unwrap();
+    let restored = LayoutDocument::parse(&document.to_xml()).unwrap();
+    assert_eq!(restored.generation(), document.generation());
+    for (width, height, expected_width, expected_height) in [
+        (200.0, 120.0, 120.0, 36.0),
+        (481.0, 181.0, 241.0, 45.0),
+        (800.0, 400.0, 320.0, 48.0),
+    ] {
+        let size = Size::new(width, height);
+        let entry = restored.select(size).entry(WidgetId::new("count")).unwrap();
+        let bounds = entry.resolve(bamboo_native_ui::layout_xml::LayoutSpace::client(
+            size, restored.constants()
+        )).unwrap();
+        assert_eq!(bounds, Rect::from_xywh(16.0, 56.0, expected_width, expected_height));
+    }
+}

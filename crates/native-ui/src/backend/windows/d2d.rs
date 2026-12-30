@@ -73,6 +73,8 @@ const MAX_FORMATS: usize = 64;
 /// Device-independent resources (factory, DirectWrite, caches) plus the
 /// device-dependent target, which is recreated after a device loss.
 pub struct D2dResources {
+    // Shared across frames, including DirectWrite measurement.
+    text_buf: Vec<u16>,
     factory: Option<ID2D1Factory>,
     dwrite: Option<IDWriteFactory>,
     target: Option<Target>,
@@ -171,7 +173,6 @@ pub struct D2dCanvas<'a> {
     scale: f32,
     dpi: f32,
     clip_depth: usize,
-    text_buf: Vec<u16>,
     /// `EndDraw` runs in `Drop`; this tracks a successful `BeginDraw`.
     drawing: bool,
     /// The target failed; the next frame recreates it (device loss).
@@ -181,6 +182,7 @@ pub struct D2dCanvas<'a> {
 impl D2dResources {
     pub fn new() -> Self {
         Self {
+            text_buf: Vec::new(),
             factory: None,
             dwrite: None,
             target: None,
@@ -381,7 +383,6 @@ impl<'a> D2dCanvas<'a> {
             scale,
             dpi,
             clip_depth: 0,
-            text_buf: Vec::new(),
             drawing: true,
             broken: false,
         })
@@ -921,15 +922,15 @@ impl Canvas for D2dCanvas<'_> {
         let Some(brush) = self.brush_with_alpha(color, 255) else {
             return;
         };
-        let Some(rt) = self.rt().cloned() else {
+        self.res.text_buf.clear();
+        self.res.text_buf.extend(text.encode_utf16());
+        let Some(rt) = self.rt() else {
             return;
         };
-        self.text_buf.clear();
-        self.text_buf.extend(text.encode_utf16());
         let layout = Self::rect_f(rect);
         unsafe {
             let _ = rt.DrawText(
-                &self.text_buf,
+                &self.res.text_buf,
                 &format,
                 &layout,
                 &brush,
@@ -946,11 +947,14 @@ impl Canvas for D2dCanvas<'_> {
         let Some(format) = self.text_format(style, TextAlign::Left, TextOverflow::Clip) else {
             return Size::ZERO;
         };
-        let Some(dwrite) = self.res.dwrite.clone() else {
+        let Some(dwrite) = self.res.dwrite.as_ref() else {
             return Size::ZERO;
         };
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let layout = unsafe { dwrite.CreateTextLayout(&wide, &format, 1_000_000.0, 1_000_000.0) };
+        self.res.text_buf.clear();
+        self.res.text_buf.extend(text.encode_utf16());
+        let layout = unsafe {
+            dwrite.CreateTextLayout(&self.res.text_buf, &format, 1_000_000.0, 1_000_000.0)
+        };
         let Ok(layout) = layout else {
             return Size::ZERO;
         };

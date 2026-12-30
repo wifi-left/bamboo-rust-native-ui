@@ -3,7 +3,7 @@
 > Choose what the framework links: the Windows backend, the runtime XML
 > readers, the compiled layout mode, or the debug API.
 
-## The five features
+## Available features
 
 All features are declared in `crates/native-ui/Cargo.toml`. `gdi` is the only
 default.
@@ -16,7 +16,7 @@ default.
 | `layout-compiled` | no | Runtime support for generated Rust: `layout_xml::compiled::CompiledLayout`, `Ui::apply_compiled`. No XML parser. | none |
 | `debug-form` | no | `Ui::debug_snapshot`, `DebugSnapshot`, `PaintStats` and the diagnostics ring. | none directly; **implies `layout-xml`** |
 | `custom-backend` | no | `CustomBackend`, `SurfaceInfo`, `FrameInfo` and `WindowBuilder::custom_backend` for application-provided GPU/Vulkan presenters. | `raw-window-handle` 0.6 (optional) |
-| `wayland` | no | Replaces the Linux/X11 host with the Wayland host (`xdg-shell`, `xdg_popup`, `wl_data_device`, text input, fractional scale). Linux only. | `wayland-client`, `wayland-protocols` (Linux target) |
+| `wayland` | no | Replaces the Linux/X11 host with the Wayland host (`xdg-shell`, `xdg_popup`, `wl_data_device`, text input, fractional scale). Linux only. | `wayland-client`, `wayland-protocols`, `wayland-cursor`, `xkbcommon` (Linux target) |
 
 `gdi` is inert on Linux: there the crate compiles `platform/linux` (the X11
 host, software canvas, cosmic-text and freedesktop notifications) together
